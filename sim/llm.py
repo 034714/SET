@@ -302,7 +302,7 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
             def _beat():
                 while not stop.wait(10):
                     try:
-                        sink("AI正在正常思考，请稍等\n", "reasoning")
+                        sink("Ai正在思考，心跳正常，请稍等\n", "reasoning")
                     except Exception:
                         return
             threading.Thread(target=_beat, daemon=True).start()
@@ -311,7 +311,7 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
             primary_payload = dict(payload)
             _apply_request_options(primary_payload, reasoning_effort)
             if sink:
-                sink("AI正在正常思考，请稍等\n", "reasoning")
+                sink("Ai正在思考，心跳正常，请稍等\n", "reasoning")
             # 顺序：备用链路优先，失败后再走默认链路
             order = free_pool.PLAN_ORDER if candidate_parser is not None else free_pool.DECIDE_ORDER
             recovered = free_pool.try_free_pool_stream(
