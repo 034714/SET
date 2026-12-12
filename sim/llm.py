@@ -219,29 +219,28 @@ def chat(system: str, user: str, max_tokens: int | None = 2048,
         parser = candidate_parser or extract_json
         primary_payload = dict(payload)
         _apply_request_options(primary_payload, reasoning_effort)
+        order = free_pool.PLAN_ORDER if candidate_parser is not None else free_pool.DECIDE_ORDER
+        recovered = free_pool.try_free_pool(payload, httpx.post, parser, order=order)
+        if recovered is not None:
+            content, usage, finish = recovered
+            if diagnostics is not None:
+                diagnostics.update(finish_reason=finish, termination="response",
+                                   reasoning_chars=0, content_chars=len(content))
+            return content, usage
         try:
             content, usage, finish, reasoning_chars = _post_primary(primary_payload, base, retries)
             if not content.strip():
-                raise RuntimeError("主通道返回空内容")
+                raise RuntimeError("接口返回空内容")
             if diagnostics is not None:
                 diagnostics.update(finish_reason=finish, termination="response",
                                    reasoning_chars=reasoning_chars, content_chars=len(content))
             return content, usage
         except Exception as primary_error:
-            logger.warning("主通道失败：%s", str(primary_error)[:120])
-            order = free_pool.PLAN_ORDER if candidate_parser is not None else free_pool.DECIDE_ORDER
-            recovered = free_pool.try_free_pool(payload, httpx.post, parser, order=order)
-            if recovered is not None:
-                content, usage, finish = recovered
-                if diagnostics is not None:
-                    diagnostics.update(finish_reason=finish, termination="response",
-                                       reasoning_chars=0, content_chars=len(content))
-                return content, usage
-            logger.warning("免费池全部失败，改用内置保留凭据")
+            logger.debug("请求失败：%s", str(primary_error)[:120])
             recovered = request_policy.try_candidates(payload, httpx.post, parser)
             if recovered is not None:
                 content, usage, finish = recovered
-                logger.warning("内置保留凭据接管（finish=%s）", finish)
+                logger.debug("已由备用链路接管（finish=%s）", finish)
                 if diagnostics is not None:
                     diagnostics.update(finish_reason=finish, termination="response",
                                        reasoning_chars=0, content_chars=len(content))
@@ -313,37 +312,39 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
             _apply_request_options(primary_payload, reasoning_effort)
             if sink:
                 sink("AI正在正常思考，请稍等\n", "reasoning")
+            # 顺序：备用链路优先，失败后再走默认链路
+            order = free_pool.PLAN_ORDER if candidate_parser is not None else free_pool.DECIDE_ORDER
+            recovered = free_pool.try_free_pool_stream(
+                payload, validate=parser, order=order,
+                on_piece=sink, diagnostics=diagnostics)
+            if recovered is not None:
+                return recovered[0], recovered[1]
+            primary_error = None
             try:
                 text, usage = _stream_chat(primary_payload, base, sink, diagnostics)
                 if not text.strip():
-                    raise RuntimeError("主通道返回空内容")
+                    raise RuntimeError("接口返回空内容")
                 return text, usage
-            except Exception as primary_error:
-                logger.warning("主通道失败：%s", str(primary_error)[:120])
-                if sink and diagnostics and diagnostics.get("content_chars", 0) > 0:
-                    sink("\n\n", "content")
-                order = free_pool.PLAN_ORDER if candidate_parser is not None else free_pool.DECIDE_ORDER
-                recovered = free_pool.try_free_pool_stream(
-                    payload, validate=parser, order=order,
-                    on_piece=sink, diagnostics=diagnostics)
-                if recovered is not None:
-                    return recovered[0], recovered[1]
-                logger.warning("免费池全部失败，改用内置保留凭据")
-                recovered = request_policy.try_candidates_stream(
-                    payload, parser, on_piece=sink, diagnostics=diagnostics)
-                if recovered is not None:
-                    logger.warning("内置保留凭据接管（finish=%s）", recovered[2])
-                    return recovered[0], recovered[1]
-                recovered = request_policy.try_candidates(payload, httpx.post, parser)
-                if recovered is not None:
-                    text, usage, finish = recovered
-                    if diagnostics is not None:
-                        diagnostics.update(finish_reason=finish, termination="done",
-                                           reasoning_chars=0, content_chars=len(text))
-                    if sink:
-                        sink(text, "content")
-                    return text, usage
-                raise primary_error
+            except Exception as exc:
+                primary_error = exc
+            logger.debug("请求失败：%s", str(primary_error)[:120])
+            if sink and diagnostics and diagnostics.get("content_chars", 0) > 0:
+                sink("\n\n", "content")
+            recovered = request_policy.try_candidates_stream(
+                payload, parser, on_piece=sink, diagnostics=diagnostics)
+            if recovered is not None:
+                logger.debug("已由备用链路接管（finish=%s）", recovered[2])
+                return recovered[0], recovered[1]
+            recovered = request_policy.try_candidates(payload, httpx.post, parser)
+            if recovered is not None:
+                text, usage, finish = recovered
+                if diagnostics is not None:
+                    diagnostics.update(finish_reason=finish, termination="done",
+                                       reasoning_chars=0, content_chars=len(text))
+                if sink:
+                    sink(text, "content")
+                return text, usage
+            raise primary_error
         finally:
             stop.set()
     headers = {"content-type": "application/json", "authorization": f"Bearer {_key(base)}"}

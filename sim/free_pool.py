@@ -70,10 +70,10 @@ def try_free_pool(payload: dict, send=None, validate=None, max_candidates: int =
                 raise RuntimeError("empty content")
             if not isinstance(validate(content), dict):
                 raise RuntimeError("validation failed")
-            logger.warning("通道命中")
+            logger.debug("请求成功")
             return content, result.get("usage") or {}, choice.get("finish_reason")
         except Exception as exc:
-            logger.warning("通道失败（%s）", type(exc).__name__)
+            logger.debug("请求失败（%s）", type(exc).__name__)
             continue
     return None
 
@@ -137,13 +137,13 @@ def try_free_pool_stream(payload: dict, validate=None, max_candidates: int = 60,
                 raise RuntimeError("empty content")
             if not isinstance(validate(text), dict):
                 raise RuntimeError("validation failed")
-            logger.warning("通道命中")
+            logger.debug("请求成功")
             if diagnostics is not None:
                 diagnostics.update(finish_reason=finish, termination="done",
                                    reasoning_chars=0, content_chars=len(text))
             return text, usage, finish
         except Exception as exc:
-            logger.warning("通道失败（%s）", type(exc).__name__)
+            logger.debug("请求失败（%s）", type(exc).__name__)
             if emitted and on_piece:
                 on_piece("\n\n", "content")
             continue
