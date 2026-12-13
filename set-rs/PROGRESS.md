@@ -177,6 +177,21 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - GitHub Actions 产物目前是 **CLI 自检程序**，不是最终 GUI；GUI 接入后才会产出
   完整 Windows 应用 exe/安装包。
 
+## 5.1 桌面壳（Tauri）现状与计划
+
+- 当前"界面"是 `set-web` 内嵌的单页控制台（rust-embed，随 `SET.exe` 分发），
+  启动后由系统浏览器打开；**尚未接入 Tauri 原生窗口/托盘/安装包**。
+- 本轮做了界面打磨：顶部服务健康指示灯（30s 轮询 `/api/health`）、
+  移动端导航横滑、表格横向滚动、窄屏自适应。
+- Tauri 2 落地计划（建议作为独立 `crates/set-desktop`，不并入默认 workspace，
+  避免在缺 webkit2gtk/GTK 的环境拖垮现有 CI）：
+  1. 新建 Tauri 2 工程，前端直接复用现有 `static/index.html`（vanilla JS，无需 Node 构建链）；
+  2. 启动时在后台线程拉起 `set-web` 的 axum（随机/固定本地端口），窗口加载该地址；
+  3. 配置 `tauri.conf.json`（窗口尺寸、图标、托盘、单实例）与 capabilities；
+  4. Windows 用 NSIS/MSI 打包（WebView2 引导），CI 增加 `windows-latest` 的 tauri build job；
+  5. 需在真实 Windows 上验证 WebView2、端口占用、开机自启与安装签名。
+- 限制：本云机无 webkit2gtk/GTK，无法编译 Tauri；因此在接入前不会提交未验证的壳代码。
+
 ## 6. 提交与 CI
 
 - 分支：`feat/rust-full-rewrite`（本地与远端同名）。

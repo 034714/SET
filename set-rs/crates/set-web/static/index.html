@@ -69,7 +69,19 @@
     padding:11px 16px;border-radius:10px;opacity:0;transform:translateY(8px);transition:.25s;z-index:50}
   .toast.show{opacity:1;transform:none}
   .toast.err{background:#3a1c1c;border-color:#7a2e2e;color:#fca5a5}
-  @media(max-width:760px){.grid2{grid-template-columns:1fr}main{padding:14px}}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--muted);margin-right:6px;vertical-align:middle}
+  .dot.ok{background:var(--green);box-shadow:0 0 6px rgba(74,222,128,.7)}
+  .dot.bad{background:var(--red);box-shadow:0 0 6px rgba(240,106,106,.7)}
+  .health{font-size:12px;color:var(--muted);display:flex;align-items:center}
+  @media(max-width:760px){
+    .grid2{grid-template-columns:1fr}
+    main{padding:14px}
+    nav{overflow-x:auto;white-space:nowrap;-webkit-overflow-scrolling:touch}
+    nav button{flex:0 0 auto}
+    .panel{overflow-x:auto}
+    table{min-width:600px}
+    header{padding:12px 14px;flex-wrap:wrap}
+  }
 </style>
 </head>
 <body>
@@ -77,6 +89,7 @@
   <h1>SET 控制台</h1>
   <span class="sub">Self-Evolving Trader · 本地模拟/记录</span>
   <span class="spacer"></span>
+  <span class="health"><span id="healthDot" class="dot"></span><span id="healthText">检测中…</span></span>
   <span id="modeBadge" class="badge b-paper">模拟盘</span>
   <span id="confirmBadge" class="badge">确认：单次</span>
   <button class="small" onclick="loadAll()">刷新</button>
@@ -470,8 +483,17 @@ function applyAiToManual(){
   toast('已填入，核对后提交模拟单');
 }
 
-async function loadAll(){ await loadMode(); await loadRules(); await loadTrades(); await loadCards(); }
+async function pingHealth(){
+  const dot=$('healthDot'), txt=$('healthText');
+  try{
+    const h=await api('/api/health');
+    dot.className='dot ok'; txt.textContent='服务正常 · '+(h.service||'');
+  }catch(e){ dot.className='dot bad'; txt.textContent='服务未连接'; }
+}
+
+async function loadAll(){ await pingHealth(); await loadMode(); await loadRules(); await loadTrades(); await loadCards(); }
 loadAll();
+setInterval(pingHealth, 30000);
 </script>
 </body>
 </html>
