@@ -6,6 +6,7 @@ venv/
 .env
 
 # 运行产物
+data/market_snapshots.sqlite3*
 episodes/*.json
 episodes.csv
 knowledge/cards/*.jsonl
@@ -33,8 +34,9 @@ web/.heat_cache.jsonl
 web/.heat_spot_cache.jsonl
 web/*.tmp
 
-# 本地启动脚本（含本机路径，不开源）
+# 本地启动脚本（含本机路径，不开源）；公开的通用启动器除外
 *.bat
+!start_trader.bat
 
 # 回放验证工具（不开源，仅本地）
 web/replay_live.py
