@@ -93,7 +93,7 @@ def load_settings(path: Path | None = SETTINGS_FILE) -> dict:
 
 
 DEFAULT_SOURCE = "binance_spot"
-DEFAULT_MARKET_SOURCE = "mt5"  # 只影响首次启动；币安现货相关分支仍用 DEFAULT_SOURCE。
+DEFAULT_MARKET_SOURCE = DEFAULT_SOURCE  # 新部署默认币安现货 XAUTUSDT，已有设置优先。
 SOURCES = [(DEFAULT_SOURCE, "币安现货"), ("binance", "币安合约"), ("mt5", "MetaTrader 5 (MT5)"),
            ("tradingview", "TradingView")]
 _SOURCE_NAMES = dict(SOURCES)
@@ -1092,7 +1092,13 @@ class LiveEngine:
                 half = C.ATR_MULT * float(self.m15["atr"].iloc[-1])   # 区间还没激活：用最新 ATR 预览
                 ub = (plan.upper - half, plan.upper + half)
                 lb = (plan.lower - half, plan.lower + half)
+            stream = self._capture_stream
+            timeouts = []
+            if (self.orderflow_on and self.source in _BINANCE_SOURCES and stream is not None
+                    and stream.symbol == self.symbol and stream.spot == (self.source == DEFAULT_SOURCE)):
+                timeouts = stream.timed_out_streams()
             return {
+                "stream_timeouts": timeouts,
                 "symbol": self.symbol, "interval": self.interval, "high_interval": self.high_interval,
                 "source": self.source, "presets": _presets(self.source), "intervals": list(C.TF_PAIR.keys()),
                 "price": self.price, "atr_mult": C.ATR_MULT,

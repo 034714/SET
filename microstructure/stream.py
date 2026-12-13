@@ -83,6 +83,12 @@ class MarketStream:
         for t in self._threads:
             t.join(timeout=0.3)
 
+    def timed_out_streams(self):
+        # 状态页只读取错误类型，不复制盘口和逐笔成交数据。
+        with self._lock:
+            return [kind for kind in ('trade', 'depth')
+                    if self._errors.get(kind, '').endswith(('Timeout', 'TimeoutError', 'TimeoutException'))]
+
     def _url(self, kind):
         suffix = 'depth@100ms' if kind == 'depth' else 'aggTrade'
         base = 'stream.binance.com:443' if self.spot else (

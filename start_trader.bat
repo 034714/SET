@@ -65,11 +65,13 @@ if errorlevel 1 (
 )
 
 rem Prefer compatible local wheels. --check never installs anything.
+if not defined CHECK_ONLY if exist "wheels\metatrader5-*.whl" (
+  %PY% -c "import importlib.util as u;raise SystemExit(u.find_spec('MetaTrader5') is None)" >nul 2>&1 || %PY% -m pip install --disable-pip-version-check --no-index --find-links="wheels" MetaTrader5
+)
 call :check_packages
 if errorlevel 1 if not defined CHECK_ONLY if exist "wheels\*.whl" (
   echo [INFO] Checking local wheels for missing dependencies...
-  %PY% -m pip install --disable-pip-version-check --no-index --find-links="wheels" MetaTrader5
-  %PY% -m pip install --disable-pip-version-check --no-index --find-links="wheels" fastapi uvicorn pandas numpy pyarrow httpx
+  %PY% -m pip install --disable-pip-version-check --no-index --find-links="wheels" fastapi uvicorn pandas numpy pyarrow httpx websocket-client
   call :check_packages
 )
 if errorlevel 1 (
@@ -82,7 +84,7 @@ if errorlevel 1 (
   )
   echo.
   echo Installing packages, please wait...
-  %PY% -m pip install --disable-pip-version-check fastapi "uvicorn[standard]" pandas numpy pyarrow httpx MetaTrader5
+  %PY% -m pip install --disable-pip-version-check fastapi "uvicorn[standard]" pandas numpy pyarrow httpx websocket-client
   call :check_packages
   if errorlevel 1 (
     echo [ERROR] Installation did not complete. Nothing started.
@@ -182,13 +184,13 @@ set "MISSING="
 %PY% -c "import numpy" >nul 2>&1 || set "MISSING=%MISSING% numpy"
 %PY% -c "import pyarrow" >nul 2>&1 || set "MISSING=%MISSING% pyarrow"
 %PY% -c "import httpx" >nul 2>&1 || set "MISSING=%MISSING% httpx"
-%PY% -c "import MetaTrader5" >nul 2>&1 || set "MISSING=%MISSING% MetaTrader5"
+%PY% -c "from websocket import create_connection" >nul 2>&1 || set "MISSING=%MISSING% websocket-client"
 if defined MISSING (
   echo [WARN] Missing packages:%MISSING%
   exit /b 1
 )
 echo [OK] Required packages are installed.
-%PY% -c "import importlib.util as u;print('     websocket-client:', 'yes' if u.find_spec('websocket') else 'no (live depth disabled)')"
+%PY% -c "import importlib.util as u;print('     MetaTrader5:', 'yes' if u.find_spec('MetaTrader5') else 'optional (pip install MetaTrader5)')"
 exit /b 0
 
 :release_port

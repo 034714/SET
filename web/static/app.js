@@ -571,24 +571,37 @@
   };
   function updateFeedDialog(s) {
     const name = s.source === "tradingview" ? "TradingView" : s.source === "binance" ? "币安合约" : "";
-    if (!s.connectivity_failed || !name) {
+    const timeout = isBinanceSource(s.source) && !s.connectivity_failed &&
+      (s.stream_timeouts || []).some(k => k === 'trade' || k === 'depth');
+    if (!timeout && (!s.connectivity_failed || !name)) {
       notifiedFeedFailure = "";
       if (feedDialog.open) feedDialog.close();
       return;
     }
-    const key = JSON.stringify([s.source, s.symbol, s.interval]);
-    if (key === notifiedFeedFailure || feedDialog.open || $("binanceAssistDialog").open || $("leaveBinanceDialog").open || marketDialog.open) return;
-    $("feedUnavailableTitle").textContent = `无法连接${name}行情`;
-    $("feedUnavailableDesc").textContent = `当前网络暂时无法获取${name}行情。你可以切回币安现货继续看盘，或查看云服务器部署说明。`;
+    const key = JSON.stringify([s.source, s.symbol, s.interval, timeout ? 'stream' : 'feed']);
+    if (key === notifiedFeedFailure) return;
+    if (feedDialog.open) feedDialog.close();
+    if (document.querySelector('dialog[open]')) return;
+    $("feedUnavailableTitle").textContent = timeout ? '币安订单流连接超时' : `无法连接${name}行情`;
+    $("feedUnavailableDesc").textContent = timeout
+      ? '当前网络无法正常获取实时成交或订单簿深度数据，部分订单流辅助信息暂不可用。\n可能会导致分析不精确，影响关键决策。\n需要科学上网或使用云服务器才能正常获取实时成交或订单簿深度数据'
+      : `当前网络暂时无法获取${name}行情。你可以切回币安现货继续看盘，或查看云服务器部署说明。`;
+    spotFallback.textContent = timeout ? '关闭订单流辅助Ai分析功能' : '切换回币安现货数据源';
+    spotFallback.dataset.action = timeout ? 'disableOrderflow' : 'switchToSpot';
+    feedDialog.querySelector('.assist-dialog-note').textContent = timeout
+      ? (activeId ? '关闭后，所有监控市场都将停用订单流和期权辅助。' : '关闭后将停用订单流和期权辅助。')
+      : '切换数据源会结束当前模拟局。云服务器的可用性取决于部署地区和网络。';
     feedDialog.showModal();
     notifiedFeedFailure = key;
   }
   spotFallback.onclick = async () => {
+    const disable = spotFallback.dataset.action === 'disableOrderflow';
     spotFallback.disabled = true;
     try {
-      const r = await postCfg({ source: "binance_spot" });
+      const r = await postCfg(disable ? { orderflow: false } : { source: "binance_spot" });
       if (r) {
         feedDialog.close();
+        CFG = r.config;
         if ($("tab-settings").classList.contains("active")) await loadSettings(r.config);
       }
     } finally { spotFallback.disabled = false; }
