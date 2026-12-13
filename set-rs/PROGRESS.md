@@ -1,0 +1,87 @@
+# SET Rust 重写 · 进度与接续说明
+
+> 分支：`feat/rust-full-rewrite`。目标：把 Python 版 Self-Evolving Trader 迁移为
+> 多交易所、可模拟/实盘、带美观 GUI、可打包为 Windows 单 exe 的 Rust 实现。
+>
+> 本文档随迭代更新；最后更新：2026-12-13。
+
+## 1. 当前状态（可编译、可测试、CI 绿）
+
+工作区 `set-rs/`，5 个 crate，**50 个单元测试全部通过**，release 构建通过。
+
+| Crate | 职责 | 状态 |
+|---|---|---|
+| `set-core` | 配置/周期/数据路径、EMA 与 Wilder ATR（对齐 pandas 口径）、K 线/周期模型 | ✅ 11 测试 |
+| `set-broker` | 订单/成交/账户、TP1 盈亏比与点距校验、风控限额与熔断、**OHLC 模拟撮合（TP1 半仓/成本 R）** | ✅ 18 测试 |
+| `set-data` | CSV/内存数据源（秒/毫秒自动识别、排序去重）；parquet 待接入 | ✅ 5 测试 |
+| `set-exchange` | 交易所枚举、交易对归一化、`MarketData` trait、**币安现货公共行情**（K 线/最新价） | ✅ 6 测试 |
+| `set-decision` | 三重障碍标签（MFE/MAE/TP/SL/时间）、OpenAI 兼容 LLM 客户端（重试/脱敏） | ✅ 10 测试 |
+| `set-cli` | 版本/自检、`data inspect <csv>` | ✅ 可运行 |
+
+GitHub Actions（`.github/workflows/ci.yml`）在 Ubuntu + Windows 上跑 `cargo test`，
+Windows 构建并上传 `set-cli.exe`，Linux 上传 `set-cli`。
+
+## 2. 怎么在本机跑
+
+```bash
+# 需要 Rust 1.75+（当前开发机为 1.100）
+cd set-rs
+cargo test --workspace
+cargo build --release --workspace
+
+# 检查一份 CSV（列：time/open/high/low/close/tick_volume，秒或毫秒均可）
+cargo run --release -p set-cli -- data inspect ../examples/sample_m15.csv
+```
+
+parquet 数据先转 CSV（无需 Rust 侧 arrow 依赖）：
+
+```bash
+python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
+```
+
+## 3. 已对齐的关键口径（迁移时不要改）
+
+- 周期秒数：1m=60、5m=300、15m=900、30m=1800、1h=3600、2h=7200、4h=14400、1d=86400。
+- `TF_PAIR`：1m→15m、5m→30m、15m→1h、30m→2h、1h→4h、4h→1d。
+- EMA：`ewm(adjust=False, min_periods=n)`，从第 0 根递推、第 n 根起输出。
+- ATR：Wilder 平滑（`alpha=1/n`）。
+- 策略默认值：WARMUP=200、MAX_BARS=80、ATR_PERIOD=14、ATR_MULT=0.75、
+  MIN_TP1_ATR=3.0、MAX_TP1_RETRY=2 等（见 `set-core/src/config.rs`）。
+- 撮合：向上触发=买入止损/卖出限价（`high>=entry`），向下触发=买入限价/卖出止损；
+  同根同时碰止损与止盈且无 tick 时**保守按止损**；TP1 平半仓，剩余半仓保留原止损到 TP2。
+- 成本：`rate=(spread/2+slippage+commission)/1e4`，默认全 0。
+- 标签：R=`方向*(px-entry)/risk`，同根双触记 `sl`，MFE/MAE 与三位小数对齐 Python。
+
+## 4. 尚未迁移（按优先级）
+
+1. **数据层补 parquet**：用 `arrow`/`parquet`（可选 feature `parquet`）直接读
+   `time/open/high/low/close/tick_volume`；tick 回放（`ms/bid_p/ask_p`）。
+2. **决策引擎闭环**：提示词 `prompt.py`、经验卡 `cards.py`/`card_features.py`、
+   动作解析、`EpisodeRunner` 逐根推进；用 Python golden 数据做一致性对比。
+3. **回测运行器**：把 `sim/runner.py`、`engine.py` 的状态机迁移为 Rust，
+   输出每局 R、标签、成交明细与统计报表。
+4. **交易所适配扩展**：在 `MarketData`/交易 trait 下接 Bybit/OKX/Bitget 等；
+   私有交易（HMAC 签名、下单/撤单/余额/持仓）、精度与限速、WebSocket 行情。
+5. **GUI（Tauri 2 倾向）**：Rust 后端 + 现代 Web 前端，复用现有 lightweight-charts
+   K 线；配置页、经验卡、实时状态、日志、回测报告。需要：
+   - 数据目录/配置目录与密钥本地加密（不要明文存 `.env`/`.live_settings.json`）；
+   - Windows 单 exe / NSIS 安装包、代码签名（可选）、开机自启、WebView2 引导。
+6. **实盘安全**：默认模拟盘；实盘需显式开关 + 二次确认；仅“读取+交易”权限、
+   禁止提币、IP 白名单、限额/熔断/日亏停机；不绕过交易所风控、不做刷单/高频对倒。
+
+## 5. 已知差异与风险
+
+- 成交当根的精细区间推断（Python `_entry_bar_exit`）目前用统一保守 OHLC 规则，
+  可能略高估不利成交；tick 判先后待数据层补齐后对齐。
+- 交易所私有接口、合约/杠杆/资金费、不同交易所精度与错误码尚未实现。
+- 国内网络访问币安等可能受限，可用 `BINANCE_API_BASE` 指向可用端点；
+  合规风险见 `docs/ARCHITECTURE.md` 与 README。
+- GitHub Actions 产物目前是 **CLI 自检程序**，不是最终 GUI；GUI 接入后才会产出
+  完整 Windows 应用 exe/安装包。
+
+## 6. 提交与 CI
+
+- 分支：`feat/rust-full-rewrite`（本地与远端同名）。
+- 推送：`git push origin feat/rust-full-rewrite`（使用具备 `repo`+`workflow`
+  权限的 token；不要把 token 写进 remote 或日志）。
+- 触发：push 到 `main`/`feat/**`、PR、手动 `workflow_dispatch`。
