@@ -17,6 +17,7 @@ use set_broker::{
 };
 use set_core::indicators::{atr, ema};
 use set_core::model::Bar;
+use set_decision::{CardDecision, CardResult, ExperienceCard};
 
 /// 回测引擎参数。
 #[derive(Debug, Clone)]
@@ -36,6 +37,10 @@ pub struct EngineConfig {
     pub qty: f64,
     pub costs: ExecutionCosts,
     pub policy: RulePolicy,
+    /// 经验卡周期标签（如 15m / 1h）。
+    pub cycle: String,
+    /// 策略名称（写入经验卡理由，区分 AI 与基线）。
+    pub strategy_name: String,
 }
 
 impl Default for EngineConfig {
@@ -52,8 +57,59 @@ impl Default for EngineConfig {
             qty: 0.1,
             costs: ExecutionCosts::default(),
             policy: RulePolicy::default(),
+            cycle: "15m".to_string(),
+            strategy_name: "EMA基线".to_string(),
         }
     }
+}
+
+/// 平仓并同步沉淀经验卡。
+fn close_and_card(
+    journal: &mut TradeJournal,
+    cards: &mut Vec<ExperienceCard>,
+    id: u64,
+    price: f64,
+    time: i64,
+    outcome: &str,
+    net_r: f64,
+    cycle: &str,
+    strategy: &str,
+) {
+    journal.close(id, price, time, outcome, net_r);
+    if let Some(r) = journal.records().iter().find(|x| x.order_id == id) {
+        cards.push(card_from_record(r, cycle, strategy));
+    }
+}
+
+/// 由一笔已平仓交易生成经验卡（Rust 侧简化版，可在界面备注/编辑）。
+fn card_from_record(r: &TradeRecord, cycle: &str, strategy: &str) -> ExperienceCard {
+    let outcome = r.outcome.clone().unwrap_or_else(|| "平仓".to_string());
+    let mut card = ExperienceCard::new(
+        format!("bt_{}_{}", r.order_id, r.closed_time.unwrap_or(r.opened_time)),
+        cycle,
+        format!(
+            "{strategy}：{outcome}；入场 {:.2}，止损 {:.2}，TP1 {:.2}，TP2 {:.2}",
+            r.entry, r.sl, r.tp1, r.tp2
+        ),
+    );
+    card.created_time = r.closed_time.unwrap_or(r.opened_time);
+    card.decision = Some(CardDecision {
+        action: "place_limit".to_string(),
+        side: match r.side {
+            Side::Long => "long".to_string(),
+            Side::Short => "short".to_string(),
+        },
+        entry: r.entry,
+        sl: r.sl,
+        tp1: r.tp1,
+        tp2: r.tp2,
+    });
+    card.result = Some(CardResult {
+        outcome,
+        r: r.net_r,
+        net_r: r.net_r,
+    });
+    card
 }
 
 /// 回测结果。
@@ -66,6 +122,8 @@ pub struct BacktestResult {
     pub win_rate: f64,
     pub total_net_r: f64,
     pub records: Vec<TradeRecord>,
+    /// 每笔平仓自动生成的经验卡。
+    pub cards: Vec<ExperienceCard>,
 }
 
 /// 回测运行器。
@@ -91,6 +149,7 @@ impl BacktestRunner {
 
         let mut broker = set_broker::PaperBroker::new(self.cfg.costs);
         let mut journal = TradeJournal::new();
+        let mut cards: Vec<ExperienceCard> = Vec::new();
 
         // 已提交订单的价位（成交当根可能已平仓，需保留用于建交易记录）。
         let mut orders: HashMap<u64, Order> = HashMap::new();
@@ -184,12 +243,16 @@ impl BacktestRunner {
             while let Some(ex) = broker.exits.pop() {
                 if let Some(id) = open_id {
                     if id == ex.order_id {
-                        journal.close(
+                        close_and_card(
+                            &mut journal,
+                            &mut cards,
                             id,
                             ex.price,
                             ex.time,
                             ex.reason.as_str(),
                             ex.net_r,
+                            &self.cfg.cycle,
+                            &self.cfg.strategy_name,
                         );
                         open_id = None;
                         entry_bar = None;
@@ -205,12 +268,16 @@ impl BacktestRunner {
                         while let Some(ex) = broker.exits.pop() {
                             if let Some(id) = open_id {
                                 if id == ex.order_id {
-                                    journal.close(
+                                    close_and_card(
+                                        &mut journal,
+                                        &mut cards,
                                         id,
                                         ex.price,
                                         ex.time,
                                         ExitReason::Timeout.as_str(),
                                         ex.net_r,
+                                        &self.cfg.cycle,
+                                        &self.cfg.strategy_name,
                                     );
                                     open_id = None;
                                     entry_bar = None;
@@ -251,12 +318,16 @@ impl BacktestRunner {
                 while let Some(ex) = broker.exits.pop() {
                     if let Some(id) = open_id {
                         if id == ex.order_id {
-                            journal.close(
+                            close_and_card(
+                                &mut journal,
+                                &mut cards,
                                 id,
                                 ex.price,
                                 ex.time,
                                 ex.reason.as_str(),
                                 ex.net_r,
+                                &self.cfg.cycle,
+                                &self.cfg.strategy_name,
                             );
                         }
                     }
@@ -273,6 +344,7 @@ impl BacktestRunner {
             win_rate: summary.win_rate,
             total_net_r: summary.total_net_r,
             records: journal.records().to_vec(),
+            cards,
         }
     }
 }
@@ -320,6 +392,12 @@ mod tests {
         // 所有记录要么已平仓，要么在末尾被强平（不应残留未闭合）。
         for r in &result.records {
             assert!(r.is_closed(), "存在未平仓记录: {}", r.order_id);
+        }
+        // 每笔平仓都应沉淀一张经验卡。
+        assert_eq!(result.cards.len(), result.closed);
+        if let Some(c) = result.cards.first() {
+            assert!(c.decision.is_some());
+            assert!(c.result.is_some());
         }
     }
 

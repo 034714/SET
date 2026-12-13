@@ -9,6 +9,7 @@ description = "逐根 K 线回测/模拟运行器：指标信号 → 挂单 → 
 [dependencies]
 set-core = { path = "../set-core" }
 set-broker = { path = "../set-broker" }
+set-decision = { path = "../set-decision" }
 serde = { workspace = true }
 
 [dev-dependencies]

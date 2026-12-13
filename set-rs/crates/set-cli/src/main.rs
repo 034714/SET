@@ -127,6 +127,7 @@ fn cmd_backtest(path: &str, args: &[String]) -> i32 {
             0.0
         }
     );
+    println!("生成经验卡: {} 张（Web 端回测会自动入库）", result.cards.len());
     println!("--- 最近 10 笔 ---");
     for r in result.records.iter().rev().take(10) {
         println!(

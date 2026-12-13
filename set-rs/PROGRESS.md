@@ -133,6 +133,17 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   重新编号并入持久化交易日志；交易总览页新增"运行回测"面板。
 - 引擎单测 2 个（合成数据跑通、宽松规则也可运行）；全工作区测试通过。
 
+## 4.4 回测自动沉淀经验卡（本轮新增）
+
+- 每笔平仓（止盈/止损/超时/末尾强平）在写入交易日志的同时，由
+  `close_and_card` 生成一张 `ExperienceCard`：含周期、策略名、入场/止损/TP1/TP2、
+  出场结果与净 R；`BacktestResult.cards` 返回。
+- Web `POST /api/backtest` 把卡片按周期写入 `CardStore`（`cards/<cycle>.jsonl`），
+  响应新增 `cards_added`；前端提示生成数量，可直接在「经验卡」页备注/归档/删除。
+- 卡片 `card_id` 形如 `bt_<order_id>_<closed_time>`，与 Python 卡片字段兼容
+  （`decision`/`result` 嵌套结构）。
+- 引擎单测断言"平仓数 == 卡片数"且卡片含 decision/result；全工作区 72 个测试通过。
+
 > 说明：该基线策略仅用于打通工程闭环与验证撮合/日志口径，**不是**原版 AI 决策；
 > 下一步把 `set-decision` 的 LLM 信号（含经验卡检索）作为可替换信号源接入同一 Runner，
 > 并对齐 Python `EpisodeRunner` 的逐根口径。

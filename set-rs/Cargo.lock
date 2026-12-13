@@ -981,6 +981,7 @@ dependencies = [
  "serde_json",
  "set-broker",
  "set-core",
+ "set-decision",
 ]
 
 [[package]]

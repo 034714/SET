@@ -345,6 +345,14 @@ async fn run_backtest(
     drop(journal);
     st.save_journal();
 
+    // 自动沉淀经验卡（可在"经验卡"页查看/备注/删除）。
+    let mut cards_added = 0usize;
+    for card in &result.cards {
+        if st.cards.add(card).is_ok() {
+            cards_added += 1;
+        }
+    }
+
     ok(json!({
         "ok": true,
         "bars": result.bars,
@@ -352,6 +360,7 @@ async fn run_backtest(
         "closed": result.closed,
         "win_rate": result.win_rate,
         "total_net_r": result.total_net_r,
+        "cards_added": cards_added,
         "records": result.records,
     }))
 }

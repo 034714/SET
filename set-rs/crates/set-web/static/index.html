@@ -428,7 +428,7 @@ async function runBacktest(){
     })});
     $('btResult').innerHTML=`完成：K线 ${d.bars}，信号 ${d.signals}，平仓 ${d.closed}，
       胜率 ${(d.win_rate*100).toFixed(1)}%，累计净 R <b class="${d.total_net_r>=0?'pos':'neg'}">${d.total_net_r.toFixed(2)}</b>。
-      已写入下方交易日志。`;
+      已写入交易日志，并自动沉淀 ${d.cards_added||0} 张经验卡（可在「经验卡」页备注/删除）。`;
     toast('回测完成');
     loadTrades();
   }catch(e){ $('btResult').textContent=''; toast(e.message,true); }
