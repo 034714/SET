@@ -16,6 +16,7 @@ members = [
     "crates/set-engine",
     "crates/set-web",
     "crates/set-cli",
+    "crates/set-desktop",
 ]
 resolver = "2"
 

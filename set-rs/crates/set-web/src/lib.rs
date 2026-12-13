@@ -536,6 +536,21 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// 默认数据目录：`SET_DATA_DIR` > Windows `%APPDATA%/SET` > `~/.set`。
+pub fn default_data_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("SET_DATA_DIR") {
+        return PathBuf::from(p);
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("SET");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".set");
+    }
+    PathBuf::from(".set")
+}
+
 /// 启动 Web 控制台。
 pub async fn serve(data_dir: PathBuf, addr: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(&data_dir)?;
@@ -546,4 +561,21 @@ pub async fn serve(data_dir: PathBuf, addr: &str) -> std::io::Result<()> {
     axum::serve(listener, app).await.map_err(|e| {
         std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
     })
+}
+
+/// 在随机本地端口启动控制台（供 Tauri 桌面壳使用），返回实际端口。
+///
+/// 服务在当前 tokio runtime 上后台运行；调用方需保证 runtime 存活。
+pub async fn start_ephemeral(data_dir: PathBuf) -> std::io::Result<u16> {
+    std::fs::create_dir_all(&data_dir)?;
+    let state = AppState::load(data_dir);
+    let app = router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            eprintln!("SET Web 服务退出: {e}");
+        }
+    });
+    Ok(port)
 }

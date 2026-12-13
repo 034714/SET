@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "SET 桌面壳默认权限：仅核心能力；业务页面通过本地 HTTP 与后端通信，不直接调用 Tauri 命令。",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

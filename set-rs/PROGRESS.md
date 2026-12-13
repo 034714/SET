@@ -183,14 +183,18 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   启动后由系统浏览器打开；**尚未接入 Tauri 原生窗口/托盘/安装包**。
 - 本轮做了界面打磨：顶部服务健康指示灯（30s 轮询 `/api/health`）、
   移动端导航横滑、表格横向滚动、窄屏自适应。
-- Tauri 2 落地计划（建议作为独立 `crates/set-desktop`，不并入默认 workspace，
-  避免在缺 webkit2gtk/GTK 的环境拖垮现有 CI）：
-  1. 新建 Tauri 2 工程，前端直接复用现有 `static/index.html`（vanilla JS，无需 Node 构建链）；
-  2. 启动时在后台线程拉起 `set-web` 的 axum（随机/固定本地端口），窗口加载该地址；
-  3. 配置 `tauri.conf.json`（窗口尺寸、图标、托盘、单实例）与 capabilities；
-  4. Windows 用 NSIS/MSI 打包（WebView2 引导），CI 增加 `windows-latest` 的 tauri build job；
-  5. 需在真实 Windows 上验证 WebView2、端口占用、开机自启与安装签名。
-- 限制：本云机无 webkit2gtk/GTK，无法编译 Tauri；因此在接入前不会提交未验证的壳代码。
+- 已落地（`crates/set-desktop`）：
+  1. Tauri 2 工程，前端直接复用 `set-web/static`（vanilla JS，无需 Node 构建链）；
+  2. `set-web` 新增 `default_data_dir()` 与 `start_ephemeral()`（随机本地端口、后台 axum）；
+     桌面壳用独立 tokio runtime 拉起服务，再用 `WebviewWindowBuilder` 加载 `http://127.0.0.1:<port>`；
+  3. `tauri.conf.json`（1280×860、最小 960×640、NSIS/MSI、图标）、`capabilities/default.json`
+     （仅 `core:default`）、Pillow 生成的 PNG/ICO/ICNS 图标；
+  4. Tauri 依赖为**可选 feature `desktop`**，默认 `cargo test --workspace` 只编译占位 main，
+     不影响现有 CI；独立工作流 `.github/workflows/tauri.yml` 在 windows-latest 做
+     `cargo check --features desktop` 与 `cargo tauri build`（NSIS/MSI）。
+- 待 Windows 实测：WebView2 运行时、端口占用/防火墙、单实例、安装包签名与开机自启；
+  本云机无 webkit2gtk/GTK，无法本地编译 Tauri，桌面壳代码以 Windows CI 结果为准迭代。
+- 后续可选：系统托盘、开机自启、单实例锁、代码签名、自动更新。
 
 ## 6. 提交与 CI
 

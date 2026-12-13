@@ -1,0 +1,32 @@
+[package]
+name = "set-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SET 原生桌面壳（Tauri 2）；默认不启用，使用 --features desktop 构建"
+
+[dependencies]
+set-web = { path = "../set-web", optional = true }
+tauri = { version = "2", optional = true }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "net", "time"] }
+url = { version = "2", optional = true }
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }
+
+[features]
+default = []
+desktop = [
+    "dep:set-web",
+    "dep:tauri",
+    "dep:tauri-build",
+    "dep:tokio",
+    "dep:url",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = true

@@ -67,3 +67,4 @@ htmlcov/
 # Rust（set-rs）
 set-rs/target/
 **/*.rs.bk
+set-rs/crates/set-desktop/gen/
