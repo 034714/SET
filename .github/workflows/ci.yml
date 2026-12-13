@@ -2,7 +2,7 @@ name: Rust CI & Windows Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
   pull_request:
   workflow_dispatch:
 
