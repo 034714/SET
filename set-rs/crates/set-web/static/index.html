@@ -103,8 +103,10 @@
         <div style="width:90px"><label>快 EMA</label><input id="btFast" type="number" value="9"></div>
         <div style="width:90px"><label>慢 EMA</label><input id="btSlow" type="number" value="21"></div>
         <button class="primary" onclick="runBacktest()">运行并写入日志</button>
+        <button onclick="aiDecide()">AI 分析当前数据</button>
       </div>
       <div id="btResult" class="hint" style="margin-top:10px"></div>
+      <div id="aiResult" class="hint" style="margin-top:10px"></div>
     </div>
     <div class="cards" id="summaryCards"></div>
     <div class="panel">
@@ -432,6 +434,40 @@ async function runBacktest(){
     toast('回测完成');
     loadTrades();
   }catch(e){ $('btResult').textContent=''; toast(e.message,true); }
+}
+
+let lastAiDecision=null;
+async function aiDecide(){
+  const path=$('btPath').value.trim();
+  if(!path){ toast('请填写 CSV 路径',true); return; }
+  $('aiResult').textContent='AI 分析中（需要已配置 AI_API_KEY）…';
+  try{
+    const d=await api('/api/ai/decide',{method:'POST',body:JSON.stringify({path, lookback:60})});
+    lastAiDecision=d.decision;
+    const dec=d.decision||{};
+    const level=(v)=> (v===null||v===undefined)?'—':Number(v).toFixed(2);
+    const isEntry=dec.action==='place_limit'||dec.action==='place_stop';
+    $('aiResult').innerHTML=`
+      <div>模型 <b>${d.model}</b> 基于最近 ${d.bars_used} 根 K 线、${d.cards_used} 张经验卡：
+        动作 <b>${dec.action||'—'}</b>，方向 <b>${dec.side||'—'}</b>，
+        置信度 ${dec.confidence!=null?(dec.confidence*100).toFixed(0)+'%':'—'}</div>
+      <div>入场 ${level(dec.entry)} ｜ SL ${level(dec.sl)} ｜ TP1 ${level(dec.tp1)} ｜ TP2 ${level(dec.tp2)}</div>
+      <div class="hint">${dec.reason||''}</div>
+      ${isEntry?`<button class="primary" style="margin-top:6px" onclick="applyAiToManual()">填入手动下单表单</button>`
+        :`<div class="hint">该动作不开仓（skip/modify/cancel），不会填入下单表单。</div>`}
+      <details><summary>原始返回</summary><pre style="white-space:pre-wrap">${d.raw||''}</pre></details>`;
+  }catch(e){ $('aiResult').textContent=''; toast(e.message,true); }
+}
+
+function applyAiToManual(){
+  const d=lastAiDecision; if(!d) return;
+  if(d.side) $('mSide').value=(d.side.toLowerCase().startsWith('short')||d.side.toLowerCase()==='sell')?'short':'long';
+  if(d.entry!=null) $('mEntry').value=d.entry;
+  if(d.sl!=null) $('mSl').value=d.sl;
+  if(d.tp1!=null) $('mTp1').value=d.tp1;
+  if(d.tp2!=null) $('mTp2').value=d.tp2;
+  switchTab('manual');
+  toast('已填入，核对后提交模拟单');
 }
 
 async function loadAll(){ await loadMode(); await loadRules(); await loadTrades(); await loadCards(); }

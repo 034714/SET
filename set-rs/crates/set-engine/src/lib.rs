@@ -15,9 +15,13 @@ use set_broker::{
     enforce_levels, ExecutionCosts, ExitReason, Order, OrderKind, RulePolicy, Side,
     TradeJournal, TradeRecord,
 };
-use set_core::indicators::{atr, ema};
 use set_core::model::Bar;
 use set_decision::{CardDecision, CardResult, ExperienceCard};
+
+mod strategy;
+pub use strategy::{
+    DecisionMapStrategy, EmaStrategy, ScriptedStrategy, Strategy, StrategySignal,
+};
 
 /// 回测引擎参数。
 #[derive(Debug, Clone)]
@@ -127,25 +131,27 @@ pub struct BacktestResult {
 }
 
 /// 回测运行器。
-#[derive(Debug, Clone)]
 pub struct BacktestRunner {
     cfg: EngineConfig,
+    strategy: Box<dyn Strategy>,
 }
 
 impl BacktestRunner {
+    /// 使用默认 EMA 金叉/死叉基线策略。
     pub fn new(cfg: EngineConfig) -> Self {
-        Self { cfg }
+        let strategy = EmaStrategy::new(cfg.fast, cfg.slow, cfg.atr_period);
+        Self::with_strategy(cfg, Box::new(strategy))
     }
 
-    pub fn run(&self, bars: &[Bar]) -> BacktestResult {
-        let n = bars.len();
-        let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
-        let highs: Vec<f64> = bars.iter().map(|b| b.high).collect();
-        let lows: Vec<f64> = bars.iter().map(|b| b.low).collect();
+    /// 使用自定义信号源（如 LLM 策略、脚本回放）。
+    pub fn with_strategy(cfg: EngineConfig, strategy: Box<dyn Strategy>) -> Self {
+        Self { cfg, strategy }
+    }
 
-        let ema_f = ema(&closes, self.cfg.fast);
-        let ema_s = ema(&closes, self.cfg.slow);
-        let atr_v = atr(&highs, &lows, &closes, self.cfg.atr_period);
+    pub fn run(&mut self, bars: &[Bar]) -> BacktestResult {
+        let n = bars.len();
+        self.strategy.prepare(bars);
+        let warmup = self.strategy.warmup();
 
         let mut broker = set_broker::PaperBroker::new(self.cfg.costs);
         let mut journal = TradeJournal::new();
@@ -159,56 +165,76 @@ impl BacktestRunner {
         let mut entry_bar: Option<usize> = None;
 
         // 上一根收盘产生、待本根开盘提交的信号。
-        let mut pending: Option<(Side, f64)> = None;
+        let mut pending: Option<StrategySignal> = None;
         let mut signals = 0usize;
-
-        let warmup = self.cfg.fast.max(self.cfg.slow).max(self.cfg.atr_period) + 1;
 
         for i in 0..n {
             // 1) 信号在本根开盘提交（避免用当根收盘成交的未来函数）。
-            if let Some((side, atr_value)) = pending.take() {
-                if broker.position.is_none() && broker.pending.is_empty() && atr_value > 0.0 {
-                    let entry = bars[i].open;
-                    let risk = self.cfg.atr_sl_mult * atr_value;
-                    let (sl, tp1, tp2) = match side {
-                        Side::Long => (
-                            entry - risk,
-                            entry + self.cfg.rr * risk,
-                            entry + self.cfg.tp2_r_mult * risk,
-                        ),
-                        Side::Short => (
-                            entry + risk,
-                            entry - self.cfg.rr * risk,
-                            entry - self.cfg.tp2_r_mult * risk,
-                        ),
+            if let Some(sig) = pending.take() {
+                if broker.position.is_none() && broker.pending.is_empty() {
+                    let entry = sig.entry.unwrap_or(bars[i].open);
+
+                    // 显式完整价位（LLM）优先；否则按 ATR 推导（EMA 基线）。
+                    let derived: Option<(f64, f64, f64, f64)> = if sig.has_full_levels() {
+                        Some((
+                            sig.sl.unwrap(),
+                            sig.tp1.unwrap(),
+                            sig.tp2.unwrap(),
+                            sig.atr,
+                        ))
+                    } else if sig.atr > 0.0 {
+                        let risk = self.cfg.atr_sl_mult * sig.atr;
+                        let (sl, tp1, tp2) = match sig.side {
+                            Side::Long => (
+                                entry - risk,
+                                entry + self.cfg.rr * risk,
+                                entry + self.cfg.tp2_r_mult * risk,
+                            ),
+                            Side::Short => (
+                                entry + risk,
+                                entry - self.cfg.rr * risk,
+                                entry - self.cfg.tp2_r_mult * risk,
+                            ),
+                        };
+                        Some((sl, tp1, tp2, sig.atr))
+                    } else {
+                        // 既无显式价位、也无有效 ATR，无法定义风险，跳过本信号。
+                        None
                     };
-                    // 应用规则（方向/盈亏比/TP2 顺序/最小距离）；规则报错时回退到原始价位。
-                    let (sl, tp1, tp2) = match enforce_levels(
-                        side,
-                        entry,
-                        sl,
-                        tp1,
-                        tp2,
-                        atr_value,
-                        &self.cfg.policy,
-                    ) {
-                        Ok(e) => (e.sl, e.tp1, e.tp2),
-                        Err(_) => (sl, tp1, tp2),
-                    };
-                    let order = Order::new(
-                        0,
-                        self.cfg.symbol.clone(),
-                        side,
-                        OrderKind::Limit,
-                        self.cfg.qty,
-                        Some(entry),
-                        Some(sl),
-                        Some(tp1),
-                        Some(tp2),
-                        bars[i].time,
-                    );
-                    let id = broker.submit(order.clone());
-                    orders.insert(id, order);
+
+                    if let Some((raw_sl, raw_tp1, raw_tp2, atr_value)) = derived {
+                        // 应用规则（方向/盈亏比/TP2 顺序/最小距离）；规则报错时回退原始价位。
+                        let (sl, tp1, tp2) = if atr_value > 0.0 {
+                            match enforce_levels(
+                                sig.side,
+                                entry,
+                                raw_sl,
+                                raw_tp1,
+                                raw_tp2,
+                                atr_value,
+                                &self.cfg.policy,
+                            ) {
+                                Ok(e) => (e.sl, e.tp1, e.tp2),
+                                Err(_) => (raw_sl, raw_tp1, raw_tp2),
+                            }
+                        } else {
+                            (raw_sl, raw_tp1, raw_tp2)
+                        };
+                        let order = Order::new(
+                            0,
+                            self.cfg.symbol.clone(),
+                            sig.side,
+                            OrderKind::Limit,
+                            self.cfg.qty,
+                            Some(entry),
+                            Some(sl),
+                            Some(tp1),
+                            Some(tp2),
+                            bars[i].time,
+                        );
+                        let id = broker.submit(order.clone());
+                        orders.insert(id, order);
+                    }
                 }
             }
 
@@ -288,25 +314,11 @@ impl BacktestRunner {
                 }
             }
 
-            // 6) 收盘确认金叉/死叉，延迟到下一根开盘。
+            // 6) 收盘由策略产生信号，延迟到下一根开盘成交。
             if i >= warmup && i + 1 < n && broker.position.is_none() && broker.pending.is_empty() {
-                if let (Some(f0), Some(f1), Some(s0), Some(s1), Some(a)) = (
-                    ema_f.get(i - 1).copied(),
-                    ema_f.get(i).copied(),
-                    ema_s.get(i - 1).copied(),
-                    ema_s.get(i).copied(),
-                    atr_v.get(i).copied(),
-                ) {
-                    if f0.is_finite() && f1.is_finite() && s0.is_finite() && s1.is_finite() && a > 0.0
-                    {
-                        if f0 <= s0 && f1 > s1 {
-                            pending = Some((Side::Long, a));
-                            signals += 1;
-                        } else if f0 >= s0 && f1 < s1 {
-                            pending = Some((Side::Short, a));
-                            signals += 1;
-                        }
-                    }
+                if let Some(sig) = self.strategy.evaluate(bars, i) {
+                    pending = Some(sig);
+                    signals += 1;
                 }
             }
         }
@@ -383,7 +395,7 @@ mod tests {
 
     #[test]
     fn runs_without_panic_and_produces_summary() {
-        let runner = BacktestRunner::new(EngineConfig::default());
+        let mut runner = BacktestRunner::new(EngineConfig::default());
         let result = runner.run(&synthetic_bars());
         assert_eq!(result.bars, 30);
         // 结果可序列化。
@@ -405,7 +417,61 @@ mod tests {
     fn permissive_policy_still_runs() {
         let mut cfg = EngineConfig::default();
         cfg.policy = RulePolicy::permissive();
-        let result = BacktestRunner::new(cfg).run(&synthetic_bars());
+        let mut runner = BacktestRunner::new(cfg);
+        let result = runner.run(&synthetic_bars());
         assert_eq!(result.bars, 30);
+    }
+
+    #[test]
+    fn scripted_strategy_uses_explicit_levels() {
+        let bars = synthetic_bars();
+        // 在第 5 根收盘给一个带完整价位的做多信号，下一根开盘成交。
+        let sig = StrategySignal::with_levels(
+            Side::Long,
+            1.0,
+            bars[6].open,
+            bars[6].open - 1.0,
+            bars[6].open + 1.2,
+            bars[6].open + 2.4,
+            "脚本做多",
+        );
+        let strategy = ScriptedStrategy::new(0).at(5, sig);
+        let mut runner =
+            BacktestRunner::with_strategy(EngineConfig::default(), Box::new(strategy));
+        let result = runner.run(&bars);
+        assert_eq!(result.signals, 1);
+        assert_eq!(result.closed, 1);
+        let rec = &result.records[0];
+        assert_eq!(rec.side, Side::Long);
+        // 显式止损/止盈被保留（未被 ATR 推导覆盖）。
+        assert!((rec.sl - (bars[6].open - 1.0)).abs() < 1e-9);
+        assert_eq!(result.cards.len(), 1);
+    }
+
+    #[test]
+    fn decision_map_strategy_parses_ai_json() {
+        use set_decision::parse_ai_decision;
+        let bars = synthetic_bars();
+        let ai = parse_ai_decision(
+            r#"{"action":"place_limit","side":"long","entry":100.0,"sl":99.0,"tp1":101.2,"tp2":102.4,"reason":"AI"}"#,
+        )
+        .unwrap();
+        let mut map = HashMap::new();
+        map.insert(5, ai);
+        let strategy = DecisionMapStrategy::with_decisions(0, 14, map);
+        let mut runner =
+            BacktestRunner::with_strategy(EngineConfig::default(), Box::new(strategy));
+        let result = runner.run(&bars);
+        assert_eq!(result.signals, 1);
+        assert_eq!(result.closed, 1);
+        // skip 动作不应产生信号。
+        let skip = parse_ai_decision(r#"{"action":"skip","side":"long"}"#).unwrap();
+        let mut map2 = HashMap::new();
+        map2.insert(5, skip);
+        let strategy2 = DecisionMapStrategy::with_decisions(0, 14, map2);
+        let mut runner2 =
+            BacktestRunner::with_strategy(EngineConfig::default(), Box::new(strategy2));
+        let r2 = runner2.run(&bars);
+        assert_eq!(r2.signals, 0);
     }
 }

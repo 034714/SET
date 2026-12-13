@@ -22,7 +22,10 @@ use set_broker::{
     LiveConfirm, OrderKind, RulePolicy, Side, TradeJournal, TradeRecord, TradingMode,
 };
 use set_data::{BarSource, CsvBarSource};
-use set_decision::{CardStore, ExperienceCard};
+use set_decision::{
+    parse_ai_decision, system_prompt, user_prompt, CardStore, ChatMessage, ExperienceCard,
+    LlmClient,
+};
 use set_engine::{BacktestRunner, EngineConfig};
 
 #[derive(RustEmbed)]
@@ -365,6 +368,74 @@ async fn run_backtest(
     }))
 }
 
+// ---------- AI 看盘决策（只读分析，不下单） ----------
+
+#[derive(Deserialize)]
+struct AiDecideReq {
+    path: String,
+    symbol: Option<String>,
+    cycle: Option<String>,
+    lookback: Option<usize>,
+}
+
+fn format_bars(bars: &[set_core::model::Bar]) -> String {
+    let mut s = String::new();
+    for b in bars {
+        s.push_str(&format!(
+            "{},{},{},{},{},{}\n",
+            b.time, b.open, b.high, b.low, b.close, b.volume
+        ));
+    }
+    s
+}
+
+async fn ai_decide(
+    State(st): State<AppState>,
+    Json(req): Json<AiDecideReq>,
+) -> ApiResult {
+    let bars = CsvBarSource::new(&req.path)
+        .load()
+        .map_err(|e| bad(format!("读取 CSV 失败: {e}")))?;
+    if bars.len() < 25 {
+        return Err(bad(format!("K 线不足（当前 {} 根，至少约 25 根）", bars.len())));
+    }
+
+    let lookback = req.lookback.unwrap_or(60).clamp(10, 500);
+    let recent: Vec<_> = bars[bars.len().saturating_sub(lookback)..].to_vec();
+    let symbol = req.symbol.unwrap_or_else(|| "BTCUSDT".to_string());
+    let cycle = req.cycle.unwrap_or_else(|| "15m".to_string());
+
+    // 检索该周期未归档经验卡（最多 20 张，提示词内部再截断）。
+    let cards = st.cards.list(Some(&cycle), false);
+    let prompt = user_prompt(&symbol, &cycle, &format_bars(&recent), &cards);
+
+    let client = LlmClient::from_env();
+    let model = client.config().model.clone();
+    let completion = client
+        .chat(
+            vec![
+                ChatMessage::system(system_prompt()),
+                ChatMessage::user(prompt),
+            ],
+            true,
+        )
+        .await
+        .map_err(|e| bad(format!("AI 调用失败: {e}")))?;
+
+    let decision = parse_ai_decision(&completion.content)
+        .map_err(|e| bad(format!("AI 返回无法解析: {e}；原始内容: {}", completion.content.chars().take(300).collect::<String>())))?;
+
+    ok(json!({
+        "ok": true,
+        "model": model,
+        "bars_used": recent.len(),
+        "cards_used": cards.len().min(20),
+        "decision": decision,
+        "raw": completion.content,
+        "note": "仅为 AI 分析与价位建议，不会自动下单；可在手动下单页核对后提交模拟单。",
+    }))
+}
+
 // ---------- 手动下单（仅记录模拟交易） ----------
 
 async fn manual_order(
@@ -460,6 +531,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/mode", get(get_mode).post(set_mode))
         .route("/api/rules", get(get_rules).post(set_rules))
         .route("/api/backtest", post(run_backtest))
+        .route("/api/ai/decide", post(ai_decide))
         .route("/api/orders/manual", post(manual_order))
         .with_state(state)
 }

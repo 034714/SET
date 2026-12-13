@@ -144,9 +144,28 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   （`decision`/`result` 嵌套结构）。
 - 引擎单测断言"平仓数 == 卡片数"且卡片含 decision/result；全工作区 72 个测试通过。
 
-> 说明：该基线策略仅用于打通工程闭环与验证撮合/日志口径，**不是**原版 AI 决策；
-> 下一步把 `set-decision` 的 LLM 信号（含经验卡检索）作为可替换信号源接入同一 Runner，
-> 并对齐 Python `EpisodeRunner` 的逐根口径。
+## 4.5 可替换信号源与 AI 决策解析（本轮新增）
+
+- 引擎新增 `Strategy` trait（`prepare/warmup/evaluate`）与 `StrategySignal`
+  （方向、ATR、可选完整价位、理由）。`BacktestRunner` 改为持有 `Box<dyn Strategy>`，
+  新增 `with_strategy`；默认仍是 `EmaStrategy`（金叉/死叉）。
+- 内置：
+  - `EmaStrategy`：指标预计算，行为与旧内联逻辑一致；
+  - `ScriptedStrategy`：按 K 线索引返回预设信号，用于确定性测试；
+  - `DecisionMapStrategy`：把离线批量得到的 AI 决策按索引注入，`skip/modify/cancel`
+    与非法方向被忽略，缺失价位由 ATR 推导。
+- `set-decision` 新增 `ai_decision`：
+  - `parse_ai_decision` 兼容 ```json 代码块、前后缀文字、`decision` 嵌套、字符串数字；
+  - `system_prompt` / `user_prompt`（最近 K 线 + 相关经验卡），并内置风控底线约束。
+- Web 新增 `POST /api/ai/decide`：读取 CSV 最近 N 根、检索该周期未归档经验卡、
+  调用 OpenAI 兼容接口并解析；**只分析不下单**，返回价位与理由。回测面板新增
+  "AI 分析当前数据"按钮，可把结果一键填入手动下单表单（仍需人工核对提交）。
+- 测试：`set-decision` 20 个、`set-engine` 4 个；全工作区 75 个测试通过，release 构建通过。
+
+> 说明：逐根实时 LLM 回测成本高且引擎为同步模型，当前 AI 以"离线批量决策映射 +
+> 单次看盘分析"两种方式接入；实时模拟盘（行情驱动、异步决策）在下一步实现。
+> 基线策略仅用于打通工程闭环与验证撮合/日志口径，**不是**原版 AI 决策；
+> 后续对齐 Python `EpisodeRunner` 的逐根口径与经验卡检索排序。
 
 ## 5. 已知差异与风险
 

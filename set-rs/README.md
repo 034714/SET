@@ -2,8 +2,9 @@
 
 本目录是 Self-Evolving Trader 的 **Rust 全量重写**工作区。Python 版（仓库根目录的 `sim/`、`web/`、`microstructure/`）保留为**行为基准与参考实现**，在 Rust 各模块通过一致性测试前不删除。
 
-> 状态：核心地基 + 模拟撮合/风控/规则/标签/LLM 客户端 + 本地 Web 控制台已完成，
-> 70 个单测通过；回测 Runner、交易所私有下单、原生 GUI 仍在迁移中。
+> 状态：核心地基 + 模拟撮合/风控/规则/标签/LLM 客户端 + 可替换策略源（EMA/AI 决策映射）
+> + 回测自动沉淀经验卡 + 本地 Web 控制台已完成，75 个单测通过；
+> 实时行情驱动的模拟盘、交易所私有下单、原生 GUI 仍在迁移中。
 
 ## 快速开始（Windows 单 exe）
 
@@ -17,7 +18,9 @@ SET.exe backtest data.csv     # EMA 基线策略逐根回测，打印胜率/净R
 SET.exe data inspect sample.csv
 ```
 
-控制台「交易总览」可直接填写 CSV 路径运行回测，结果会并入交易日志。
+控制台「交易总览」可直接填写 CSV 路径运行回测，结果会并入交易日志并自动沉淀经验卡；
+也可点「AI 分析当前数据」调用 OpenAI 兼容模型（需 `AI_API_KEY`），返回完整价位，
+确认后可一键填入手动下单表单（仅模拟记录，不自动下单）。
 
 数据默认存于 `%APPDATA%\SET`（`cards/` 经验卡、`trades.jsonl` 交易日志、
 `settings.json` 模式与确认级别）；也可用 `--data-dir` 或环境变量 `SET_DATA_DIR` 指定。
