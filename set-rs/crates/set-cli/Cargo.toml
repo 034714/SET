@@ -14,5 +14,6 @@ path = "src/main.rs"
 set-core = { path = "../set-core" }
 set-broker = { path = "../set-broker" }
 set-data = { path = "../set-data" }
+set-engine = { path = "../set-engine" }
 set-web = { path = "../set-web" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }

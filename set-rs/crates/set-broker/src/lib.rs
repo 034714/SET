@@ -21,7 +21,7 @@ pub use intent::{OrderIntent, OrderSource};
 pub use journal::{JournalSummary, TradeJournal, TradeRecord};
 pub use mode::{LiveConfirm, TradingMode};
 pub use paper::{
-    ExecutionCosts, ExitReason, ExitAdvance, PaperBroker, Position,
+    ExecutionCosts, ExitReason, ExitAdvance, ExitRecord, PaperBroker, Position,
 };
 pub use risk::{RiskError, RiskLimits, RiskManager};
 pub use rules::{

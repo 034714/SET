@@ -92,6 +92,20 @@
 <main>
   <!-- 交易总览 -->
   <section id="tab-trades" class="tab active">
+    <div class="panel">
+      <h2>运行回测（EMA 基线策略，非 AI 决策）</h2>
+      <div class="row" style="align-items:flex-end">
+        <div style="flex:1;min-width:240px">
+          <label>CSV 数据路径（含 time/open/high/low/close 列）</label>
+          <input id="btPath" placeholder="例如 D:\data\BTCUSDT_15m.csv">
+        </div>
+        <div style="width:110px"><label>数量</label><input id="btQty" type="number" step="any" value="0.1"></div>
+        <div style="width:90px"><label>快 EMA</label><input id="btFast" type="number" value="9"></div>
+        <div style="width:90px"><label>慢 EMA</label><input id="btSlow" type="number" value="21"></div>
+        <button class="primary" onclick="runBacktest()">运行并写入日志</button>
+      </div>
+      <div id="btResult" class="hint" style="margin-top:10px"></div>
+    </div>
     <div class="cards" id="summaryCards"></div>
     <div class="panel">
       <h2>交易记录（AI / 手动）</h2>
@@ -401,6 +415,23 @@ async function resetRules(){
     enforce_min_tp1_distance:true, rr_min:1.0, rr_max:1.5, min_tp1_atr:3.0
   })});
   await loadRules(); toast('已恢复默认规则');
+}
+
+async function runBacktest(){
+  const path=$('btPath').value.trim();
+  if(!path){ toast('请填写 CSV 路径',true); return; }
+  $('btResult').textContent='运行中…';
+  try{
+    const d=await api('/api/backtest',{method:'POST',body:JSON.stringify({
+      path, qty:parseFloat($('btQty').value),
+      fast:parseInt($('btFast').value), slow:parseInt($('btSlow').value)
+    })});
+    $('btResult').innerHTML=`完成：K线 ${d.bars}，信号 ${d.signals}，平仓 ${d.closed}，
+      胜率 ${(d.win_rate*100).toFixed(1)}%，累计净 R <b class="${d.total_net_r>=0?'pos':'neg'}">${d.total_net_r.toFixed(2)}</b>。
+      已写入下方交易日志。`;
+    toast('回测完成');
+    loadTrades();
+  }catch(e){ $('btResult').textContent=''; toast(e.message,true); }
 }
 
 async function loadAll(){ await loadMode(); await loadRules(); await loadTrades(); await loadCards(); }

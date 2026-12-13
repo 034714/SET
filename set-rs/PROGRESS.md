@@ -120,6 +120,23 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - CI（`.github/workflows/ci.yml`）Windows 产物改为 `SET.exe` 并附带使用说明，
   打包为 `SET-windows-x86_64`；release 单文件约 1.9 MB（strip + thin LTO）。
 
+## 4.3 回测/模拟自动交易闭环（本轮新增）
+
+- 新 crate `set-engine`：`BacktestRunner` 逐根 K 线运行。当前内置**确定性
+  EMA 金叉/死叉 + ATR 止损止盈**基线（无 LLM 也能跑通），信号在收盘确认、
+  次根开盘提交（避免未来函数），经 `PaperBroker` 完成 TP1 半仓、TP2/止损/超时，
+  产出 `TradeRecord` 与汇总（胜率、累计/平均净 R）。
+- `PaperBroker` 新增 `exits: Vec<ExitRecord>`（含出场原因、价格、时间、扣成本净 R），
+  供引擎与交易日志使用。
+- CLI：`set-cli backtest <csv> [--qty] [--fast] [--slow]`，打印汇总与最近交易。
+- Web：`POST /api/backtest`（`{path,qty,fast,slow}`）读取 CSV、运行并把结果
+  重新编号并入持久化交易日志；交易总览页新增"运行回测"面板。
+- 引擎单测 2 个（合成数据跑通、宽松规则也可运行）；全工作区测试通过。
+
+> 说明：该基线策略仅用于打通工程闭环与验证撮合/日志口径，**不是**原版 AI 决策；
+> 下一步把 `set-decision` 的 LLM 信号（含经验卡检索）作为可替换信号源接入同一 Runner，
+> 并对齐 Python `EpisodeRunner` 的逐根口径。
+
 ## 5. 已知差异与风险
 
 - 成交当根的精细区间推断（Python `_entry_bar_exit`）目前用统一保守 OHLC 规则，

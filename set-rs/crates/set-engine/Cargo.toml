@@ -1,0 +1,15 @@
+[package]
+name = "set-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "逐根 K 线回测/模拟运行器：指标信号 → 挂单 → 撮合 → 平仓 → 交易日志"
+
+[dependencies]
+set-core = { path = "../set-core" }
+set-broker = { path = "../set-broker" }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

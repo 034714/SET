@@ -9,7 +9,9 @@ description = "SET 本地 Web 控制台（经验卡/交易日志/手动下单/�
 [dependencies]
 set-core = { path = "../set-core" }
 set-broker = { path = "../set-broker" }
+set-data = { path = "../set-data" }
 set-decision = { path = "../set-decision" }
+set-engine = { path = "../set-engine" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync"] }

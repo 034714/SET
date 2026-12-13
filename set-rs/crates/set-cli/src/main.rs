@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use set_broker::{RiskLimits, RiskManager};
 use set_core::config::StrategyConfig;
 use set_data::{BarSource, CsvBarSource};
+use set_engine::{BacktestRunner, EngineConfig};
 
 fn print_help() {
     println!(
@@ -25,10 +26,12 @@ fn print_help() {
          \x20 set-cli --version              显示版本\n\
          \x20 set-cli --help                 显示帮助\n\
          \x20 set-cli serve [--port 8777] [--data-dir DIR] [--no-open]\n\
+         \x20 set-cli backtest <csv> [--qty 0.1] [--fast 9] [--slow 21]\n\
          \x20 set-cli data inspect <csv>    概览 CSV K 线数据\n\
          \n\
          serve 启动本地 Web 控制台（经验卡/交易日志/手动记录/模式设置）。\n\
-         说明: 回测/实盘下单/原生 GUI 将在后续版本提供。",
+         backtest 用 EMA 基线策略逐根回测并打印结果（非 AI 决策）。\n\
+         说明: AI 决策/实盘下单/原生 GUI 将在后续版本提供。",
         ver = set_core::version()
     );
 }
@@ -66,6 +69,79 @@ fn open_browser(url: &str) {
         std::thread::sleep(std::time::Duration::from_millis(600));
         open_url(&url);
     });
+}
+
+fn cmd_backtest(path: &str, args: &[String]) -> i32 {
+    let mut qty = 0.1f64;
+    let mut fast = 9usize;
+    let mut slow = 21usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--qty" if i + 1 < args.len() => {
+                qty = args[i + 1].parse().unwrap_or(0.1);
+                i += 2;
+            }
+            "--fast" if i + 1 < args.len() => {
+                fast = args[i + 1].parse().unwrap_or(9);
+                i += 2;
+            }
+            "--slow" if i + 1 < args.len() => {
+                slow = args[i + 1].parse().unwrap_or(21);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let bars = match CsvBarSource::new(path).load() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("读取数据失败: {e}");
+            return 1;
+        }
+    };
+    let need = slow + 2;
+    if bars.len() < need {
+        eprintln!("K 线不足（需要至少 {need} 根），当前 {} 根", bars.len());
+        return 2;
+    }
+
+    let cfg = EngineConfig {
+        qty,
+        fast,
+        slow,
+        ..EngineConfig::default()
+    };
+    let result = BacktestRunner::new(cfg).run(&bars);
+
+    println!("=== 回测结果（EMA 金叉/死叉基线，非 AI 决策）===");
+    println!("K 线: {}  信号: {}  平仓: {}", result.bars, result.signals, result.closed);
+    println!(
+        "胜率: {:.1}%  累计净 R: {:.2}  平均: {:.2}R",
+        result.win_rate * 100.0,
+        result.total_net_r,
+        if result.closed > 0 {
+            result.total_net_r / result.closed as f64
+        } else {
+            0.0
+        }
+    );
+    println!("--- 最近 10 笔 ---");
+    for r in result.records.iter().rev().take(10) {
+        println!(
+            "#{:<3} {:<5} 入场 {:.2} SL {:.2} TP1 {:.2} TP2 {:.2} 结果 {:<6} 净R {:+.2}",
+            r.order_id,
+            if r.side == set_broker::Side::Long { "多" } else { "空" },
+            r.entry,
+            r.sl,
+            r.tp1,
+            r.tp2,
+            r.outcome.as_deref().unwrap_or("-"),
+            r.net_r.unwrap_or(0.0)
+        );
+    }
+    0
 }
 
 fn cmd_serve(args: &[String]) -> i32 {
@@ -150,6 +226,16 @@ fn main() {
     // 子命令：serve（本地 Web 控制台）
     if args.get(1).map(|s| s.as_str()) == Some("serve") {
         std::process::exit(cmd_serve(&args[2..]));
+    }
+
+    // 子命令：backtest <csv>
+    if args.get(1).map(|s| s.as_str()) == Some("backtest") {
+        if let Some(path) = args.get(2) {
+            std::process::exit(cmd_backtest(path, &args[3..]));
+        } else {
+            eprintln!("用法: set-cli backtest <csv> [--qty 0.1] [--fast 9] [--slow 21]");
+            std::process::exit(2);
+        }
     }
 
     // 子命令：data inspect <path>

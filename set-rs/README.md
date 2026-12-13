@@ -13,8 +13,11 @@
 ```powershell
 SET.exe serve                 # 启动控制台并自动打开浏览器（默认 127.0.0.1:8777）
 SET.exe serve --port 9000 --no-open
+SET.exe backtest data.csv     # EMA 基线策略逐根回测，打印胜率/净R/最近交易
 SET.exe data inspect sample.csv
 ```
+
+控制台「交易总览」可直接填写 CSV 路径运行回测，结果会并入交易日志。
 
 数据默认存于 `%APPDATA%\SET`（`cards/` 经验卡、`trades.jsonl` 交易日志、
 `settings.json` 模式与确认级别）；也可用 `--data-dir` 或环境变量 `SET_DATA_DIR` 指定。

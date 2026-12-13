@@ -1,0 +1,333 @@
+//! 逐根 K 线回测/模拟运行器。
+//!
+//! 当前内置一个**确定性的 EMA 金叉/死叉 + ATR 止损止盈**基线策略，用于在没有
+//! LLM 时也能跑通"信号→挂单→撮合→TP1 半仓/TP2/止损/超时→交易日志"的完整闭环。
+//! 后续会把 LLM 决策（`set-decision`）作为可替换的信号源接入同一运行器。
+//!
+//! 口径：信号在第 i 根收盘确认，订单在第 i+1 根开盘提交（避免未来函数）；
+//! 成交与出场由 [`set_broker::PaperBroker`] 按保守 OHLC 规则处理。
+
+use std::collections::{HashMap, HashSet};
+
+use serde::Serialize;
+
+use set_broker::{
+    enforce_levels, ExecutionCosts, ExitReason, Order, OrderKind, RulePolicy, Side,
+    TradeJournal, TradeRecord,
+};
+use set_core::indicators::{atr, ema};
+use set_core::model::Bar;
+
+/// 回测引擎参数。
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub symbol: String,
+    pub fast: usize,
+    pub slow: usize,
+    pub atr_period: usize,
+    /// 止损距离 = atr_sl_mult × ATR。
+    pub atr_sl_mult: f64,
+    /// TP1 盈亏比（相对初始风险）。
+    pub rr: f64,
+    /// TP2 盈亏比（相对初始风险）。
+    pub tp2_r_mult: f64,
+    /// 最大持仓 K 线数，超时按当根收盘强平。
+    pub max_hold_bars: usize,
+    pub qty: f64,
+    pub costs: ExecutionCosts,
+    pub policy: RulePolicy,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            symbol: "BTCUSDT".to_string(),
+            fast: 9,
+            slow: 21,
+            atr_period: 14,
+            atr_sl_mult: 1.5,
+            rr: 1.2,
+            tp2_r_mult: 2.0,
+            max_hold_bars: 50,
+            qty: 0.1,
+            costs: ExecutionCosts::default(),
+            policy: RulePolicy::default(),
+        }
+    }
+}
+
+/// 回测结果。
+#[derive(Debug, Clone, Serialize)]
+pub struct BacktestResult {
+    pub bars: usize,
+    pub signals: usize,
+    pub closed: usize,
+    pub final_net_r: f64,
+    pub win_rate: f64,
+    pub total_net_r: f64,
+    pub records: Vec<TradeRecord>,
+}
+
+/// 回测运行器。
+#[derive(Debug, Clone)]
+pub struct BacktestRunner {
+    cfg: EngineConfig,
+}
+
+impl BacktestRunner {
+    pub fn new(cfg: EngineConfig) -> Self {
+        Self { cfg }
+    }
+
+    pub fn run(&self, bars: &[Bar]) -> BacktestResult {
+        let n = bars.len();
+        let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
+        let highs: Vec<f64> = bars.iter().map(|b| b.high).collect();
+        let lows: Vec<f64> = bars.iter().map(|b| b.low).collect();
+
+        let ema_f = ema(&closes, self.cfg.fast);
+        let ema_s = ema(&closes, self.cfg.slow);
+        let atr_v = atr(&highs, &lows, &closes, self.cfg.atr_period);
+
+        let mut broker = set_broker::PaperBroker::new(self.cfg.costs);
+        let mut journal = TradeJournal::new();
+
+        // 已提交订单的价位（成交当根可能已平仓，需保留用于建交易记录）。
+        let mut orders: HashMap<u64, Order> = HashMap::new();
+        let mut opened: HashSet<u64> = HashSet::new();
+        let mut seen_fills = 0usize;
+        let mut open_id: Option<u64> = None;
+        let mut entry_bar: Option<usize> = None;
+
+        // 上一根收盘产生、待本根开盘提交的信号。
+        let mut pending: Option<(Side, f64)> = None;
+        let mut signals = 0usize;
+
+        let warmup = self.cfg.fast.max(self.cfg.slow).max(self.cfg.atr_period) + 1;
+
+        for i in 0..n {
+            // 1) 信号在本根开盘提交（避免用当根收盘成交的未来函数）。
+            if let Some((side, atr_value)) = pending.take() {
+                if broker.position.is_none() && broker.pending.is_empty() && atr_value > 0.0 {
+                    let entry = bars[i].open;
+                    let risk = self.cfg.atr_sl_mult * atr_value;
+                    let (sl, tp1, tp2) = match side {
+                        Side::Long => (
+                            entry - risk,
+                            entry + self.cfg.rr * risk,
+                            entry + self.cfg.tp2_r_mult * risk,
+                        ),
+                        Side::Short => (
+                            entry + risk,
+                            entry - self.cfg.rr * risk,
+                            entry - self.cfg.tp2_r_mult * risk,
+                        ),
+                    };
+                    // 应用规则（方向/盈亏比/TP2 顺序/最小距离）；规则报错时回退到原始价位。
+                    let (sl, tp1, tp2) = match enforce_levels(
+                        side,
+                        entry,
+                        sl,
+                        tp1,
+                        tp2,
+                        atr_value,
+                        &self.cfg.policy,
+                    ) {
+                        Ok(e) => (e.sl, e.tp1, e.tp2),
+                        Err(_) => (sl, tp1, tp2),
+                    };
+                    let order = Order::new(
+                        0,
+                        self.cfg.symbol.clone(),
+                        side,
+                        OrderKind::Limit,
+                        self.cfg.qty,
+                        Some(entry),
+                        Some(sl),
+                        Some(tp1),
+                        Some(tp2),
+                        bars[i].time,
+                    );
+                    let id = broker.submit(order.clone());
+                    orders.insert(id, order);
+                }
+            }
+
+            // 2) 推进本根 K 线（挂单成交 + 持仓出场）。
+            broker.on_bar(&bars[i]);
+
+            // 3) 处理新增成交：首笔为开仓，建立交易记录。
+            for fill in &broker.fills[seen_fills..] {
+                if !opened.contains(&fill.order_id) {
+                    opened.insert(fill.order_id);
+                    if let Some(order) = orders.get(&fill.order_id) {
+                        let rec = TradeRecord::open(
+                            fill.order_id,
+                            order.symbol.clone(),
+                            order.side,
+                            fill.price,
+                            order.sl.unwrap_or(fill.price),
+                            order.tp1.unwrap_or(fill.price),
+                            order.tp2.unwrap_or(fill.price),
+                            order.qty,
+                            fill.time,
+                        );
+                        journal.open(rec);
+                        open_id = Some(fill.order_id);
+                        entry_bar = Some(i);
+                    }
+                }
+            }
+            seen_fills = broker.fills.len();
+
+            // 4) 处理平仓事件。
+            while let Some(ex) = broker.exits.pop() {
+                if let Some(id) = open_id {
+                    if id == ex.order_id {
+                        journal.close(
+                            id,
+                            ex.price,
+                            ex.time,
+                            ex.reason.as_str(),
+                            ex.net_r,
+                        );
+                        open_id = None;
+                        entry_bar = None;
+                    }
+                }
+            }
+
+            // 5) 超时强平（按当根收盘）。
+            if broker.has_position() {
+                if let Some(eb) = entry_bar {
+                    if i - eb >= self.cfg.max_hold_bars {
+                        broker.force_close(bars[i].close, bars[i].time);
+                        while let Some(ex) = broker.exits.pop() {
+                            if let Some(id) = open_id {
+                                if id == ex.order_id {
+                                    journal.close(
+                                        id,
+                                        ex.price,
+                                        ex.time,
+                                        ExitReason::Timeout.as_str(),
+                                        ex.net_r,
+                                    );
+                                    open_id = None;
+                                    entry_bar = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 6) 收盘确认金叉/死叉，延迟到下一根开盘。
+            if i >= warmup && i + 1 < n && broker.position.is_none() && broker.pending.is_empty() {
+                if let (Some(f0), Some(f1), Some(s0), Some(s1), Some(a)) = (
+                    ema_f.get(i - 1).copied(),
+                    ema_f.get(i).copied(),
+                    ema_s.get(i - 1).copied(),
+                    ema_s.get(i).copied(),
+                    atr_v.get(i).copied(),
+                ) {
+                    if f0.is_finite() && f1.is_finite() && s0.is_finite() && s1.is_finite() && a > 0.0
+                    {
+                        if f0 <= s0 && f1 > s1 {
+                            pending = Some((Side::Long, a));
+                            signals += 1;
+                        } else if f0 >= s0 && f1 < s1 {
+                            pending = Some((Side::Short, a));
+                            signals += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7) 末尾按最后收盘价强平剩余持仓。
+        if broker.has_position() {
+            if let Some(last) = bars.last() {
+                broker.force_close(last.close, last.time);
+                while let Some(ex) = broker.exits.pop() {
+                    if let Some(id) = open_id {
+                        if id == ex.order_id {
+                            journal.close(
+                                id,
+                                ex.price,
+                                ex.time,
+                                ex.reason.as_str(),
+                                ex.net_r,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let summary = journal.summary();
+        BacktestResult {
+            bars: n,
+            signals,
+            closed: summary.closed,
+            final_net_r: summary.total_net_r,
+            win_rate: summary.win_rate,
+            total_net_r: summary.total_net_r,
+            records: journal.records().to_vec(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use set_core::model::Bar;
+
+    fn synthetic_bars() -> Vec<Bar> {
+        // 先跌后涨再跌，制造若干交叉；价格在 100 附近。
+        let mut bars = Vec::new();
+        let mut price: f64 = 100.0;
+        let seq = [
+            -1.0, -0.8, -0.6, -0.4, -0.2, 0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.0, 0.8,
+            0.5, 0.2, -0.1, -0.3, -0.5, -0.7, -0.9, -1.0, -0.8, -0.5, -0.2, 0.1,
+            0.4, 0.7, 1.0, 1.2, 1.1,
+        ];
+        for (i, d) in seq.iter().enumerate() {
+            let open = price;
+            let close = price + d;
+            let high = open.max(close) + 0.1;
+            let low = open.min(close) - 0.1;
+            bars.push(Bar {
+                time: 1_700_000_000 + (i as i64) * 900,
+                open,
+                high,
+                low,
+                close,
+                volume: 100.0,
+            });
+            price = close;
+        }
+        bars
+    }
+
+    #[test]
+    fn runs_without_panic_and_produces_summary() {
+        let runner = BacktestRunner::new(EngineConfig::default());
+        let result = runner.run(&synthetic_bars());
+        assert_eq!(result.bars, 30);
+        // 结果可序列化。
+        let json = serde_json::to_value(&result).unwrap();
+        assert!(json["bars"].is_number());
+        // 所有记录要么已平仓，要么在末尾被强平（不应残留未闭合）。
+        for r in &result.records {
+            assert!(r.is_closed(), "存在未平仓记录: {}", r.order_id);
+        }
+    }
+
+    #[test]
+    fn permissive_policy_still_runs() {
+        let mut cfg = EngineConfig::default();
+        cfg.policy = RulePolicy::permissive();
+        let result = BacktestRunner::new(cfg).run(&synthetic_bars());
+        assert_eq!(result.bars, 30);
+    }
+}

@@ -13,6 +13,7 @@ members = [
     "crates/set-data",
     "crates/set-exchange",
     "crates/set-decision",
+    "crates/set-engine",
     "crates/set-web",
     "crates/set-cli",
 ]

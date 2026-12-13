@@ -145,6 +145,29 @@ pub enum ExitReason {
     Timeout,
 }
 
+impl ExitReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExitReason::None => "none",
+            ExitReason::StopLoss => "止损",
+            ExitReason::TakeProfit1 => "止盈1",
+            ExitReason::TakeProfit2 => "止盈2",
+            ExitReason::Timeout => "超时平仓",
+        }
+    }
+}
+
+/// 一笔完整平仓事件（用于交易日志/复盘）。
+#[derive(Debug, Clone)]
+pub struct ExitRecord {
+    pub order_id: u64,
+    pub reason: ExitReason,
+    pub price: f64,
+    pub time: i64,
+    /// 已扣成本的净 R。
+    pub net_r: f64,
+}
+
 /// 一根 K 线的出场推进结果。
 #[derive(Debug, Clone)]
 pub struct ExitAdvance {
@@ -171,6 +194,8 @@ pub struct PaperBroker {
     pub pending: Vec<Order>,
     pub position: Option<Position>,
     pub fills: Vec<Fill>,
+    /// 每次完整平仓产生的事件（TP1 半仓不在这里，仅最终平仓）。
+    pub exits: Vec<ExitRecord>,
     next_order_id: u64,
 }
 
@@ -309,7 +334,17 @@ impl PaperBroker {
             time,
         };
         self.fills.push(fill.clone());
-        let _ = reason;
+
+        let avg_exit = pos.avg_exit(price);
+        let cost_r = self.costs.cost_r(pos.entry, avg_exit, pos.initial_risk);
+        let net_r = pos.realized_r - cost_r;
+        self.exits.push(ExitRecord {
+            order_id: pos.order_id,
+            reason,
+            price,
+            time,
+            net_r,
+        });
         fill
     }
 

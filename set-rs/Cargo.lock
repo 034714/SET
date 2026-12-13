@@ -942,6 +942,7 @@ dependencies = [
  "set-broker",
  "set-core",
  "set-data",
+ "set-engine",
  "set-web",
  "tokio",
 ]
@@ -973,6 +974,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "set-engine"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "set-broker",
+ "set-core",
+]
+
+[[package]]
 name = "set-exchange"
 version = "0.1.0"
 dependencies = [
@@ -994,7 +1005,9 @@ dependencies = [
  "serde_json",
  "set-broker",
  "set-core",
+ "set-data",
  "set-decision",
+ "set-engine",
  "tokio",
 ]
 

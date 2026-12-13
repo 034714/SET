@@ -21,7 +21,9 @@ use serde_json::{json, Value};
 use set_broker::{
     LiveConfirm, OrderKind, RulePolicy, Side, TradeJournal, TradeRecord, TradingMode,
 };
+use set_data::{BarSource, CsvBarSource};
 use set_decision::{CardStore, ExperienceCard};
+use set_engine::{BacktestRunner, EngineConfig};
 
 #[derive(RustEmbed)]
 #[folder = "static"]
@@ -303,6 +305,57 @@ async fn set_rules(State(st): State<AppState>, Json(req): Json<RulePolicy>) -> A
     ok(json!({ "ok": true, "rules": req }))
 }
 
+// ---------- 回测 ----------
+
+#[derive(Deserialize)]
+struct BacktestReq {
+    path: String,
+    qty: Option<f64>,
+    fast: Option<usize>,
+    slow: Option<usize>,
+}
+
+async fn run_backtest(
+    State(st): State<AppState>,
+    Json(req): Json<BacktestReq>,
+) -> ApiResult {
+    let bars = CsvBarSource::new(&req.path)
+        .load()
+        .map_err(|e| bad(format!("读取 CSV 失败: {e}")))?;
+    if bars.len() < 25 {
+        return Err(bad(format!("K 线不足（当前 {} 根，至少约 25 根）", bars.len())));
+    }
+
+    let cfg = EngineConfig {
+        qty: req.qty.unwrap_or(0.1),
+        fast: req.fast.unwrap_or(9),
+        slow: req.slow.unwrap_or(21),
+        ..EngineConfig::default()
+    };
+    let result = BacktestRunner::new(cfg).run(&bars);
+
+    // 并入持久化交易日志（重新分配订单号，避免与既有记录冲突）。
+    let mut journal = st.journal.lock().unwrap();
+    let mut next_id = journal.records().iter().map(|r| r.order_id).max().unwrap_or(0) + 1;
+    for mut rec in result.records.clone() {
+        rec.order_id = next_id;
+        next_id += 1;
+        journal.open(rec);
+    }
+    drop(journal);
+    st.save_journal();
+
+    ok(json!({
+        "ok": true,
+        "bars": result.bars,
+        "signals": result.signals,
+        "closed": result.closed,
+        "win_rate": result.win_rate,
+        "total_net_r": result.total_net_r,
+        "records": result.records,
+    }))
+}
+
 // ---------- 手动下单（仅记录模拟交易） ----------
 
 async fn manual_order(
@@ -397,6 +450,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/trades/summary", get(trades_summary))
         .route("/api/mode", get(get_mode).post(set_mode))
         .route("/api/rules", get(get_rules).post(set_rules))
+        .route("/api/backtest", post(run_backtest))
         .route("/api/orders/manual", post(manual_order))
         .with_state(state)
 }
