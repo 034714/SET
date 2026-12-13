@@ -4,6 +4,7 @@ __pycache__/
 .venv/
 venv/
 .env
+/sim/local_dates.json
 
 # 运行产物
 data/market_snapshots.sqlite3*

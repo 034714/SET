@@ -1,4 +1,4 @@
-"""下跌段定向：只在 2026 的下跌行情段挑开局点，跑局填满 极速下跌/下跌通道 的卡。
+"""下跌段定向：只在采样窗口内的下跌行情段挑开局点，跑局填满 极速下跌/下跌通道 的卡。
 
 下跌段判定（M15，warmup 窗口末端那根）：
 - 收盘在 EMA20 下方
@@ -81,14 +81,14 @@ def make_cycle_picker(cycle: str):
                 continue
             if is_cycle_at(df, i, cycle):
                 return i
-        # 找不到就退回随机(该周期行情在2026太少)
+        # 窗口内该周期行情不足时退回随机选取
         from .engine import pick_start
         return pick_start(df, rng, True)
     return picker
 
 
 def pick_downtrend_start(df, rng: random.Random) -> int:
-    """在 2026 下跌段里随机挑一个开局点。"""
+    """在采样窗口内的下跌段里随机挑一个开局点。"""
     lo = C.WARMUP_BARS + C.ATR_PERIOD + 1
     hi = len(df) - C.MAX_BARS - 2
     s_lo, s_hi = C.SAMPLE_START, C.SAMPLE_END
@@ -101,11 +101,11 @@ def pick_downtrend_start(df, rng: random.Random) -> int:
         if is_downtrend_at(df, i):
             return i
         cand.append(i)
-    raise RuntimeError("2026 下跌段里找不到开局点")
+    raise RuntimeError("采样窗口内找不到合适的下跌段开局点")
 
 
 def count_downtrend_points(df) -> int:
-    """统计 2026 里有多少根满足下跌段(供预估)。"""
+    """统计采样窗口内有多少根满足下跌段(供预估)。"""
     s_lo, s_hi = C.SAMPLE_START, C.SAMPLE_END
     lo = C.WARMUP_BARS + C.ATR_PERIOD + 1
     hi = len(df) - C.MAX_BARS - 2

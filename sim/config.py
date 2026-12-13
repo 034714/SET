@@ -1,4 +1,6 @@
 """全局配置。改默认规则就改这里。"""
+import datetime as _dt
+import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,17 +48,24 @@ def set_timeframe(base_interval: str):
 # 预设品种（也可手动输入，程序会去币安核对）
 PRESET_SYMBOLS = ["XAUUSDT", "XAGUSDT", "BTCUSDT", "ETHUSDT", "SOLUSDT"]
 
-# 训练期 / 测试期切分（按 K 线收盘时间，秒级 Unix）
-# 用户设定：训练和测试都用 2026，不分期，全部算训练期（能写卡）
-import datetime as _dt
-def _ts(y, m=1, d=1):
-    return int(_dt.datetime(y, m, d, tzinfo=_dt.timezone.utc).timestamp())
-TRAIN_END = _ts(2027, 1, 1)     # < 这个时间 = 训练期（2026 全在内）
-TEST_START = TRAIN_END          # >= 这个时间 = 测试期
+def _load_dates(path):
+    """本地 JSON：train_end、sample_start、sample_end，均为 YYYY-MM-DD（UTC）。
+    未设置时使用全部历史数据，不划出独立测试期。
+    """
+    if not path.exists():
+        return 2**63 - 1, -(2**63), 2**63 - 1
+    dates = json.loads(path.read_text(encoding='utf-8-sig'))
+    def timestamp(key):
+        day = _dt.date.fromisoformat(dates[key])
+        return int(_dt.datetime.combine(day, _dt.time(), _dt.timezone.utc).timestamp())
+    start, end = timestamp('sample_start'), timestamp('sample_end')
+    if start >= end:
+        raise ValueError('sample_start 必须早于 sample_end')
+    return timestamp('train_end'), start, end
 
-# 抽行情只在这个时间窗内随机挑开局点（固定 2026）
-SAMPLE_START = _ts(2026, 1, 1)
-SAMPLE_END = _ts(2027, 1, 1)
+
+TRAIN_END, SAMPLE_START, SAMPLE_END = _load_dates(Path(__file__).with_name('local_dates.json'))
+TEST_START = TRAIN_END
 
 # 一局参数
 WARMUP_BARS = 200               # AI 开局先看多少根（给出上下价和周期）
