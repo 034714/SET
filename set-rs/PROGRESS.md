@@ -7,7 +7,8 @@
 
 ## 1. 当前状态（可编译、可测试、CI 绿）
 
-工作区 `set-rs/`，5 个 crate，**58 个单元测试全部通过**，release 构建通过。
+工作区 `set-rs/`，5 个 crate，**111 个单元测试全部通过**，release 构建通过；
+桌面端 `cargo check --features desktop` 通过（Tauri 2 单实例/托盘）。
 
 ### 规则与风控的可配置性
 
@@ -23,7 +24,7 @@
 | `set-core` | 配置/周期/数据路径、EMA 与 Wilder ATR（对齐 pandas 口径）、K 线/周期模型 | ✅ 11 测试 |
 | `set-broker` | 订单/成交/账户、TP1 盈亏比与点距校验、**可开关规则策略**、风控限额/熔断（限额可关、熔断常驻）、**OHLC 模拟撮合（TP1 半仓/成本 R）**、交易模式（回测/模拟/实盘） | ✅ 26 测试 |
 | `set-data` | CSV/内存数据源（秒/毫秒自动识别、排序去重）；parquet 待接入 | ✅ 5 测试 |
-| `set-exchange` | 交易所枚举、交易对归一化、`MarketData` trait、**币安现货公共行情**（K 线/最新价） | ✅ 6 测试 |
+| `set-exchange` | 交易所枚举/归一化、`MarketData` trait；公共行情 **Binance/Bybit/OKX/Gate/火币**；私有 HMAC：Binance(SHA256)、Gate(SHA512)、火币(SHA256+Base64)，含余额/限价单/撤单与 `allow_trading` 安全开关 | ✅ 35 测试 |
 | `set-decision` | 三重障碍标签（MFE/MAE/TP/SL/时间）、OpenAI 兼容 LLM 客户端（重试/脱敏） | ✅ 10 测试 |
 | `set-cli` | 版本/自检、`data inspect <csv>` | ✅ 可运行 |
 
@@ -292,7 +293,19 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   Web 实时会话走通用 `ExchangeId::from_str` + `MarketSource::from_id`，无需额外改动。
 - 测试：set-exchange 35 个通过；全工作区 111 个通过。真实联网与下单需用户在本机用密钥验证。
 - **MT5 说明**：MetaTrader 5 无公开 REST/HMAC 接口，必须经本地 MT5 终端 + EA/Python 桥接，
-  不能像交易所那样直连；集成方案见 `docs/MT5_BRIDGE.md`（如已创建）。
+  不能像交易所那样直连；集成方案见 `docs/MT5_BRIDGE.md`。
+
+### Web 控制台界面美化与接入状态面板（2026-12-13）
+
+- 视觉：渐变背景/标题、卡片与面板阴影、悬停上浮、按钮焦点环与按压反馈、自定义滚动条、
+  tab 下划线动画、状态点脉冲、数字等宽（`tabular-nums`）、移动端横向滚动优化。
+- 功能：价格按量级自适应小数位（`fmtPrice`，适配低价币）；交易对输入随交易所显示原生格式提示
+  （Gate `BTC_USDT`、火币 `btcusdt`）；实时页新增运行状态横幅（交易所/交易对/周期/数量/最新价/持仓）；
+  AI 会话展示最近调用时间 `ai_last_at`；设置页新增「交易所接入状态」表，明确各所行情/签名/下单边界
+  与 MT5 桥接路径；页脚补充合规提示。
+- 纯静态 vanilla JS，无构建链；`node` 解析校验通过，不影响 Rust 测试。
+- 仍未开放：前端密钥录入/加密存储、私有余额与真实下单/撤单路由（需二次确认、风控联调）；
+  Bybit/OKX 私有签名；MT5 Rust 直连（待本地桥契约确认）。
 
 ## 6. 提交与 CI
 

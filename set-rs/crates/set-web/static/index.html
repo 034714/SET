@@ -9,70 +9,111 @@
     --bg:#0e1418; --panel:#161f26; --panel2:#1d2932; --line:#2a3944;
     --txt:#e6eef3; --muted:#8aa0ad; --teal:#2dd4bf; --amber:#f5b544;
     --red:#f06a6a; --green:#4ade80; --blue:#5eb6ff;
+    --shadow:0 8px 24px rgba(0,0,0,.35);
+    --radius:14px;
   }
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--txt);
-    font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;font-size:14px}
+  html{scroll-behavior:smooth}
+  body{margin:0;background:
+      radial-gradient(1100px 420px at 80% -8%, rgba(45,212,191,.08), transparent 60%),
+      radial-gradient(900px 380px at -10% 0%, rgba(94,182,255,.07), transparent 55%),
+      var(--bg);
+    color:var(--txt);
+    font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;font-size:14px;line-height:1.5}
+  ::selection{background:rgba(45,212,191,.28)}
+  ::-webkit-scrollbar{width:10px;height:10px}
+  ::-webkit-scrollbar-thumb{background:#2c3d49;border-radius:8px;border:2px solid var(--bg)}
+  ::-webkit-scrollbar-thumb:hover{background:#3a505e}
   header{display:flex;align-items:center;gap:14px;padding:14px 22px;border-bottom:1px solid var(--line);
-    background:linear-gradient(180deg,#132029,#0e1418);position:sticky;top:0;z-index:5}
-  header h1{font-size:17px;margin:0;letter-spacing:.5px}
+    background:rgba(15,24,30,.82);backdrop-filter:blur(10px);position:sticky;top:0;z-index:5}
+  header h1{font-size:17px;margin:0;letter-spacing:.5px;
+    background:linear-gradient(90deg,#e6eef3,#7fe7d8);-webkit-background-clip:text;background-clip:text;color:transparent}
   header .sub{color:var(--muted);font-size:12px}
-  .badge{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--line)}
+  .badge{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--line);white-space:nowrap}
   .b-paper{color:var(--blue);border-color:#2c4a63;background:#152635}
   .b-live{color:var(--red);border-color:#5a2b2b;background:#2c1717}
   .b-backtest{color:var(--muted);background:#1a232a}
   .spacer{flex:1}
   button{cursor:pointer;border:1px solid var(--line);background:var(--panel2);color:var(--txt);
-    padding:7px 14px;border-radius:8px;font-size:13px;transition:.15s}
-  button:hover{border-color:var(--teal);color:var(--teal)}
-  button.primary{background:#0f3d38;border-color:#1c6b62;color:#a7f3ea}
-  button.primary:hover{background:#14504a}
+    padding:7px 14px;border-radius:9px;font-size:13px;transition:all .15s ease;font-weight:500}
+  button:hover{border-color:var(--teal);color:var(--teal);transform:translateY(-1px)}
+  button:active{transform:translateY(0)}
+  button:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+  button:disabled{opacity:.45;cursor:not-allowed;transform:none}
+  button.primary{background:linear-gradient(180deg,#12504a,#0f3d38);border-color:#1c6b62;color:#a7f3ea;
+    box-shadow:0 4px 14px rgba(20,120,110,.25)}
+  button.primary:hover{background:linear-gradient(180deg,#16635b,#14504a);color:#d7fff8}
   button.danger:hover{border-color:var(--red);color:var(--red)}
-  button.small{padding:3px 9px;font-size:12px}
-  nav{display:flex;gap:6px;padding:12px 22px 0}
-  nav button{border-radius:8px 8px 0 0;border-bottom:none;background:transparent;color:var(--muted)}
+  button.small{padding:4px 10px;font-size:12px;border-radius:7px}
+  nav{display:flex;gap:6px;padding:12px 22px 0;position:sticky;top:57px;z-index:4;
+    background:linear-gradient(180deg,var(--bg) 70%,transparent)}
+  nav button{border-radius:9px 9px 0 0;border-bottom:none;background:transparent;color:var(--muted);
+    position:relative;padding:9px 16px}
+  nav button:hover{color:var(--txt)}
   nav button.active{background:var(--panel);color:var(--teal);border-color:var(--line)}
-  main{padding:18px 22px 60px;max-width:1180px;margin:0 auto}
-  .tab{display:none}
+  nav button.active::after{content:"";position:absolute;left:14px;right:14px;bottom:-1px;height:2px;
+    background:var(--teal);border-radius:2px;box-shadow:0 0 8px rgba(45,212,191,.6)}
+  main{padding:20px 22px 60px;max-width:1200px;margin:0 auto}
+  .tab{display:none;animation:fade .22s ease}
   .tab.active{display:block}
+  @keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
   .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px}
-  .stat{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+  .stat{background:linear-gradient(180deg,var(--panel),#131c23);border:1px solid var(--line);
+    border-radius:var(--radius);padding:14px 16px;transition:transform .15s,border-color .15s,box-shadow .15s}
+  .stat:hover{transform:translateY(-2px);border-color:#3a5563;box-shadow:var(--shadow)}
   .stat .k{color:var(--muted);font-size:12px}
-  .stat .v{font-size:24px;font-weight:700;margin-top:4px}
+  .stat .v{font-size:23px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums}
   .pos{color:var(--green)} .neg{color:var(--red)}
-  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
-  .panel h2{margin:0 0 12px;font-size:15px}
+  .panel{background:linear-gradient(180deg,var(--panel),#131c23);border:1px solid var(--line);
+    border-radius:var(--radius);padding:18px;margin-bottom:16px;box-shadow:var(--shadow)}
+  .panel h2{margin:0 0 14px;font-size:15px;display:flex;align-items:center;gap:9px}
+  .panel h2::before{content:"";width:4px;height:15px;border-radius:2px;
+    background:linear-gradient(180deg,var(--teal),#1c6b62)}
   table{width:100%;border-collapse:collapse;font-size:13px}
-  th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
-  th{color:var(--muted);font-weight:600;font-size:12px}
-  tr:hover td{background:#142029}
+  th,td{text-align:left;padding:10px;border-bottom:1px solid var(--line);white-space:nowrap;font-variant-numeric:tabular-nums}
+  th{color:var(--muted);font-weight:600;font-size:12px;letter-spacing:.3px}
+  tbody tr{transition:background .12s}
+  tbody tr:hover td{background:#142029}
   .muted{color:var(--muted)}
   .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
   label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}
   input,select,textarea{width:100%;background:var(--bg);border:1px solid var(--line);color:var(--txt);
-    border-radius:8px;padding:9px 10px;font-size:13px;font-family:inherit}
+    border-radius:9px;padding:9px 11px;font-size:13px;font-family:inherit;transition:border-color .15s,box-shadow .15s}
+  input:focus,select:focus,textarea:focus{outline:none;border-color:var(--teal);
+    box-shadow:0 0 0 3px rgba(45,212,191,.15)}
   textarea{min-height:64px;resize:vertical}
   .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-  .card-item{border:1px solid var(--line);border-radius:10px;padding:13px 14px;margin-bottom:12px;background:var(--panel2)}
+  .card-item{border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:12px;
+    background:var(--panel2);transition:border-color .15s}
+  .card-item:hover{border-color:#3a5563}
   .card-item.archived{opacity:.55}
   .card-head{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
   .card-id{font-family:ui-monospace,monospace;font-size:12px;color:var(--muted)}
-  .tag{font-size:11px;padding:2px 8px;border-radius:999px;background:#22313b;color:var(--muted)}
-  .reason{margin:6px 0;line-height:1.55}
+  .tag{font-size:11px;padding:2px 9px;border-radius:999px;background:#22313b;color:var(--muted);border:1px solid #2c3d49}
+  .reason{margin:6px 0;line-height:1.6}
   .levels{font-size:12px;color:var(--muted);display:flex;gap:14px;flex-wrap:wrap;margin:6px 0}
   .note-box{margin-top:8px}
   .actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
-  .warn{background:#33270f;border:1px solid #5a4416;color:var(--amber);padding:9px 12px;border-radius:8px;margin:10px 0;font-size:13px}
-  .hint{color:var(--muted);font-size:12px;line-height:1.6}
-  .empty{color:var(--muted);text-align:center;padding:34px 0}
+  .warn{background:#33270f;border:1px solid #5a4416;color:var(--amber);padding:10px 13px;border-radius:10px;margin:10px 0;font-size:13px}
+  .hint{color:var(--muted);font-size:12px;line-height:1.7}
+  .empty{color:var(--muted);text-align:center;padding:38px 0;border:1px dashed var(--line);border-radius:12px}
   .toast{position:fixed;right:22px;bottom:22px;background:#14352f;border:1px solid #1c6b62;color:#a7f3ea;
-    padding:11px 16px;border-radius:10px;opacity:0;transform:translateY(8px);transition:.25s;z-index:50}
+    padding:12px 17px;border-radius:11px;opacity:0;transform:translateY(8px);transition:.25s;z-index:50;box-shadow:var(--shadow)}
   .toast.show{opacity:1;transform:none}
   .toast.err{background:#3a1c1c;border-color:#7a2e2e;color:#fca5a5}
-  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--muted);margin-right:6px;vertical-align:middle}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--muted);margin-right:7px;vertical-align:middle}
   .dot.ok{background:var(--green);box-shadow:0 0 6px rgba(74,222,128,.7)}
   .dot.bad{background:var(--red);box-shadow:0 0 6px rgba(240,106,106,.7)}
+  .dot.pulse{animation:pulse 1.4s infinite}
+  @keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(74,222,128,.5)}50%{box-shadow:0 0 0 6px rgba(74,222,128,0)}}
   .health{font-size:12px;color:var(--muted);display:flex;align-items:center}
+  .live-banner{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:11px 14px;border-radius:10px;
+    background:#10201d;border:1px solid #1c4a44;margin-top:12px;font-size:13px}
+  .live-banner.stopped{background:#182028;border-color:var(--line)}
+  .live-banner .meta{color:var(--muted)}
+  .sym-hint{font-size:11px;color:var(--muted);margin-top:4px}
+  footer{max-width:1200px;margin:0 auto;padding:0 22px 40px;color:var(--muted);font-size:12px;line-height:1.7}
+  footer a{color:var(--blue);text-decoration:none}
   @media(max-width:760px){
     .grid2{grid-template-columns:1fr}
     main{padding:14px}
@@ -157,6 +198,7 @@
         <div style="width:150px">
           <label>交易对</label>
           <input id="lvSymbol" value="BTC/USDT" placeholder="BTC/USDT">
+          <div class="sym-hint" id="lvSymHint"></div>
         </div>
         <div style="width:110px">
           <label>周期</label>
@@ -189,6 +231,7 @@
         <button class="primary" id="lvStartBtn" onclick="liveStart()">启动模拟</button>
         <button id="lvStopBtn" onclick="liveStop()" disabled>停止</button>
       </div>
+      <div id="lvBanner" class="live-banner stopped" style="display:none"></div>
       <div id="lvMsg" class="hint" style="margin-top:10px"></div>
     </div>
     <div class="cards" id="lvSummary"></div>
@@ -280,6 +323,27 @@
       <div style="margin-top:14px"><button class="primary" onclick="saveMode()">保存模式设置</button></div>
     </div>
 
+    <div class="panel" style="max-width:860px">
+      <h2>交易所接入状态</h2>
+      <p class="hint">行情（公共 K 线/最新价）开箱即用；私有能力指账户余额查询与限价下单/撤单的<b>签名实现</b>。
+        前端密钥管理与真实下单路由尚未开放，需先完成密钥本地加密存储、二次确认与风控联调；默认 <code>allow_trading=false</code>，不会自动下单。</p>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>交易所</th><th>公共行情</th><th>私有签名</th><th>余额/下单/撤单</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td>Binance 币安</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA256</td><td>库层已实现</td><td>现货；前端路由待开放</td></tr>
+            <tr><td>Gate.io</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA512</td><td>库层已实现</td><td>现货；K 线字段顺序已适配</td></tr>
+            <tr><td>火币 / HTX</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA256+Base64</td><td>库层已实现</td><td>现货；v2 签名与账户 ID 已适配</td></tr>
+            <tr><td>Bybit</td><td class="pos">✓</td><td class="neg">✗ 待补</td><td>—</td><td>公共行情可用</td></tr>
+            <tr><td>OKX</td><td class="pos">✓</td><td class="neg">✗ 待补</td><td>—</td><td>公共行情可用</td></tr>
+            <tr><td>MT5</td><td class="neg">需本地终端</td><td class="neg">无公开 REST</td><td>经本地桥接</td><td>需 MT5 终端 + Python MetaTrader5 桥，见 <a href="https://github.com/034714/SET/blob/feat/rust-full-rewrite/set-rs/docs/MT5_BRIDGE.md" target="_blank" rel="noopener">MT5_BRIDGE.md</a></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="hint" style="margin-top:10px">合规提示：中国大陆对加密货币交易与代币发行融资有严格监管，本系统仅用于行情分析、回测与纸面模拟；
+        实盘需自行确认当地法规、配置只读+交易权限（禁止提币）、IP 白名单、限额与熔断。</p>
+    </div>
+
     <div class="panel" style="max-width:640px">
       <h2>AI 下单规则（可逐项关闭 / 调参）</h2>
       <p class="hint">
@@ -310,6 +374,13 @@
   </section>
 </main>
 
+<footer>
+  本系统仅用于行情分析、回测与本地纸面模拟，<b>不构成投资建议</b>。加密资产波动极大，实盘需自行承担风险。
+  私有接口默认关闭下单、禁止提币，密钥仅存于本地；接入真实交易所前请阅读
+  <a href="https://github.com/034714/SET/blob/feat/rust-full-rewrite/set-rs/docs/MT5_BRIDGE.md" target="_blank" rel="noopener">MT5 桥接说明</a>
+  与风控文档。
+</footer>
+
 <div id="toast" class="toast"></div>
 
 <script>
@@ -319,7 +390,25 @@ function toast(msg, isErr){ const t=$('toast'); t.textContent=msg; t.className='
 function fmtTime(sec){ if(!sec) return '—'; const d=new Date(sec*1000);
   return d.toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}); }
 function fmtR(v){ if(v===null||v===undefined) return '—'; return (v>0?'+':'')+Number(v).toFixed(2)+'R'; }
+function fmtPrice(v){
+  if(v===null||v===undefined||v===''||isNaN(Number(v))) return '—';
+  const a=Math.abs(Number(v));
+  const d = a>=100?2 : a>=1?4 : a>=0.01?6 : 8;
+  return Number(v).toFixed(d);
+}
 function esc(s){ return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+const SYM_HINT={
+  binance:'币安格式 BTC/USDT（斜杠会自动处理）',
+  bybit:'Bybit 格式 BTC/USDT',
+  okx:'OKX 格式 BTC/USDT',
+  gate:'Gate 原生格式 BTC_USDT（下划线，也可填 BTC/USDT）',
+  huobi:'火币/HTX 原生格式 btcusdt（小写无分隔，也可填 BTC/USDT）'
+};
+function updateSymHint(){
+  const ex=$('lvExchange').value;
+  $('lvSymHint').textContent=SYM_HINT[ex]||'';
+}
 
 function switchTab(name){
   document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));
@@ -355,10 +444,10 @@ async function loadTrades(){
     const tr=document.createElement('tr');
     tr.innerHTML=`<td>${t.order_id}</td><td>${esc(t.symbol)}</td>
       <td style="color:${t.side==='long'?'var(--green)':'var(--red)'}">${t.side==='long'?'多':'空'}</td>
-      <td>${t.entry??'—'}</td><td>${t.sl||'—'}</td><td>${t.tp1||'—'}</td><td>${t.tp2||'—'}</td>
+      <td>${fmtPrice(t.entry)}</td><td>${fmtPrice(t.sl)}</td><td>${fmtPrice(t.tp1)}</td><td>${fmtPrice(t.tp2)}</td>
       <td>${t.qty}</td><td>${fmtTime(t.opened_time)}</td>
       <td>${closed?'<span class="muted">已平仓</span>':'<span style="color:var(--amber)">持仓中</span>'}</td>
-      <td>${t.exit_price??'—'}<br><span class="muted">${fmtTime(t.closed_time)}</span></td>
+      <td>${fmtPrice(t.exit_price)}<br><span class="muted">${fmtTime(t.closed_time)}</span></td>
       <td>${esc(t.outcome||'—')}</td>
       <td class="${t.net_r>0?'pos':(t.net_r<0?'neg':'')}">${fmtR(t.net_r)}</td>`;
     body.appendChild(tr);
@@ -562,14 +651,28 @@ function renderLive(s){
   const stats=[
     ['状态', running?'运行中':'已停止'],
     ['信号源', s.strategy==='ai'?'AI 决策':'EMA 基线'],
-    ['最新价', s.last_price!=null?Number(s.last_price).toFixed(2):'—'],
+    ['最新价', fmtPrice(s.last_price)],
     ['持仓', s.position_open?'持仓中':'空仓'],
     ['信号', s.signals??0],
-    ...(s.strategy==='ai' ? [['AI 调用', s.ai_calls??0]] : []),
+    ...(s.strategy==='ai' ? [['AI 调用', s.ai_calls??0],['AI 最近调用', s.ai_last_at?fmtTime(s.ai_last_at):'—']] : []),
     ['已平仓', s.closed??0],
     ['累计净 R', fmtR(s.total_net_r)],
     ['最近K线', s.last_bar_time?fmtTime(s.last_bar_time):'—']
   ];
+
+  const banner=$('lvBanner');
+  banner.style.display='flex';
+  banner.className='live-banner'+(running?'':' stopped');
+  const posTag=s.position_open
+    ? '<span class="tag" style="color:var(--amber);border-color:#5a4416">持仓中</span>'
+    : '<span class="tag">空仓</span>';
+  banner.innerHTML=
+    `<span class="dot ${running?'ok pulse':''}"></span>`+
+    `<b>${running?'运行中':'已停止'}</b>`+
+    `<span class="meta">${esc(s.exchange||'—')} · ${esc(s.symbol||'—')} · ${esc(s.interval||'—')} · 数量 ${s.qty??'—'}</span>`+
+    `<span style="flex:1"></span>`+
+    (s.last_price!=null?`<span class="meta">最新 <b style="color:var(--txt)">${fmtPrice(s.last_price)}</b></span>`:'')+
+    posTag;
   const note=$('lvMsg');
   if(s.error){ note.innerHTML=`<span style="color:var(--red)">${esc(s.error)}</span>`; }
   else if(s.ai_note){ note.innerHTML=`${running?'运行中':'已停止'} · ${esc(s.ai_note)}`; }
@@ -588,10 +691,10 @@ function renderLive(s){
     const closed=t.closed_time;
     const tr=document.createElement('tr');
     tr.innerHTML=`<td style="color:${t.side==='long'?'var(--green)':'var(--red)'}">${t.side==='long'?'多':'空'}</td>
-      <td>${t.entry??'—'}</td><td>${t.sl||'—'}</td><td>${t.tp1||'—'}</td><td>${t.tp2||'—'}</td>
+      <td>${fmtPrice(t.entry)}</td><td>${fmtPrice(t.sl)}</td><td>${fmtPrice(t.tp1)}</td><td>${fmtPrice(t.tp2)}</td>
       <td>${fmtTime(t.opened_time)}</td>
       <td>${closed?'<span class="muted">已平仓</span>':'<span style="color:var(--amber)">持仓中</span>'}</td>
-      <td>${t.exit_price??'—'}<br><span class="muted">${fmtTime(t.closed_time)}</span></td>
+      <td>${fmtPrice(t.exit_price)}<br><span class="muted">${fmtTime(t.closed_time)}</span></td>
       <td class="${t.net_r>0?'pos':(t.net_r<0?'neg':'')}">${fmtR(t.net_r)}</td>`;
     body.appendChild(tr);
   });
@@ -637,6 +740,8 @@ async function pingHealth(){
   }catch(e){ dot.className='dot bad'; txt.textContent='服务未连接'; }
 }
 
+$('lvExchange').addEventListener('change',updateSymHint);
+updateSymHint();
 async function loadAll(){ await pingHealth(); await loadMode(); await loadRules(); await loadTrades(); await loadCards(); await loadLiveStatus(); }
 loadAll();
 setInterval(pingHealth, 30000);
