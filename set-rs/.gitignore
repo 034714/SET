@@ -17,6 +17,7 @@ ai_decisions.jsonl
 # 密钥与环境变量（严禁提交）
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 *.p12

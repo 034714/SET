@@ -410,11 +410,11 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 
   ```bash
   # 方案 A（推荐，延续既有远端分支，快进）：把本地 HEAD 推到 feat/rust-full-rewrite
-  git -c credential.helper='!f(){ echo username=x-access-token; echo "password=$GITHUB_TOKEN"; };f' \
+  git -c credential.helper='!f(){ echo username=oauth2; echo "password=$GITHUB_TOKEN"; };f' \
     push origin HEAD:feat/rust-full-rewrite
 
   # 方案 B（保留独立功能分支并开 PR）：
-  git -c credential.helper='!f(){ echo username=x-access-token; echo "password=$GITHUB_TOKEN"; };f' \
+  git -c credential.helper='!f(){ echo username=oauth2; echo "password=$GITHUB_TOKEN"; };f' \
     push -u origin feature/chart-advanced-ui
   ```
 

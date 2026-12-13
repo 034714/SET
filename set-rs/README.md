@@ -47,6 +47,16 @@ SET.exe data inspect sample.csv
 
 > 当前手动下单仅写入本地模拟日志，**不会真实下单**；真实交易所私有接口接入后开放。
 
+### 环境变量与配置模板
+
+复制 [`.env.example`](.env.example) 为 `.env` 填写（`.env` 已被忽略，不会入库）；
+也可直接在终端「AI」页与设置页配置。常用变量：
+
+- `SET_DATA_DIR`：运行期数据目录（持仓/委托/成交/经验卡/设置/AI 配置与历史）。
+- `SET_LLM_BASE` / `SET_LLM_MODEL` / `AI_API_KEY`（或 `CC_KEY`）：OpenAI 兼容 LLM。
+- 各交易所 `*_API_KEY` / `*_API_SECRET` / `*_API_BASE`：仅用于签名查询与受限下单，
+  实盘需界面显式切换并二次确认；建议使用仅现货、最小权限的 Key。
+
 ### 专业图表终端 `/terminal`
 
 控制台顶栏「图表终端」进入（或直接访问 `/terminal`）。基于本地 vendored 的
