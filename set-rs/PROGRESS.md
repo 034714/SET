@@ -192,8 +192,11 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   4. Tauri 依赖为**可选 feature `desktop`**，默认 `cargo test --workspace` 只编译占位 main，
      不影响现有 CI；独立工作流 `.github/workflows/tauri.yml` 在 windows-latest 做
      `cargo check --features desktop` 与 `cargo tauri build`（NSIS/MSI）。
-- 待 Windows 实测：WebView2 运行时、端口占用/防火墙、单实例、安装包签名与开机自启；
-  本云机无 webkit2gtk/GTK，无法本地编译 Tauri，桌面壳代码以 Windows CI 结果为准迭代。
+- 已验证（2026-12-13，run 49098438086）：windows-latest 上 `cargo check --features desktop`
+  与 `cargo tauri build` 均成功，产物 `SET_0.1.0_x64-setup.exe`（NSIS，约 3.2MB）与
+  `SET_0.1.0_x64_en-US.msi`（约 4.7MB），artifact 名 `SET-tauri-windows`。
+- 待真实 Windows 实测：WebView2 运行时、端口占用/防火墙、单实例、安装包签名与开机自启；
+  本云机无 webkit2gtk/GTK，无法本地编译 Tauri，桌面壳以 Windows CI 结果为准迭代。
 - 后续可选：系统托盘、开机自启、单实例锁、代码签名、自动更新。
 
 ## 6. 提交与 CI
