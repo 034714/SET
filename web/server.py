@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 import sys
+from uuid import uuid4
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,6 +24,7 @@ from web.live import LiveEngine, saved_market
 STATIC = Path(__file__).resolve().parent / "static"
 VIZ = ROOT / "viz"
 PORT = 8777
+RUN_ID = uuid4().hex
 
 app = FastAPI(title="Self-Evolving Trader Live")
 manager = None
@@ -65,10 +67,13 @@ if manager is not None:
 
 def _read(method, *args):
     if manager is not None:
-        return JSONResponse(manager.read(method, *args))
-    data = getattr(engine, method)(*args)
-    if method in ('state', 'get_config'):
-        data = dict(data, multi_market=False)
+        data = manager.read(method, *args)
+    else:
+        data = getattr(engine, method)(*args)
+        if method in ('state', 'get_config'):
+            data = dict(data, multi_market=False)
+    if method == 'state':
+        data['run_id'] = RUN_ID
     return JSONResponse(data)
 
 

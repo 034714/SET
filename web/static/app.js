@@ -569,6 +569,7 @@
     if (!symbols.length || !intervals.length) { $('marketError').textContent = '请填写品种并至少选择一个周期。'; return; }
     changeMarkets('', 'POST', { source, symbols: symbols.join(', '), intervals });
   };
+  let warnedStreamRun = null;
   function updateFeedDialog(s) {
     const name = s.source === "tradingview" ? "TradingView" : s.source === "binance" ? "币安合约" : "";
     const timeout = isBinanceSource(s.source) && !s.connectivity_failed &&
@@ -578,9 +579,10 @@
       if (feedDialog.open) feedDialog.close();
       return;
     }
-    const key = JSON.stringify([s.source, s.symbol, s.interval, timeout ? 'stream' : 'feed']);
+    const key = JSON.stringify([s.source, s.symbol, s.interval, timeout ? 'stream' : 'feed', s.run_id]);
     if (key === notifiedFeedFailure) return;
     if (feedDialog.open) feedDialog.close();
+    if (timeout && (warnedStreamRun === s.run_id || (s.run_id && localStorage.getItem('orderflowWarningRun') === s.run_id))) return;
     if (document.querySelector('dialog[open]')) return;
     $("feedUnavailableTitle").textContent = timeout ? '币安订单流连接超时' : `无法连接${name}行情`;
     $("feedUnavailableDesc").textContent = timeout
@@ -592,6 +594,10 @@
       ? (activeId ? '关闭后，所有监控市场都将停用订单流和期权辅助。' : '关闭后将停用订单流和期权辅助。')
       : '切换数据源会结束当前模拟局。云服务器的可用性取决于部署地区和网络。';
     feedDialog.showModal();
+    if (timeout) {
+      warnedStreamRun = s.run_id;
+      if (s.run_id) localStorage.setItem('orderflowWarningRun', s.run_id);
+    }
     notifiedFeedFailure = key;
   }
   spotFallback.onclick = async () => {
