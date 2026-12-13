@@ -37,11 +37,13 @@ pub enum RiskError {
 pub struct RiskManager {
     limits: RiskLimits,
     kill_switch: bool,
+    /// 限额检查开关。关闭后仅保留一键熔断（用于回测/自定义策略）。
+    enabled: bool,
 }
 
 impl RiskManager {
     pub fn new(limits: RiskLimits) -> Self {
-        Self { limits, kill_switch: false }
+        Self { limits, kill_switch: false, enabled: true }
     }
 
     /// 一键熔断：禁止所有新开仓/下单（撤单等风控动作由上层处理）。
@@ -57,6 +59,15 @@ impl RiskManager {
         self.kill_switch
     }
 
+    /// 开启/关闭数值限额检查。熔断（kill switch）不受此开关影响，始终生效。
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub fn limits(&self) -> &RiskLimits {
         &self.limits
     }
@@ -69,6 +80,10 @@ impl RiskManager {
     ) -> Result<(), RiskError> {
         if self.kill_switch {
             return Err(RiskError::KillSwitchActive);
+        }
+        // 限额可在回测/自定义策略中关闭；熔断始终拦截。
+        if !self.enabled {
+            return Ok(());
         }
         if order_notional > self.limits.max_order_notional {
             return Err(RiskError::OrderNotionalTooLarge);
@@ -140,6 +155,20 @@ mod tests {
         assert_eq!(
             rm.approve(100.0, &account(0.0, -1_500.0)).unwrap_err(),
             RiskError::DailyLossExceeded
+        );
+    }
+
+    #[test]
+    fn disabled_limits_but_kill_switch_still_blocks() {
+        let mut rm = RiskManager::new(RiskLimits::default());
+        rm.set_enabled(false);
+        // 限额关闭：大额、亏损都放行。
+        assert!(rm.approve(999_999.0, &account(0.0, -999_999.0)).is_ok());
+        // 但熔断仍然拦截。
+        rm.kill();
+        assert_eq!(
+            rm.approve(1.0, &account(0.0, 0.0)).unwrap_err(),
+            RiskError::KillSwitchActive
         );
     }
 }

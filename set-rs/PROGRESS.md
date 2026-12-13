@@ -7,12 +7,21 @@
 
 ## 1. 当前状态（可编译、可测试、CI 绿）
 
-工作区 `set-rs/`，5 个 crate，**50 个单元测试全部通过**，release 构建通过。
+工作区 `set-rs/`，5 个 crate，**58 个单元测试全部通过**，release 构建通过。
+
+### 规则与风控的可配置性
+
+- `RulePolicy`：方向校验、TP1 盈亏比夹区间（默认 1.0–1.5）、TP2 顺序、最小 ATR
+  点距均可独立开关；`permissive()` 一键全关（仅保留价格有限性等基础校验）。
+- `RiskManager`：数值限额可 `set_enabled(false)`（回测/自定义策略），但一键熔断
+  `kill()` 始终生效。
+- `TradingMode`：`Backtest / Paper / Live`；只有 `Live` 允许真实下单，且需界面显式
+  切换 + 二次确认。
 
 | Crate | 职责 | 状态 |
 |---|---|---|
 | `set-core` | 配置/周期/数据路径、EMA 与 Wilder ATR（对齐 pandas 口径）、K 线/周期模型 | ✅ 11 测试 |
-| `set-broker` | 订单/成交/账户、TP1 盈亏比与点距校验、风控限额与熔断、**OHLC 模拟撮合（TP1 半仓/成本 R）** | ✅ 18 测试 |
+| `set-broker` | 订单/成交/账户、TP1 盈亏比与点距校验、**可开关规则策略**、风控限额/熔断（限额可关、熔断常驻）、**OHLC 模拟撮合（TP1 半仓/成本 R）**、交易模式（回测/模拟/实盘） | ✅ 26 测试 |
 | `set-data` | CSV/内存数据源（秒/毫秒自动识别、排序去重）；parquet 待接入 | ✅ 5 测试 |
 | `set-exchange` | 交易所枚举、交易对归一化、`MarketData` trait、**币安现货公共行情**（K 线/最新价） | ✅ 6 测试 |
 | `set-decision` | 三重障碍标签（MFE/MAE/TP/SL/时间）、OpenAI 兼容 LLM 客户端（重试/脱敏） | ✅ 10 测试 |

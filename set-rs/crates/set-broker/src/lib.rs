@@ -9,14 +9,19 @@
 //! 同根 K 线 tick 判先后、资金费、真实交易所签名下单将在后续补齐，
 //! 并与 Python 引擎做一致性对比。
 
+pub mod mode;
 pub mod paper;
 pub mod risk;
 pub mod rules;
 pub mod types;
 
+pub use mode::TradingMode;
 pub use paper::{
     ExecutionCosts, ExitReason, ExitAdvance, PaperBroker, Position,
 };
 pub use risk::{RiskError, RiskLimits, RiskManager};
-pub use rules::LevelError;
+pub use rules::{
+    enforce_levels, min_distance_ok, LevelError, RuleAdjustment, RulePolicy,
+    EnforcedLevels,
+};
 pub use types::{Account, Fill, Order, OrderKind, OrderStatus, Side};
