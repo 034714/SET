@@ -13,7 +13,9 @@ if str(ROOT) not in sys.path:
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
+from sim import config as C
 from sim.config import CYCLES
 from web.card_browser import browse_cards
 from web.live import LiveEngine, saved_market
@@ -23,14 +25,51 @@ VIZ = ROOT / "viz"
 PORT = 8777
 
 app = FastAPI(title="Self-Evolving Trader Live")
-symbol, interval, source = saved_market()
-engine = LiveEngine(symbol, interval, source=source)
+manager = None
+if C.MULTI_MARKET_ENABLED:
+    from web.markets import MarketManager
+    manager = MarketManager()
+else:
+    symbol, interval, source = saved_market()
+    engine = LiveEngine(symbol, interval, source=source)
 
 
 @app.on_event("startup")
 def _start():
     import threading
-    threading.Thread(target=engine.start, daemon=True).start()
+    threading.Thread(target=(manager or engine).start, daemon=True).start()
+
+
+@app.on_event('shutdown')
+def _stop():
+    (manager or engine).stop()
+
+
+if manager is not None:
+    @app.get('/api/markets')
+    def api_markets():
+        return manager.list_markets()
+
+    @app.post('/api/markets')
+    async def api_add_markets(req: Request):
+        return await run_in_threadpool(manager.add, await req.json())
+
+    @app.post('/api/markets/{market_id}/select')
+    def api_select_market(market_id: str):
+        return manager.select(market_id)
+
+    @app.delete('/api/markets/{market_id}')
+    def api_remove_market(market_id: str):
+        return manager.remove(market_id)
+
+
+def _read(method, *args):
+    if manager is not None:
+        return JSONResponse(manager.read(method, *args))
+    data = getattr(engine, method)(*args)
+    if method in ('state', 'get_config'):
+        data = dict(data, multi_market=False)
+    return JSONResponse(data)
 
 
 @app.get("/")
@@ -40,44 +79,53 @@ def index():
 
 @app.get("/api/state")
 def api_state():
-    return JSONResponse(engine.state())
+    return _read('state')
 
 
 @app.get("/api/bars")
 def api_bars():
-    return JSONResponse(engine.bars())
+    return _read('bars')
 
 
 @app.get("/api/heat")
 def api_heat(since: int = 0):
-    return JSONResponse(engine.heat_payload(since))
+    return _read('heat_payload', since)
 
 
 @app.get("/api/trace")
 def api_trace():
-    return JSONResponse(engine.trace())
+    return _read('trace')
 
 
 @app.post("/api/toggle")
-def api_toggle():
+def api_toggle(req: Request):
+    if manager is not None:
+        return JSONResponse(manager.toggle(req.headers.get('x-market-id')))
     return JSONResponse({"paused": engine.toggle_pause()})
 
 
 @app.post("/api/switch")
 async def api_switch(req: Request):
     body = await req.json()
+    if manager is not None:
+        return await run_in_threadpool(manager.set_config, body, req.headers.get('x-market-id'), switch_only=True)
     return JSONResponse(engine.request_switch(body.get("symbol"), body.get("interval"), body.get("source")))
 
 
 @app.get("/api/config")
 def api_config():
-    return JSONResponse(engine.get_config())
+    return _read('get_config')
 
 
 @app.post("/api/config")
 async def api_set_config(req: Request):
     body = await req.json()
-    return JSONResponse(engine.set_config(body))
+    if manager is not None:
+        return await run_in_threadpool(manager.set_config, body, req.headers.get('x-market-id'))
+    result = engine.set_config(body)
+    if result.get('config') is not None:
+        result['config']['multi_market'] = False
+    return JSONResponse(result)
 
 
 @app.get("/api/experience-cards")
@@ -91,13 +139,14 @@ def api_experience_cards(source: str = "backtest", cycle: str = CYCLES[0], page:
 def api_feishu_test(req: Request):
     if req.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         return JSONResponse({"ok": False, "error": "请从飞书通知设置中发起测试"}, status_code=415)
-    return JSONResponse(engine.test_feishu())
+    target = manager.selected()[1] if manager is not None else engine
+    return JSONResponse(target.test_feishu())
 
 
 @app.get("/api/stream")
 def api_stream():
     """AI 实时分析：SSE 流式推送（思考 + 正文增量）。"""
-    return StreamingResponse(engine.stream_events(), media_type="text/event-stream",
+    return StreamingResponse((manager or engine).stream_events(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 

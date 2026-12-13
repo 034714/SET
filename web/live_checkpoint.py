@@ -54,7 +54,13 @@ def restore(engine, path, fresh):
         raise ValueError('存档与当前数据源、品种或周期不匹配，已保留原存档')
     old = pd.DataFrame(data['frame'])
     cursor = data['cursor']
-    if int(old.time.iloc[-1]) != cursor or not re.fullmatch(r'live_\d+', data['runner']['episode_id']):
+    ident = engine.instance_id
+    prefix = 'live_' if ident == 'default' else f'live_{ident}_'
+    episode_id = data['runner']['episode_id']
+    valid_id = re.fullmatch(prefix + r'\d+', episode_id)
+    if ident == 'm1':  # 首次从单市场迁入时可接续未完成的旧局
+        valid_id = valid_id or re.fullmatch(r'live_\d+', episode_id)
+    if int(old.time.iloc[-1]) != cursor or not valid_id:
         raise ValueError('模拟局存档校验失败')
     if not fresh.time.is_monotonic_increasing or not fresh.time.is_unique:
         raise ValueError('行情时间重复或乱序')

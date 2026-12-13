@@ -425,6 +425,41 @@ details.blk pre { margin: 0; padding: 10px; max-height: 420px; overflow: auto; w
 
 .toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%) translateY(20px); opacity: 0; transition: all .3s; z-index: 20; padding: 8px 16px; border-radius: 10px; font-size: 12.5px; background: rgba(40,14,22,.92); border: 1px solid rgba(255,92,122,.5); color: #ffd0d8; pointer-events: none; }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+/* 同时监控：未启用时不占用图表高度。 */
+.watch-strip:not([hidden]) { display:flex; flex:none; align-items:center; gap:10px; min-width:0; }
+.watch-label { font-size:12px; flex:none; padding-left:6px; }
+.watch-label span { display:block; color:var(--accent); font-size:11px; margin-top:4px; }
+.watch-list { display:flex; flex:1; min-width:0; overflow-x:auto; gap:8px; padding:2px 1px; scrollbar-width:thin; scrollbar-color:var(--border-strong) transparent; }
+.watch-card { position:relative; flex:0 0 190px; border:1px solid var(--border-strong); border-radius:10px; background:var(--panel); }
+.watch-card:hover { border-color:#48748a; }
+.watch-card.active { border-color:var(--accent); box-shadow:inset 0 5px 18px rgba(94,234,212,.08); background:linear-gradient(145deg,#0c282d,#101927); }
+.watch-card.active::before { content:""; position:absolute; left:35%; top:-1px; width:30%; height:2px; border-radius:4px; background:#bcfff6; box-shadow:0 1px 9px var(--accent); pointer-events:none; }
+.watch-pick { display:grid; gap:2px; padding:7px 11px; width:100%; background:none; border:0; cursor:pointer; border-radius:inherit; text-align:left; font:12px var(--mono); }
+.watch-pick span { display:flex; align-items:center; gap:6px; min-width:0; color:#9db2c6; font:11px/1.4 var(--font); }
+.watch-pick span:first-child { padding-right:18px; font:600 12px/1.4 var(--mono); color:var(--accent); }
+.watch-pick b, .watch-pick strong, .watch-pick i { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-style:normal; color:var(--text); }
+.watch-pick strong { font:600 14px/1.3 var(--mono); }
+.watch-pick small { margin-left:auto; font:inherit; white-space:nowrap; }
+.watch-pick .watch-order { color:var(--ev-order); }
+.watch-pick .watch-pos { color:var(--accent); }
+.watch-pick .watch-fail, #marketError { color:#ff8da3; }
+.watch-remove { position:absolute; inset:2px 3px auto auto; width:24px; height:24px; border:0; border-radius:6px; background:none; color:#92a4bc; cursor:pointer; }
+.watch-remove:hover:not(:disabled) { color:#ff8da3; background:#ff5c7a22; }
+.watch-strip :disabled { opacity:.4; cursor:not-allowed; }
+.watch-strip .watch-add { flex:none; justify-content:center; min-width:36px; width:auto; height:36px; font-size:18px; color:var(--accent); }
+.watch-add span { font-size:12px; }
+@media (max-width: 720px) { .watch-add span { display:none; } }
+.watch-strip :focus-visible { outline:2px solid var(--accent-2); outline-offset:-3px; }
+.watch-dialog form > label, .watch-dialog legend { display:block; margin:12px 0 6px; font-size:13px; }
+.watch-dialog .txt, .watch-dialog .sel { width:100%; height:auto; padding:9px; resize:vertical; }
+.watch-dialog fieldset { border:0; }
+#marketIntervals { display:flex; flex-wrap:wrap; gap:6px; }
+#marketIntervals label { display:flex; align-items:center; gap:4px; padding:6px; font:12px var(--mono); border:1px solid var(--border-strong); border-radius:7px; cursor:pointer; }
+#marketIntervals label:has(:checked) { color:var(--accent); border-color:var(--accent); }
+#marketIntervals input { accent-color:var(--accent); }
+.watch-dialog .assist-dialog-note { margin:7px 0; }
+#marketError:empty { display:none; }
 .set-hint .pts { display: block; margin-top: 3px; color: var(--accent-3, #5eead4); font: 600 11px var(--mono); }
 
 /* 支持作者按钮 + 弹窗 */

@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=18" />
+  <link rel="stylesheet" href="/static/style.css?v=19" />
   <script src="/static/vendor/lightweight-charts.js"></script>
 </head>
 <body>
@@ -92,6 +92,12 @@
         </div>
       </div>
     </header>
+
+    <section class="watch-strip" id="marketStrip" aria-label="同时监控" hidden>
+      <div class="watch-label">同时监控<span id="marketCount" class="mono">—</span></div>
+      <div class="watch-list" id="marketList"></div>
+      <button type="button" class="icon-btn watch-add" id="marketAdd" aria-haspopup="dialog" aria-label="批量添加市场" title="批量添加市场">＋<span>批量添加</span></button>
+    </section>
 
     <!-- ============ 主区 ============ -->
     <main class="main" id="main">
@@ -189,6 +195,24 @@
     </main>
   </div>
 
+  <dialog class="assist-dialog watch-dialog" id="marketDialog" aria-labelledby="marketTitle">
+    <form id="marketForm">
+      <h2 id="marketTitle">批量添加市场</h2>
+      <label for="marketSourceSelect">数据源</label>
+      <select class="sel" id="marketSourceSelect" required></select>
+      <label for="marketSymbols">品种代码</label>
+      <textarea class="txt" id="marketSymbols" rows="2" autofocus required spellcheck="false" aria-describedby="marketSymbolsHint"></textarea>
+      <p id="marketSymbolsHint" class="assist-dialog-note">多个品种用空格、逗号或换行分隔。</p>
+      <fieldset><legend>监控周期（可多选）</legend><div id="marketIntervals"></div></fieldset>
+      <p id="marketEstimate" class="assist-dialog-note" role="status"></p>
+      <p class="assist-dialog-note">各路独立模拟交易，切换查看不会暂停其他市场。添加后会增加行情请求和模型用量。</p>
+      <p id="marketError" role="alert"></p>
+      <div class="assist-dialog-actions">
+        <button class="icon-btn" type="button" id="marketCancel">取消</button>
+        <button class="icon-btn assist-primary" type="submit" id="marketSubmit">添加监控</button>
+      </div>
+    </form>
+  </dialog>
   <dialog class="assist-dialog" id="binanceAssistDialog" aria-labelledby="binanceAssistTitle" aria-describedby="binanceAssistDesc">
     <h2 id="binanceAssistTitle">这项 AI 辅助功能仅支持币安</h2>
     <p id="binanceAssistDesc">订单流、期权、挂单热力图和成交量分布目前只能从币安获取。要用这些数据辅助 AI 分析，请先切换到币安数据源，再打开所需的开关。</p>
@@ -228,6 +252,6 @@
   <div class="toast" id="toast"></div>
 
   <script src="/static/bg.js?v=1"></script>
-  <script src="/static/app.js?v=51"></script>
+  <script src="/static/app.js?v=52"></script>
 </body>
 </html>

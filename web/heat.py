@@ -72,17 +72,41 @@ class HeatFeed:
         self._need_backfill = False
         self._vp_cache: dict = {}
         self._threads: list[threading.Thread] = []
+        self._lifecycle = threading.Lock()
+        self._stop = threading.Event()
+        self._stop.set()
         self.error = ""
 
     # ---- 启停 / 切换品种 ----
     def start(self, symbol: str, price: float):
-        if self._threads:
-            return
-        self.set_symbol(symbol, price)
-        for fn, name in ((self._depth_loop, "heat-depth"), (self._kline_loop, "heat-k1")):
-            t = threading.Thread(target=fn, name=name, daemon=True)
-            t.start()
-            self._threads.append(t)
+        with self._lifecycle:
+            if not self._stop.is_set():
+                return
+            self.set_symbol(symbol, price)
+            # 每次启动都分配新事件。旧 HTTP 请求即使晚于重启返回，也不能复活旧线程。
+            self._stop = threading.Event()
+            self._threads = [t for t in self._threads if t.is_alive()]
+            for fn, name in ((self._depth_loop, "heat-depth"), (self._kline_loop, "heat-k1")):
+                t = threading.Thread(target=fn, args=(self._stop,), name=name, daemon=True)
+                t.start()
+                self._threads.append(t)
+
+    def stop(self, timeout: float = 1.0) -> bool:
+        """停止本实例。返回 False 表示仍有在途请求，结果作废，不关闭共享行情客户端。"""
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._lifecycle:
+            with self.lock:
+                if not self._stop.is_set():
+                    self._stop.set()
+                    self.gen += 1
+                    self.symbol = ""
+            threads = list(self._threads)
+        for t in threads:
+            if t is not threading.current_thread():
+                t.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self._lifecycle:
+            self._threads = [t for t in self._threads if t.is_alive()]
+            return not any(t.is_alive() for t in threads)
 
     def set_symbol(self, symbol: str, price: float):
         """换品种：清空内存里的数据，再从存盘文件读回这个品种之前攒的。"""
@@ -178,21 +202,29 @@ class HeatFeed:
             os.replace(tmp, p)
 
     # ---- 后台线程 ----
-    def _depth_loop(self):
+    def _depth_loop(self, stop: threading.Event):
         n = 0
         try:
             self._compact_cache()
         except Exception:
             pass
-        while True:
+        while not stop.is_set():
             t0 = time.time()
             try:
                 with self.lock:
+                    if stop.is_set():
+                        return
                     sym, gen = self.symbol, self.gen
                 if sym:
                     d = self.feed._get(self.api_prefix + "/depth", {"symbol": sym, "limit": self.depth_limit})
+                    if stop.is_set():
+                        return
                     self._ingest_depth(d, t0, gen)
-                    self.error = ""
+                    with self.lock:
+                        if gen == self.gen:
+                            self.error = ""
+                if stop.is_set():
+                    return
                 n += 1
                 if n % 6 == 0:
                     self._prune()
@@ -200,13 +232,17 @@ class HeatFeed:
                 if n % 2160 == 0:                         # 大约每 6 小时整理一次文件
                     self._compact_cache()
             except Exception as e:
-                self.error = f"挂单数据取不到：{e}"
-            time.sleep(max(1.0, DEPTH_SEC - (time.time() - t0)))
+                with self.lock:
+                    if gen == self.gen:
+                        self.error = f"挂单数据取不到：{e}"
+            stop.wait(max(1.0, DEPTH_SEC - (time.time() - t0)))
 
-    def _kline_loop(self):
-        while True:
+    def _kline_loop(self, stop: threading.Event):
+        while not stop.is_set():
             try:
                 with self.lock:
+                    if stop.is_set():
+                        return
                     sym, gen, need = self.symbol, self.gen, self._need_backfill
                 if sym:
                     if need:
@@ -214,8 +250,10 @@ class HeatFeed:
                     else:
                         self._refresh_k1(sym, gen)
             except Exception as e:
-                self.error = f"成交量数据取不到：{e}"
-            time.sleep(KLINE_SEC)
+                with self.lock:
+                    if gen == self.gen:
+                        self.error = f"成交量数据取不到：{e}"
+            stop.wait(KLINE_SEC)
 
     def _backfill(self, sym: str, gen: int):
         want = VP_HOURS * 60
@@ -229,6 +267,9 @@ class HeatFeed:
             if end_ms is not None:
                 params["endTime"] = end_ms
             raw = self.feed._get(self.api_prefix + "/klines", params)
+            with self.lock:
+                if gen != self.gen:
+                    return
             if not raw:
                 break
             for k in raw:
@@ -246,6 +287,8 @@ class HeatFeed:
 
     def _refresh_k1(self, sym: str, gen: int):
         with self.lock:
+            if gen != self.gen:
+                return
             newest = max(self.k1) if self.k1 else 0
         gap_min = int((time.time() - newest) // 60) + 2
         raw = self.feed._get(self.api_prefix + "/klines", {"symbol": sym, "interval": "1m",

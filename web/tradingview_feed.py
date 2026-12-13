@@ -7,6 +7,9 @@ import time
 import pandas as pd
 
 from sim.config import TF_SECONDS
+import threading
+
+_client_lock = threading.Lock()
 
 PRESETS = ["OANDA:XAUUSD", "OANDA:EURUSD", "TVC:GOLD", "BINANCE:BTCUSDT", "NASDAQ:AAPL", "SSE:600519"]
 _TF_MAP = {"1m": "in_1_minute", "5m": "in_5_minute", "15m": "in_15_minute",
@@ -51,6 +54,12 @@ def _fetch(exchange: str, ticker: str, interval, n_bars: int):
 
 
 def klines(symbol: str, interval: str, limit: int) -> tuple[pd.DataFrame, dict | None]:
+    # tvDatafeed 把每次请求的套接字保存在共享客户端上，不能并发覆盖。
+    with _client_lock:
+        return _klines(symbol, interval, limit)
+
+
+def _klines(symbol, interval, limit):
     global _tv, _probe_result
     try:
         from tvDatafeed import Interval, TvDatafeed

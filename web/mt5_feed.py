@@ -1,7 +1,10 @@
 """只读 MT5 终端行情；不连接交易接口，不要求币安模式安装 MT5。"""
 from __future__ import annotations
 
+import threading
 import pandas as pd
+
+_terminal_lock = threading.Lock()
 
 PRESETS = ["XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "XAGUSD"]
 _TIMEFRAMES = {"1m": "M1", "5m": "M5", "15m": "M15", "30m": "M30",
@@ -33,6 +36,12 @@ def _terminal():
 
 
 def klines(symbol: str, interval: str, limit: int) -> tuple[pd.DataFrame, dict]:
+    # 初始化、断线重连及读取共享一个 MT5 终端会话。
+    with _terminal_lock:
+        return _klines(symbol, interval, limit)
+
+
+def _klines(symbol, interval, limit):
     mt5 = _terminal()
     if not mt5.symbol_select(symbol, True):
         raise RuntimeError(f"MT5 找不到品种 {symbol}，请使用终端中的完整名称（含后缀）")

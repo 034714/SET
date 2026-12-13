@@ -93,9 +93,34 @@
   let barTimes = new Set();
   let lastM15Len = 0, lastM15T = 0, firstLoad = true, lastBarT = 0, lastMarket = "";
 
+  // 每次换市场或变更品种/周期都开启新一代视图，旧请求即使晚到也不能覆盖它。
+  let view = new AbortController(), activeId = null, stream = null, mutating = false;
+  let marketTimer = null, marketData = null, marketVersion = 0;
+  const marketHeaders = () => activeId ? { "X-Market-Id": activeId } : {};
+  const displayKey = key => activeId ? `market:${activeId}:${key}` : key;
+  const matchesView = data => !data.market_id || data.market_id === activeId;
+  const pendingReads = new Map();
+  async function readView(path) {
+    const { signal } = view;
+    const key = path.split('?')[0];
+    if (pendingReads.get(key) === signal) return;
+    pendingReads.set(key, signal);
+    try {
+      const res = await fetch(path, { cache: 'no-store', signal });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '服务未连接');
+      if (!signal.aborted && (key === '/api/state' || matchesView(data))) return data;
+    } catch (e) {
+      if (!signal.aborted && key === '/api/state') setAi({ err: '服务未连接' });
+    } finally {
+      if (pendingReads.get(key) === signal) pendingReads.delete(key);
+    }
+  }
+
   async function loadBars() {
-    let d;
-    try { d = await (await fetch("/api/bars", { cache: "no-store" })).json(); } catch { return; }
+    if (!S || mutating) return;
+    const current = view, d = await readView('/api/bars');
+    if (!d || view !== current) return;
     if (d.booting) {
       if (lastMarket) {
         [m15c, m15e, h1c, h1e, h1v].forEach(series => series.setData([]));
@@ -104,6 +129,7 @@
       return;
     }
     const market = JSON.stringify(d.market || []);
+    if (d.market && market !== JSON.stringify([S.source, S.symbol, S.interval])) return;
     if (market !== lastMarket) startMarket(market);
     const m = d.m15.map(b => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close }));
     const lastT = m.length ? m[m.length - 1].time : 0;
@@ -147,8 +173,6 @@
     curPlan = null;
     HEAT = null;
     tlSig = "";
-    pane.querySelectorAll(".seg").forEach(x => x.remove());
-    segs.clear();
   }
 
   /* ---------- 价位线（挂单/持仓）与事件标记 ---------- */
@@ -253,7 +277,7 @@
   const hv = $("m15Heat"), hctx = hv.getContext("2d");
   let showHeat = localStorage.getItem("showHeat") !== "0";
   let showVP = localStorage.getItem("showVP") !== "0";
-  let HEAT = null, heatBusy = false, heatSig = "";
+  let HEAT = null, heatSig = "";
   const lerp = (a, b, t) => Math.round(a + (b - a) * t);
 
   function applyHeatToggle(binance = true) {
@@ -299,15 +323,15 @@
   }
 
   async function loadHeat() {
-    if (heatBusy) return;
-    heatBusy = true;
+    if (!S || mutating || S.booting || !isBinanceSource(S.source)) return;
     try {
       const since = HEAT && HEAT.last ? HEAT.last - 2 * HEAT.colSec : 0;
-      const d = await (await fetch(`/api/heat?since=${since}`, { cache: "no-store" })).json();
+      const current = view, d = await readView(`/api/heat?since=${since}`);
+      if (!d || current !== view) return;
       if (d.booting || d.available === false || (S && !isBinanceSource(S.source))) { HEAT = null; return; }
       if (!HEAT || d.key !== HEAT.key) {         // 第一次、换品种、换周期、服务重启：从头来
         HEAT = { key: d.key, cols: new Map(), last: 0, ver: 0, img: null, ref: d.price || 0 };
-        if (since !== 0) { heatBusy = false; return loadHeat(); }   // 刚才只要了增量，现在要全量
+        if (since !== 0) return loadHeat();   // 刚才只要了增量，现在要全量
       }
       HEAT.colSec = d.col_sec; HEAT.step = d.step; HEAT.bin = d.bin;
       for (const c of d.cols) { HEAT.cols.set(c.t, c.c); if (c.t > HEAT.last) HEAT.last = c.t; }
@@ -316,7 +340,7 @@
       HEAT.scale = calcScale(HEAT.cols);
       HEAT.img = buildHeatImg();
       HEAT.ver++;
-    } catch { /* 下次再试 */ } finally { heatBusy = false; }
+    } catch { /* 下次再试 */ }
   }
 
   function drawHeat() {
@@ -389,6 +413,162 @@
   let notifiedFeedFailure = "";
   const feedDialog = $("feedUnavailableDialog");
   const spotFallback = $("fallbackToSpot");
+  const marketDialog = $('marketDialog');
+  const sourceNames = { binance_spot: '币安现货', binance: '币安合约', tradingview: 'TradingView', mt5: 'MT5' };
+  const marketKey = s => JSON.stringify([s.source, s.symbol, s.interval]);
+
+  function resetView(id) {
+    view.abort(); view = new AbortController();
+    stream?.close(); stream = null;
+    activeId = id; S = null; lastPrice = null; CFG = {}; cfgLoaded = false;
+    startMarket('');
+    [m15c, m15e, h1c, h1e, h1v].forEach(series => series.setData([]));
+    baseTagTxt = highTagTxt = '';
+    const preference = key => localStorage.getItem(displayKey(key)) ?? localStorage.getItem(key);
+    subMode = preference('subMode') === 'htf' ? 'htf' : 'vol';
+    showHeat = preference('showHeat') !== '0'; showVP = preference('showVP') !== '0';
+    applySubMode();
+    heatSig = ''; hctx.clearRect(0, 0, hv.width, hv.height); octx.clearRect(0, 0, ov.width, ov.height);
+    liveSeg = null; segs.clear(); setLive(false); streamAtBottom = true;
+    pane.innerHTML = '<div class="stream-empty" id="streamEmpty">等待当前市场的分析…</div>';
+    $('summaryText').textContent = '等待第一次决策…';
+    $('streamSub').textContent = '等待下一根';
+    $('posDot').classList.remove('on');
+    ['decCards', 'tab-position', 'tab-timeline', 'tab-settings', 'hiTf', 'tfChip', 'marketSource',
+      'baseTag', 'highTag', 'cdLabel'].forEach(id => $(id).replaceChildren());
+    ['symName', 'price', 'cdNum'].forEach(id => $(id).textContent = '—');
+    $('cdProg').style.strokeDashoffset = '119.4';
+    $('price').classList.remove('up', 'down'); $('toast').classList.remove('show');
+    setAi({main: '切换中', sub: '正在刷新行情'});
+    notifiedFeedFailure = '';
+    [feedDialog, $('binanceAssistDialog'), $('leaveBinanceDialog'), marketDialog].forEach(d => { if (d.open) d.close(); });
+  }
+
+  function renderMarkets(data) {
+    marketData = data;
+    const list = $('marketList');
+    const old = new Map([...list.children].map(el => [el.dataset.id, el]));
+    $('marketCount').textContent = `${data.markets.length} / ${data.max_markets}`;
+    for (const m of data.markets) {
+      let card = old.get(m.id);
+      if (!card) {
+        card = document.createElement('div'); card.className = 'watch-card'; card.dataset.id = m.id;
+        card.innerHTML = `<button type="button" class="watch-pick"></button><button type="button" class="watch-remove">×</button>`;
+        list.append(card);
+      }
+      old.delete(m.id);
+      const [pick, remove] = card.children;
+      const selected = activeId === m.id;
+      const reveal = selected && !card.classList.contains('active');
+      card.classList.toggle('active', selected);
+      pick.setAttribute('aria-pressed', String(selected));
+      const phase = m.error ? '行情异常' : m.booting ? '连接中' : m.paused ? '已暂停' : m.busy ? (m.task || '分析中') : PHASE_NAME[m.phase] || '等待中';
+      const price = m.price == null ? '—' : Number(m.price).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 8 });
+      const name = `${sourceNames[m.source] || m.source} · ${m.symbol} · ${m.interval}`;
+      pick.title = `${name} · ${m.error || phase}${m.last_action ? ' · 最近：' + (ACT[m.last_action] || m.last_action) : ''}`;
+      pick.innerHTML = `<span><b>${esc(m.symbol)}</b>${esc(m.interval)}</span>
+        <span><strong>${esc(price)}</strong><small class="${m.position ? 'watch-pos' : m.pending ? 'watch-order' : ''}">${m.position ? '持仓' : m.pending ? '挂单' : '空仓'}</small></span>
+        <span><i class="${m.error ? 'watch-fail' : ''}">${esc(phase)}</i><small>${esc(sourceNames[m.source] || m.source)}</small></span>`;
+      remove.disabled = data.markets.length <= 1;
+      remove.title = remove.disabled ? '至少保留一个市场' : `移除 ${name}`;
+      remove.setAttribute('aria-label', remove.title);
+      if (reveal) card.scrollIntoView({block:'nearest', inline:'nearest'});
+    }
+    old.forEach(el => el.remove());
+    if (marketDialog.open) updateEstimate();
+  }
+
+  async function loadMarkets() {
+    if (!activeId || mutating) return;
+    const version = marketVersion, current = view;
+    const data = await readView('/api/markets');
+    if (!data || !Array.isArray(data.markets) || version !== marketVersion || current !== view || mutating) return;
+    if (data.active !== activeId) { loadState(); return; }
+    renderMarkets(data);
+  }
+
+  async function changeMarkets(path, method, body) {
+    if (!activeId || mutating) return;
+    mutating = true; marketVersion++;
+    $('marketStrip').inert = $('main').inert = $('aiPill').disabled = $('marketForm').inert = true;
+    $('marketError').textContent = '';
+    try {
+      const res = await fetch('/api/markets' + path, { method, headers: { 'Content-Type': 'application/json' },
+        body: body ? JSON.stringify(body) : undefined });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || '市场操作失败');
+      if (marketDialog.open) marketDialog.close();
+      if (data.active !== activeId) resetView(data.active);
+      renderMarkets(data);
+      if (body) toast(`已新增 ${data.added} 个市场，跳过重复 ${data.skipped} 个`);
+    } catch (err) {
+      const message = err.message || '市场操作失败，请重试';
+      if (marketDialog.open) $('marketError').textContent = message;
+      else toast(message);
+    } finally {
+      mutating = false;
+      $('marketStrip').inert = $('main').inert = $('aiPill').disabled = $('marketForm').inert = false;
+      loadState();
+    }
+  }
+
+  $('marketList').onclick = e => {
+    const card = e.target.closest('.watch-card');
+    const m = card && marketData?.markets.find(item => item.id === card.dataset.id);
+    if (!m || mutating) return;
+    const path = '/' + encodeURIComponent(m.id);
+    if (e.target.closest('.watch-remove')) {
+      if (marketData.markets.length <= 1) return;
+      const risk = m.position ? '当前有模拟持仓。' : m.pending ? '当前有模拟挂单。' : '';
+      if (confirm(`确定移除 ${sourceNames[m.source] || m.source} · ${m.symbol} · ${m.interval}？\n${risk}移除后将停止监控该市场。`)) changeMarkets(path, 'DELETE');
+    } else if (m.id !== activeId && e.target.closest('.watch-pick')) changeMarkets(path + '/select', 'POST');
+  };
+  $('marketList').addEventListener('wheel', e => {
+    const list = e.currentTarget;
+    if (e.ctrlKey || e.deltaX || list.scrollWidth <= list.clientWidth) return;
+    list.scrollLeft += e.deltaY;
+    e.preventDefault();
+  }, { passive: false });
+
+  function batchValues() {
+    const source = $('marketSourceSelect').value;
+    let text = $('marketSymbols').value;
+    if (source !== 'mt5') text = text.toUpperCase();
+    const symbols = [...new Set(text.split(/[\s,，]+/).filter(Boolean))];
+    const intervals = [...$('marketIntervals').querySelectorAll('input:checked')].map(el => el.value);
+    return {source, symbols, intervals};
+  }
+  function updateEstimate() {
+    const {source, symbols, intervals} = batchValues();
+    $('marketSymbols').placeholder = source === 'mt5' ? 'XAUUSD EURUSD' : source === 'tradingview' ? 'OANDA:XAUUSD, NASDAQ:AAPL' : 'BTCUSDT, ETHUSDT';
+    const slots = marketData.max_markets - marketData.markets.length;
+    $('marketEstimate').textContent = `${symbols.length} 个品种 × ${intervals.length} 个周期 · 剩余 ${slots} 个名额。重复组合会跳过，添加后显示首个新市场。`;
+  }
+  $('marketAdd').onclick = async () => {
+    if (!activeId || !marketData || mutating) return;
+    const current = view;
+    const cfg = await readView('/api/config');
+    if (view !== current || mutating || !activeId) return;
+    if (!cfg || !cfg.multi_market) return toast('暂时无法读取市场配置，请重试');
+    $('marketSourceSelect').replaceChildren(...cfg.sources.map(([key, name]) => new Option(name, key)));
+    $('marketSourceSelect').value = cfg.source;
+    $('marketIntervals').replaceChildren(...cfg.intervals.map(iv => {
+      const label = document.createElement('label'), input = document.createElement('input');
+      input.type = 'checkbox'; input.value = iv; input.checked = iv === cfg.interval;
+      label.append(input, iv); return label;
+    }));
+    $('marketSymbols').value = ''; $('marketError').textContent = '';
+    updateEstimate(); marketDialog.showModal();
+  };
+  $('marketCancel').onclick = () => marketDialog.close();
+  marketDialog.oncancel = e => { if (mutating) e.preventDefault(); };
+  $('marketForm').oninput = () => { $('marketError').textContent = ''; updateEstimate(); };
+  $('marketForm').onsubmit = e => {
+    e.preventDefault();
+    const {source, symbols, intervals} = batchValues();
+    if (!symbols.length || !intervals.length) { $('marketError').textContent = '请填写品种并至少选择一个周期。'; return; }
+    changeMarkets('', 'POST', { source, symbols: symbols.join(', '), intervals });
+  };
   function updateFeedDialog(s) {
     const name = s.source === "tradingview" ? "TradingView" : s.source === "binance" ? "币安合约" : "";
     if (!s.connectivity_failed || !name) {
@@ -397,7 +577,7 @@
       return;
     }
     const key = JSON.stringify([s.source, s.symbol, s.interval]);
-    if (key === notifiedFeedFailure || feedDialog.open || $("binanceAssistDialog").open || $("leaveBinanceDialog").open) return;
+    if (key === notifiedFeedFailure || feedDialog.open || $("binanceAssistDialog").open || $("leaveBinanceDialog").open || marketDialog.open) return;
     $("feedUnavailableTitle").textContent = `无法连接${name}行情`;
     $("feedUnavailableDesc").textContent = `当前网络暂时无法获取${name}行情。你可以切回币安现货继续看盘，或查看云服务器部署说明。`;
     feedDialog.showModal();
@@ -416,14 +596,29 @@
   $("feedCloudGuide").onclick = () => feedDialog.close();
 
   async function loadState() {
-    let s;
-    try { s = await (await fetch("/api/state", { cache: "no-store" })).json(); }
-    catch { setAi({ err: "服务未连接" }); return; }
+    if (mutating) return;
+    const current = view, s = await readView('/api/state');
+    if (!s || view !== current || mutating) return;
+    const id = s.multi_market ? s.market_id : null;
+    if (id !== activeId || (S && marketKey(S) !== marketKey(s))) resetView(id);
+    $('marketStrip').hidden = !id;
+    if (id && !marketTimer) marketTimer = setInterval(loadMarkets, 2000);
+    if (!id && marketTimer) {
+      clearInterval(marketTimer); marketTimer = null; marketData = null;
+      $('marketList').replaceChildren();
+    }
+    const first = !S, ready = first || (S.booting && !s.booting);
     if (!S || S.source !== s.source) {
       $("marketSource").textContent = marketLabels[s.source] || "行情";
       applyHeatToggle(isBinanceSource(s.source));
     }
     S = s;
+    if (first) {
+      if (id) loadMarkets();
+      connectStream();
+      reloadIfSettings();
+    }
+    if (ready) { loadBars(); loadHeat(); }
     updateFeedDialog(s);
     if (!isBinanceSource(s.source) || s.booting) HEAT = null;
     if (s.booting) {
@@ -505,10 +700,10 @@
   }
 
   const PHASE = {
-    planning: ["◎", "开局判周期", "AI 正在看 H1 + M15，判断周期并给出支撑阻力"],
+    planning: ["◎", "开局判周期", "AI 正在结合主图和大周期，判断周期并给出支撑阻力"],
     skipping: ["⏸", "跳过铁丝网", "行情没有清晰结构，AI 选择先观望"],
     waiting: ["◇", "等待价格碰到区间", "价格进入支撑或阻力带后，开始逐根决策"],
-    engaged: ["◆", "逐根决策中", "每根 M15 收盘，AI 决定挂单、撤单或持有"],
+    engaged: ["◆", "逐根决策中", "每根主图 K 线收盘后，AI 决定挂单、撤单或持有"],
     done: ["✓", "本局结束", "马上开始下一局"],
   };
 
@@ -546,7 +741,7 @@
     const d = s.last_decision;
     if (d) {
       h += `<div class="card"><div class="card-h"><span class="card-t">DECISION · 最新决策</span>
-        <span class="muted small mono">${d.t ? mdhm(d.t + 900) : ""}</span></div>
+        <span class="muted small mono">${d.t ? mdhm(d.t + s.tf_sec) : ""}</span></div>
         <div>${actBadge(d)} ${cycleChip(d.cycle)}</div>`;
       if (d.entry) h += `<div class="kv"><div><span>入场</span><b class="c-entry">${fx(d.entry)}</b></div>
         <div><span>止损</span><b class="c-sl">${fx(d.sl)}</b></div>
@@ -664,8 +859,12 @@
   function setLive(on) { $("streamBox").classList.toggle("live", on); }
 
   function connectStream() {
-    const es = new EventSource("/api/stream");
-    es.addEventListener("snapshot", e => {
+    stream?.close();
+    const es = stream = new EventSource("/api/stream");
+    const on = (type, handler) => es.addEventListener(type, e => {
+      if (stream === es) handler(e);
+    });
+    on("snapshot", e => {
       const d = JSON.parse(e.data);
       pane.querySelectorAll(".seg").forEach(x => x.remove()); segs.clear();
       for (const x of d.log) if (!segs.has(x.id)) makeSeg(x, true);
@@ -673,26 +872,29 @@
       if (cur && cur.id && !segs.has(cur.id) && (cur.reasoning || cur.content || !cur.done)) { liveSeg = makeSeg(cur, true); }
       setLive(!!(cur && !cur.done));
     });
-    es.addEventListener("start", e => {
+    on("start", e => {
       const d = JSON.parse(e.data);
       if (d.done && !d.reasoning && !d.content) return;   // 切换时的空段，不显示
       liveSeg = segs.get(d.id) || makeSeg(d, false);
       setLive(!d.done);
     });
-    es.addEventListener("delta", e => {
+    on("delta", e => {
       const d = JSON.parse(e.data);
       const g = segs.get(d.id); if (!g) return;
       feedSeg(g, d.reasoning || "", d.content || "");
       setLive(true);
     });
-    es.addEventListener("end", e => {
+    on("end", e => {
       const d = JSON.parse(e.data);
       const g = segs.get(d.id); if (g) g.done = true;
       setLive(false);
     });
-    es.onerror = () => { setLive(false); };
+    es.onerror = () => {
+      if (stream !== es) return;
+      setLive(false);
+      if (activeId) loadState();
+    };
   }
-  connectStream();
 
   function renderPosition(s) {
     const p = s.position, o = s.pending;
@@ -736,7 +938,7 @@
   }
 
   function tlItem(st) {
-    let time = st.t ? hm(st.kind === "decision" ? st.t + 900 : st.t) : "--:--";
+    let time = st.t ? hm(st.kind === "decision" ? st.t + S.tf_sec : st.t) : "--:--";
     let line, detail = "";
     if (st.kind === "event") {
       line = `<span class="badge b-ev">${EVT[st.event] || st.event}</span>` +
@@ -775,7 +977,7 @@
   function renderSummary(s) {
     const d = s.last_decision;
     if (!d) return;
-    let t = `${d.t ? hm(d.t + 900) : ""} · ${ACT[d.action] || d.action}`;
+    let t = `${d.t ? hm(d.t + s.tf_sec) : ""} · ${ACT[d.action] || d.action}`;
     if (d.side) t += d.side === "buy" ? " 多" : " 空";
     if (d.entry) t += ` @${fx(d.entry)}`;
     if (d.reason) t += ` · ${d.reason}`;
@@ -832,7 +1034,10 @@
   }
 
   async function loadSettings(config) {
-    try { CFG = config || await (await fetch("/api/config", { cache: "no-store" })).json(); } catch { return; }
+    const current = view;
+    const cfg = config || await readView('/api/config');
+    if (view !== current || !cfg || !matchesView(cfg)) return;
+    CFG = cfg;
     const isBinance = isBinanceSource(CFG.source);
     const isFutures = CFG.source === "binance";
     const isMT5 = CFG.source === "mt5";
@@ -851,6 +1056,7 @@
     const iv = CFG.intervals.map(x => `<option value="${x}">${x}</option>`).join("");
     const symbolOptions = CFG.presets.map(x => `<option value="${esc(x)}"></option>`).join("");
     $("tab-settings").innerHTML = `
+      ${activeId ? `<div class="set-hint">当前市场：${esc(sourceNames[CFG.source] || CFG.source)} · ${esc(CFG.symbol)} · ${esc(CFG.interval)}。品种和周期设置只修改此市场。</div>` : ''}
       <div class="card"><div class="card-h"><span class="card-t">ASSIST · AI 辅助数据</span>
         <span class="muted small">仅币安可用</span></div>
         <div class="settings-item">
@@ -972,6 +1178,7 @@
       const controls = [$("setSource"), $("setSym"), $("applySymbol"), $("setTf")];
       controls.forEach(el => { el.disabled = true; });
       const r = await postCfg(body);
+      if (current !== view || !controls[0].isConnected) return;
       await loadSettings(r ? r.config : CFG);
     };
     $("setSource").onchange = ({ target: select }) => {
@@ -1033,13 +1240,13 @@
     $("setSub").value = subMode;
     $("setSub").onchange = () => {
       subMode = $("setSub").value === "htf" ? "htf" : "vol";
-      localStorage.setItem("subMode", subMode); applySubMode();
+      localStorage.setItem(displayKey("subMode"), subMode); applySubMode();
     };
     $("setHeat").onchange = () => {
-      showHeat = $("setHeat").checked; localStorage.setItem("showHeat", showHeat ? "1" : "0"); applyHeatToggle();
+      showHeat = $("setHeat").checked; localStorage.setItem(displayKey("showHeat"), showHeat ? "1" : "0"); applyHeatToggle();
     };
     $("setVP").onchange = () => {
-      showVP = $("setVP").checked; localStorage.setItem("showVP", showVP ? "1" : "0"); applyHeatToggle();
+      showVP = $("setVP").checked; localStorage.setItem(displayKey("showVP"), showVP ? "1" : "0"); applyHeatToggle();
     };
     $("openTokenGuide").onclick = () => $("tokenGuideDialog").showModal();
     $("saveModel").onclick = async () => {
@@ -1104,18 +1311,22 @@
     cfgLoaded = true;
   }
   async function postCfg(body) {
+    if (mutating) return null;
+    const current = view;
     try {
-      const r = await (await fetch("/api/config", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).json();
+      const r = await (await fetch("/api/config", { method: "POST", headers: { "content-type": "application/json", ...marketHeaders() }, body: JSON.stringify(body) })).json();
+      if (current !== view || !matchesView(r.config || {})) return null;
       if (!r.ok) { toast(r.error || "设置失败"); return null; }
       toast("已更新：" + (r.changed || []).join("、"));
+      if (activeId) { loadState(); loadMarkets(); }
       return r;
-    } catch { toast("设置失败"); return null; }
+    } catch { if (view === current) toast("设置失败"); return null; }
   }
 
   async function loadTrace() {
     $("traceBody").innerHTML = `<div class="muted small">加载中…</div>`;
-    let t;
-    try { t = await (await fetch("/api/trace", { cache: "no-store" })).json(); } catch { return; }
+    const current = view, t = await readView('/api/trace');
+    if (current !== view || !$('traceBody')) return;
     if (!t || !t.user) { $("traceBody").innerHTML = `<div class="empty">还没有发给 AI 的内容</div>`; return; }
     const blk = (title, body, open) => `<details class="blk"${open ? " open" : ""}><summary>${title}（${(body || "").length} 字）</summary><pre>${esc(body || "（空）")}</pre></details>`;
     const nCards = (t.cards_text || "").split("[例").length - 1;
@@ -1158,9 +1369,17 @@
   $("sideBtn").onclick = () => $("main").classList.toggle("no-side");
   $("h1Btn").onclick = () => $("h1Panel").classList.toggle("folded");
   $("fitBtn").onclick = () => m15.timeScale().scrollToRealTime();
-  $("aiPill").onclick = async () => { try { await fetch("/api/toggle", { method: "POST" }); loadState(); } catch {} };
+  $("aiPill").onclick = async () => {
+    if (!S || mutating) return;
+    const current = view;
+    try {
+      const res = await fetch('/api/toggle', { method: 'POST', headers: marketHeaders() });
+      if (!res.ok && view === current) toast('暂停或继续失败，请确认当前市场');
+      if (view === current) { loadState(); if (activeId) loadMarkets(); }
+    } catch { if (view === current) toast('服务未连接'); }
+  };
 
-  loadBars().then(() => { loadState(); loadHeat(); });
+  loadState();
   setInterval(loadState, 1000);
   setInterval(loadBars, 2500);
   setInterval(loadHeat, 3000);

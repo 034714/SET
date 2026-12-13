@@ -132,15 +132,26 @@ def saved_market(path: Path | None = SETTINGS_FILE) -> tuple[str, str, str]:
 
 
 class LiveEngine:
+    # 周期标签和高周期行情提供器仍由 sim 进程共享，锁顺序：context → market → lock。
+    _context_lock = threading.RLock()
+
     def __init__(self, symbol: str | None = None, interval: str = "15m",
                  settings_path: Path | None = SETTINGS_FILE, heat_cache: Path | None = HEAT.CACHE_FILE,
-                 *, source: str = DEFAULT_SOURCE):
+                 *, source: str = DEFAULT_SOURCE, instance_id: str | None = None):
+        if instance_id is not None and not re.fullmatch(r'm[1-9][0-9]*', instance_id):
+            raise ValueError('无效监控编号')
+        self.instance_id = instance_id or 'default'
+        self._stop_event = threading.Event()
+        self._threads = []
+        self._capture_stream = None
+        if instance_id:
+            settings_path = None  # 多路设置由管理器统一持久化
         self.settings_path = settings_path       # None = 不存盘（测试用）
         self.symbol = symbol if symbol is not None else _presets(source)[0]
         self.source = source
         self._market_lock = threading.Lock()  # 切源与 AI 推进互斥；不会在持锁时等待行情
         self.interval = interval
-        self.high_interval = C.set_timeframe(interval)
+        self.high_interval = C.TF_PAIR[interval] if instance_id else C.set_timeframe(interval)
         self.tf_sec = C.TF_SECONDS[interval]
         self.lock = threading.RLock()
         self.m15: pd.DataFrame | None = None
@@ -161,7 +172,10 @@ class LiveEngine:
         self.heat_ai_on = True                  # 默认开启热力图/成交量辅助
         self.feishu_webhook_url = ""
         self._restore_settings()                # 读回上次设置页存的值（没有就用默认）
-        spot_cache = heat_cache.with_name(".heat_spot_cache.jsonl") if heat_cache else None
+        prefix = f'.heat_{instance_id}' if instance_id else '.heat'
+        if instance_id and heat_cache:
+            heat_cache = heat_cache.with_name(f'{prefix}_cache.jsonl')
+        spot_cache = heat_cache.with_name(f'{prefix}_spot_cache.jsonl') if heat_cache else None
         self._heat_feeds = {"binance": HEAT.HeatFeed(cache_path=heat_cache),
                             DEFAULT_SOURCE: HEAT.HeatFeed(cache_path=spot_cache, feed=SPOT)}
         self.history: list[dict] = []          # 已结束的实盘局（新的在后）
@@ -178,6 +192,8 @@ class LiveEngine:
         self._last_action_time = None
         self._checkpoint_path = LIVE_EP_DIR / '.active.json.gz' if settings_path == SETTINGS_FILE else (
             settings_path.with_suffix('.active.json.gz') if settings_path else None)
+        if instance_id:
+            self._checkpoint_path = LIVE_EP_DIR / f'.active_{instance_id}.json.gz'
         self._offline_end = -1
         self._restored_id = None
         self._save_failed = False
@@ -188,14 +204,51 @@ class LiveEngine:
         self._load_pending()      # 恢复上次没补完标签的局（重启不丢，B 修复）
 
     # ---------------- 启动 ----------------
+    def import_single_checkpoint(self):
+        """首次启用时让 m1 接手旧局；沿用原局号和已有动作 ID。"""
+        if self.instance_id != 'm1':
+            raise ValueError('单路存档只能导入首路')
+        previous = LIVE_EP_DIR / '.active.json.gz'
+        if previous.exists() and not self._checkpoint_path.exists():
+            previous.replace(self._checkpoint_path)
+        pending = LIVE_EP_DIR / '.pending_labels.json'
+        if pending.exists() and not self._pending_file().exists():
+            pending.replace(self._pending_file())
+            self._load_pending()
+
+    def _activate_context(self):
+        self.high_interval = C.set_timeframe(self.interval)
+        D.H1_PROVIDER = self._h1_provider
+
     def start(self):
-        if self.started:
-            return
-        self.started = True
-        D.H1_PROVIDER = self._h1_provider       # AI 提示词/经验卡/回放图都改用实时 H1
-        threading.Thread(target=self._poll_loop, name="live-poll", daemon=True).start()
-        threading.Thread(target=self._capture_loop, name="market-snapshots", daemon=True).start()
-        threading.Thread(target=self._worker_loop, name="live-ai", daemon=True).start()
+        with self.lock:
+            if self.started or self._stop_event.is_set():
+                return
+            self.started = True
+            if self.instance_id == 'default':
+                self._activate_context()
+            for name, target in [('live-poll', self._poll_loop), ('market-snapshots', self._capture_loop),
+                                 ('live-ai', self._worker_loop)]:
+                thread = threading.Thread(target=target, name=f'{name}-{self.instance_id}', daemon=True)
+                self._threads.append(thread)
+                thread.start()
+
+    def stop(self):
+        """删除一路不作废其模拟局；已落盘的检查点、历史和经验卡都保留。"""
+        self._stop_event.set()
+        self._poll_wakeup.set()
+        with self.stream_cond:
+            self.started = False
+            self.stream_cond.notify_all()
+            stream = self._capture_stream
+        if stream is not None:
+            stream.stop()
+        for feed in self._heat_feeds.values():
+            feed.stop()
+        deadline = time.monotonic() + 1
+        for thread in self._threads:
+            if thread is not threading.current_thread():
+                thread.join(max(0, deadline - time.monotonic()))
 
     @property
     def _feed(self):
@@ -212,8 +265,13 @@ class LiveEngine:
             raise RuntimeError(f"{self.symbol} 历史行情不足，等待至少 {C.WARMUP_BARS} 根主周期 K 线")
         m, h = F.add_indicators(m, self.interval), F.add_indicators(h, self.high_interval)
         price = fm["close"] if fm else float(m["close"].iloc[-1])
+        if self._stop_event.is_set():
+            return
         if self.heat is not None:
             self.heat.start(self.symbol, price)
+            if self._stop_event.is_set():
+                self.heat.stop()
+                return
             if self.heat.symbol != self.symbol:
                 self.heat.set_symbol(self.symbol, price)
         with self.lock:
@@ -264,6 +322,8 @@ class LiveEngine:
         """返回写入当前段的 sink。try_idx>0 表示本段内的重试，先插一个分隔标记。
         若还没开段（兼容直接调用），则补开一段。"""
         with self.stream_cond:
+            if self._stop_event.is_set():
+                raise InterruptedError('监控已停止')
             if self.stream_cur.get("done", True):
                 self._open_stream_locked(phase)
             if try_idx > 0:
@@ -273,6 +333,8 @@ class LiveEngine:
 
         def sink(piece: str, kind: str):
             with self.stream_cond:
+                if self._stop_event.is_set():
+                    raise InterruptedError('监控已停止')
                 if kind == "reasoning":
                     self.stream_cur["reasoning"] += piece
                 else:
@@ -299,11 +361,19 @@ class LiveEngine:
             self.stream_cond.notify_all()
 
     def _capture_loop(self):
+        try:
+            self._capture_until_stopped()
+        finally:
+            if self._capture_stream is not None:
+                self._capture_stream.stop()
+                self._capture_stream = None
+
+    def _capture_until_stopped(self):
         """网络与存储不占用 AI 线程；单线程拥有 stream，切换后丢弃旧请求。"""
         from microstructure import storage, tradeflow
         stream = active = None
         due = 0
-        while True:
+        while not self._stop_event.is_set():
             try:
                 with self.lock:
                     key = self.source, self.symbol, self.interval, self.orderflow_on, self.heat_ai_on
@@ -312,10 +382,11 @@ class LiveEngine:
                 if key != active:
                     if stream is not None:
                         stream.stop()
+                        self._capture_stream = None
                     stream, active, due = None, key, 0
                 if (source not in _BINANCE_SOURCES or not (flow_on or heat_on) or
                         frame is None or price is None or time.monotonic() < due):
-                    time.sleep(1)
+                    self._stop_event.wait(1)
                     continue
                 due = time.monotonic() + 30
                 data = {}
@@ -324,7 +395,11 @@ class LiveEngine:
                         try:
                             from microstructure.stream import MarketStream
                             stream = MarketStream(symbol, spot=source == DEFAULT_SOURCE)
-                            stream.start()
+                            with self.lock:
+                                self._capture_stream = stream
+                                if self._stop_event.is_set():
+                                    return
+                                stream.start()
                         except Exception:
                             stream = None
                             _LOG.exception('实时深度不可用，保留K线成交数据')
@@ -332,6 +407,8 @@ class LiveEngine:
                         data['options'] = OF.snapshot_data(symbol, interval)
                     except Exception:
                         _LOG.exception('衍生品数据不可用')
+                    if self._stop_event.is_set():
+                        return
                     try:
                         minutes, _ = _FEEDS[source].klines(symbol, '1m', 180)
                         data['flow'] = tradeflow.features(minutes, '1m')
@@ -347,11 +424,11 @@ class LiveEngine:
                         data['profile'] = profile
                     except Exception:
                         _LOG.exception('成交分布不可用')
-                if data and key == (self.source, self.symbol, self.interval, self.orderflow_on, self.heat_ai_on):
+                if data and not self._stop_event.is_set() and key == (self.source, self.symbol, self.interval, self.orderflow_on, self.heat_ai_on):
                     storage.save(source, symbol, interval, time.time_ns() // 1000000, data)
             except Exception:
                 _LOG.exception('市场快照采集失败')
-                time.sleep(5)
+                self._stop_event.wait(5)
 
     def _market_context(self, frame):
         from microstructure import context, tradeflow
@@ -383,9 +460,11 @@ class LiveEngine:
         yield ev("snapshot", {"log": log, "cur": cur})
         cid, r_len, c_len, done = cur["id"], len(cur["reasoning"]), len(cur["content"]), cur["done"]
         idle = 0
-        while True:
+        while not self._stop_event.is_set():
             with self.stream_cond:
                 self.stream_cond.wait(timeout=1.0)
+                if self._stop_event.is_set():
+                    return
                 cur = dict(self.stream_cur)
             if cur["id"] != cid:
                 yield ev("start", cur)
@@ -450,7 +529,7 @@ class LiveEngine:
 
     def _poll_loop(self):
         h1_tick = 0
-        while True:
+        while not self._stop_event.is_set():
             self._poll_wakeup.clear()
             try:
                 self._apply_switch()
@@ -472,17 +551,27 @@ class LiveEngine:
 
     # ---------------- AI 决策线程 ----------------
     def _worker_loop(self):
-        while True:
+        while not self._stop_event.is_set():
             try:
-                with self._market_lock:
-                    delay = self._worker_step()
+                if not self._context_lock.acquire(timeout=.25):
+                    continue
+                try:
+                    if self._stop_event.is_set():
+                        return
+                    self._activate_context()
+                    with self._market_lock:
+                        delay = self._worker_step()
+                finally:
+                    self._context_lock.release()
                 if delay:
-                    time.sleep(delay)
+                    self._stop_event.wait(delay)
             except Exception as e:
                 self._set_busy(False)
+                if self._stop_event.is_set():
+                    return
                 self.error = f"AI 调用出错，20 秒后重试：{e}"
                 traceback.print_exc()
-                time.sleep(20)
+                self._stop_event.wait(20)
 
     def _worker_step(self):
         if self.m15 is None or self.switch_req:
@@ -529,6 +618,8 @@ class LiveEngine:
         return 0
 
     def _notify_order(self, previous_order):
+        if getattr(self, '_stop_event', None) and self._stop_event.is_set():
+            return
         url = self.feishu_webhook_url
         order = self.runner.state.pending
         if url and order is not None and order is not previous_order and order != previous_order:
@@ -593,9 +684,13 @@ class LiveEngine:
             self.ai_task = task if busy else ""
 
     def _next_id(self) -> str:
-        nums = [int(p.stem.split("_")[-1]) for p in LIVE_EP_DIR.glob("live_*.json")
-                if p.stem.split("_")[-1].isdigit()]
-        return f"live_{(max(nums) + 1 if nums else 1):04d}"
+        prefix = 'live_' if self.instance_id == 'default' else f'live_{self.instance_id}_'
+        nums = [int(p.stem[len(prefix):]) for p in LIVE_EP_DIR.glob(prefix + '*.json')
+                if p.stem[len(prefix):].isdigit()]
+        # m1 从旧版迁入的未完成局也可能仍使用旧编号，单路模式不能再次占用。
+        if self.instance_id == 'default' and (LIVE_EP_DIR / '.active_m1.json.gz').exists():
+            nums.append(max(nums, default=0) + 1)
+        return f'{prefix}{max(nums, default=0) + 1:04d}'
 
     def _new_episode(self):
         with self.lock:
@@ -626,7 +721,13 @@ class LiveEngine:
     def _prepare_ai(self, df, last_idx: int):
         """建好 AIDecider + runner（开局 plan 之前）。调用方已持锁或在单线程里。"""
         self._order_window = None
-        self.ai = AIDecider(card_provider=CARDS.make_provider(),
+        provider = CARDS.make_provider()
+        def scoped_cards(cycle, around_time=None, market_context=None):
+            # 关闭订单流或外部行情缺失时也要按本路过滤带市场标签的卡片。
+            context = dict(market_context or {}, source=self.source, symbol=self.symbol, interval=self.interval)
+            return provider(cycle, around_time, context)
+
+        self.ai = AIDecider(card_provider=scoped_cards,
                             around_time=int(df["time"].iloc[last_idx]),
                             max_tokens_plan=None, max_tokens_decide=None)
         self.ai.stream_open = self._open_stream      # 一根K线决策开始时开一段
@@ -791,9 +892,13 @@ class LiveEngine:
         return {"ok": True, "pending": True}
 
     def _apply_switch(self):
-        if self.switch_req is None or not self._market_lock.acquire(blocking=False):
+        if self.switch_req is None or not self._context_lock.acquire(blocking=False):
+            return
+        if not self._market_lock.acquire(blocking=False):
+            self._context_lock.release()
             return
         try:
+            self._activate_context()
             with self.lock:
                 req = self.switch_req
                 self.switch_req = None
@@ -808,7 +913,7 @@ class LiveEngine:
                 self._abandon(f"切换到 {req['source']} {req['symbol']} {req['interval']}")
                 old_heat = self.heat
                 self.source, self.symbol, self.interval = req["source"], req["symbol"], req["interval"]
-                self.high_interval = C.set_timeframe(self.interval)
+                self._activate_context()
                 self.tf_sec = C.TF_SECONDS[self.interval]
                 self.m15 = self.h1 = self.forming = self.forming_h1 = self.price = None
                 self.ai = None
@@ -824,6 +929,7 @@ class LiveEngine:
                 old_heat.set_symbol("", 0)  # 暂停旧市场的订单簿和成交量采集
         finally:
             self._market_lock.release()
+            self._context_lock.release()
 
     # ---------------- 一局结束 ----------------
     def _finalize(self, r: EpisodeRunner):
@@ -848,14 +954,15 @@ class LiveEngine:
                 new_cards = CARDS.extract_cards_from_episode(d, df)
                 for c in new_cards:
                     c["symbol"] = self.symbol
+                    c['source'], c['interval'] = self.source, self.interval
                 # 实盘卡和回测卡写进同一个卡库 knowledge/cards/（不再分 cards_live）
                 CARDS.save_cards(new_cards)
             except Exception as exc:
                 raise RuntimeError(f'经验卡写入失败，保留原局重试：{exc}') from exc
-        if ep.result_R is not None and ep.episode_id not in self.pending_labels:
-            self.pending_labels.append(ep.episode_id)
-            self._save_pending()      # 新结束的局立刻记盘，万一重启也不丢（B 修复）
         with self.lock:
+            if ep.result_R is not None and ep.episode_id not in self.pending_labels:
+                self.pending_labels.append(ep.episode_id)
+                self._save_pending()
             self.history = [h for h in self.history if h['episode_id'] != ep.episode_id]
             self.history.append(self._summary(d))
             self.history = self.history[-30:]
@@ -868,10 +975,11 @@ class LiveEngine:
         算出即定、从 pending 移除；成交但数据实在不足(seg 为空)的极少数才保留重试。"""
         with self.lock:
             df = self.m15
+            pending = list(self.pending_labels)
         if df is None:
             return
         keep = []
-        for eid in self.pending_labels:
+        for eid in pending:
             p = LIVE_EP_DIR / f"{eid}.json"
             try:
                 d = json.loads(p.read_text(encoding="utf-8"))
@@ -883,22 +991,23 @@ class LiveEngine:
                 lab = LAB.compute_labels(d, df)
                 if lab:
                     d["labels"] = lab
-                    p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+                    checkpoint.write(p, d)
                 else:
                     keep.append(eid)      # 成交步之后还没有一根可用 K 线，下个 tick 再试
             except Exception:
-                pass
-        self.pending_labels = keep
-        self._save_pending()
+                keep.append(eid)
+        with self.lock:
+            self.pending_labels = keep + [eid for eid in self.pending_labels if eid not in pending]
+            self._save_pending()
 
     def _pending_file(self) -> Path:
-        return LIVE_EP_DIR / ".pending_labels.json"
+        suffix = '' if self.instance_id == 'default' else '_' + self.instance_id
+        return LIVE_EP_DIR / f'.pending_labels{suffix}.json'
 
     def _save_pending(self):
         """待补标签的局 ID 落盘，重启能恢复（否则重启后这些局永远补不上标签）。"""
         try:
-            self._pending_file().write_text(
-                json.dumps(self.pending_labels, ensure_ascii=False), encoding="utf-8")
+            checkpoint.write(self._pending_file(), self.pending_labels)
         except OSError:
             pass
 
@@ -911,7 +1020,11 @@ class LiveEngine:
             pass
 
     def _load_history(self):
-        files = sorted(LIVE_EP_DIR.glob("live_*.json"))[-20:]
+        prefix = 'live_' if self.instance_id == 'default' else f'live_{self.instance_id}_'
+        files = [p for p in LIVE_EP_DIR.glob(prefix + '*.json') if p.stem[len(prefix):].isdigit()]
+        if self.instance_id == 'm1':
+            files.extend(p for p in LIVE_EP_DIR.glob('live_*.json') if p.stem[5:].isdigit())
+        files = sorted(files, key=lambda p: p.stat().st_mtime_ns)[-20:]
         for p in files:
             try:
                 self.history.append(self._summary(json.loads(p.read_text(encoding="utf-8"))))
