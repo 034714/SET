@@ -1,6 +1,7 @@
 """数据加载：M15 K 线 + tick。时间对齐、tick 价格还原。"""
 from __future__ import annotations
 import functools
+import os
 import numpy as np
 import pandas as pd
 from . import config as C
@@ -10,10 +11,31 @@ from . import config as C
 H1_PROVIDER = None
 
 
+def replay_market():
+    source = os.getenv('TRADER_REPLAY_SOURCE')
+    symbol = os.getenv('TRADER_REPLAY_SYMBOL')
+    if not source and not symbol:
+        return None
+    if source not in ('binance_spot', 'binance') or not symbol:
+        raise ValueError('回放需同时配置 TRADER_REPLAY_SOURCE (binance_spot/binance) 和 TRADER_REPLAY_SYMBOL')
+    return source, symbol.upper()
+
+
+def _history(interval, path):
+    market = replay_market()
+    if not market:
+        return pd.read_parquet(path)
+    from microstructure.replay import load_bars
+    df = load_bars(*market, interval)
+    if df.empty:
+        raise ValueError(f'{market} 缺少 {interval} 历史行情，请先导入')
+    return df
+
+
 @functools.lru_cache(maxsize=1)
 def load_m15() -> pd.DataFrame:
     """加载 M15，按时间升序。time 为秒级 Unix。附带 ATR 与 EMA20。"""
-    df = pd.read_parquet(C.M15_PATH)
+    df = _history('15m', C.M15_PATH)
     df = df[["time", "open", "high", "low", "close", "tick_volume"]].copy()
     df = df.sort_values("time").reset_index(drop=True)
     df["atr"] = _atr(df, C.ATR_PERIOD)
@@ -31,7 +53,7 @@ def _ema(close: pd.Series, n: int) -> pd.Series:
 def load_h1() -> pd.DataFrame:
     """加载 H1 大周期，升序。time 为秒级 Unix(该根开盘时间)。附带 ATR 与 EMA20。
     H1 每根覆盖 3600 秒，收盘时间 = time + 3600。"""
-    df = pd.read_parquet(C.H1_PATH)
+    df = _history('1h', C.H1_PATH)
     df = df[["time", "open", "high", "low", "close", "tick_volume"]].copy()
     df = df.sort_values("time").reset_index(drop=True)
     df["atr"] = _atr(df, C.ATR_PERIOD)
@@ -93,6 +115,8 @@ def ticks_in_bar(bar_time_s: int, bar_seconds: int = 900) -> pd.DataFrame | None
     """取某根 M15 K 线覆盖时间段内的 tick。bar_time_s 是该根的开盘秒级时间。
     返回 None 表示该段无 tick（成交只能退回用 K 线 OHLC）。"""
     import datetime as dt
+    if replay_market():  # 绝不能用本地黄金 tick 判定币安成交顺序
+        return None
     start_ms = bar_time_s * 1000
     end_ms = (bar_time_s + bar_seconds) * 1000
     d = dt.datetime.fromtimestamp(bar_time_s, tz=dt.timezone.utc)

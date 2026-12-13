@@ -1,0 +1,91 @@
+import unittest
+from unittest.mock import patch
+
+import pandas as pd
+
+from sim import engine as E
+
+
+def replay(actions, bars, costs=None):
+    decisions = iter(actions)
+
+    class Trader:
+        def plan(self, _):
+            return E.ZonePlan('震荡区间', 100, 90)
+
+        def decide(self, _, state):
+            return next(decisions, E.BarDecision('hold'))
+
+    df = pd.DataFrame([(99, 100, 98, 99)] * 2 + bars,
+                      columns=['open', 'high', 'low', 'close'])
+    df['time'] = df.index * 900
+    df['atr'] = 1.0
+    runner = E.EpisodeRunner(Trader(), 'review', use_ticks=False, costs=costs)
+    runner.begin(df, 0)
+    for j in range(1, len(df)):
+        if runner.feed(df, j):
+            break
+    runner.finish_data_end()
+    return runner.ep
+
+
+def place():
+    return E.BarDecision('place_stop', 'buy', 100, 95, 105, 107,
+                         market_context={'delta': 10}, flow_effect='confirm')
+
+
+class ExecutionReviewTests(unittest.TestCase):
+    def test_context_and_net_half_exit(self):
+        ep = replay([place()], [(99, 106, 94, 94)], E.ExecutionCosts(2, 3, 4))
+        self.assertEqual(ep.gross_R, 0)
+        self.assertAlmostEqual(ep.cost_R, 200 * .0008 / 5)
+        self.assertEqual(ep.net_R, -ep.cost_R)
+        self.assertEqual(ep.result_R, ep.net_R)
+        step = ep.steps[1]
+        self.assertEqual(step['decision']['flow_effect'], 'confirm')
+        self.assertEqual(step['decision']['market_context'], {'delta': 10})
+        self.assertEqual(step['extra']['counterfactual']['delta_R'], ep.net_R)
+
+    def test_modify_without_future_intervention(self):
+        ep = replay([place(), E.BarDecision('modify', sl=96)],
+                    [(99, 101, 98, 100), (100, 102, 99, 101), (101, 102, 95.5, 96)])
+        self.assertAlmostEqual(ep.net_R, -.8)
+        mod = ep.steps[3]['extra']['counterfactual']
+        self.assertEqual(mod['bars'], 1)
+        self.assertAlmostEqual(mod['hold_R'], -.8)  # 窗口末按收盘估值
+        self.assertAlmostEqual(mod['delta_R'], 0)
+
+    def test_modify_preserves_initial_risk_for_tp1(self):
+        ep = replay([place(), E.BarDecision('modify', sl=96)],
+                    [(99, 101, 98, 100), (100, 102, 99, 101), (101, 106, 99, 105),
+                     (105, 105, 95.5, 99)])
+        self.assertAlmostEqual(ep.gross_R, .1)
+        self.assertAlmostEqual(ep.steps[1]['extra']['counterfactual']['action_R'], .4)
+        self.assertAlmostEqual(ep.steps[3]['extra']['counterfactual']['delta_R'], -.3)
+
+    def test_cancel_does_not_use_decision_bar_or_later_actions(self):
+        ep = replay([place(), E.BarDecision('cancel')],
+                    [(99, 99, 98, 99), (99, 102, 92, 94)], E.ExecutionCosts(commission=1))
+        self.assertIsNone(ep.net_R)
+        cf = ep.steps[2]['extra']['counterfactual']
+        self.assertAlmostEqual(cf['delta_R'], 1 + 195 * .0001 / 5)
+        self.assertEqual(cf['action_R'], 0)
+
+    def test_short_timeout_uses_config(self):
+        short = E.BarDecision('place_limit', 'sell', 100, 105, 95, 93)
+        with patch.object(E.C, 'MAX_BARS', 2), patch.object(E.C, 'SPREAD_BPS', 10):
+            ep = replay([short], [(99, 101, 97, 98)])
+        self.assertEqual(ep.outcome, '超时平仓')
+        self.assertAlmostEqual(ep.net_R, .4 - 198 * .0005 / 5)
+
+    def test_no_future_or_invalid_action(self):
+        ep = replay([E.BarDecision('place_limit'), place()], [(99, 100, 98, 99)])
+        self.assertFalse(ep.steps[1]['extra']['applied'])
+        self.assertTrue(ep.steps[2]['extra']['applied'])
+        for step in ep.steps[1:]:
+            self.assertNotIn('counterfactual', step['extra'])
+
+    def test_invalid_costs(self):
+        for rate in [-1, float('nan'), float('inf')]:
+            with self.assertRaises(ValueError):
+                E.ExecutionCosts(slippage=rate)

@@ -5,9 +5,10 @@ import os
 
 import httpx
 
+from microstructure.symbols import SPOT_PRESETS
 from .binance_feed import FeedError, decode_klines
 
-PRESETS = ["XAUTUSDT", "BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "PAXGUSDT"]
+PRESETS = list(SPOT_PRESETS)
 API_PREFIX = "/api/v3"
 KLINE_LIMIT = 1000
 DEPTH_LIMIT = 500

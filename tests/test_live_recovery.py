@@ -78,6 +78,13 @@ def test_failed_opening_plan_retries_and_keeps_new_candles(monkeypatch):
 
 @pytest.mark.parametrize("stream", [False, True])
 def test_opening_routes_past_empty_json(monkeypatch, stream):
+    import json
+    from contextlib import nullcontext
+    # 隔离本地密钥和动态免费池；流式链路也必须模拟，不能向外发送测试请求。
+    monkeypatch.setattr(llm.free_pool, 'try_free_pool', lambda *a, **kw: None)
+    monkeypatch.setattr(llm.free_pool, 'try_free_pool_stream', lambda *a, **kw: None)
+    monkeypatch.setattr(llm, '_key', Mock(side_effect=RuntimeError('primary offline')))
+    monkeypatch.setattr(request_policy, '_config', lambda: dict(base='https://mock.invalid', models=['a','b','c'], paid_from=2))
     a = AIDecider()
     if stream:
         a.stream_sink = Mock()
@@ -89,10 +96,14 @@ def test_opening_routes_past_empty_json(monkeypatch, stream):
     monkeypatch.setattr(request_policy, "claim_paid", paid)
 
     def reply(text):
+        if stream:
+            chunk = json.dumps({'choices': [{'delta': {'content': text}, 'finish_reason': 'stop'}]})
+            return nullcontext(Mock(status_code=200, **{'iter_lines.return_value': ['data: ' + chunk, 'data: [DONE]']}))
         return Mock(**{"json.return_value": {"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}})
 
     send = Mock(side_effect=[reply("{}"), reply('{"upper":110,"lower":90}')])
-    monkeypatch.setattr(llm.httpx, "post", send)
+    monkeypatch.setattr(llm.httpx, "post", send if not stream else Mock(side_effect=AssertionError('unexpected post')))
+    monkeypatch.setattr(llm.httpx, "stream", send if stream else Mock(side_effect=AssertionError('unexpected stream')))
     result = a.plan(bars(0))
     assert (result.upper, result.lower) == (110, 90)
     assert send.call_count == 2

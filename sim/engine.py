@@ -1,10 +1,12 @@
 """一局引擎：抽行情、画区间、逐根推进、挂单/撤单/成交、算 R。
 
 AI 决策通过 Decider 接口注入，引擎不关心 AI 怎么来的。
-点差/滑点/手续费先不考虑：买卖都用同一价。
+按参考价判触发，成交后按双边成交额估算费用，不模拟报价队列。
 """
 from __future__ import annotations
 import random
+import math
+from copy import deepcopy
 from dataclasses import dataclass, field, asdict
 from typing import Protocol
 import numpy as np
@@ -43,6 +45,8 @@ class BarDecision:
     cycle: str = ""       # 这一根 AI 判断的周期
     upper: float = 0.0    # 这一根 AI 重判的上方阻力（0=没给，不更新）
     lower: float = 0.0    # 这一根 AI 重判的下方支撑（0=没给，不更新）
+    market_context: dict = field(default_factory=dict)
+    flow_effect: str = ""
 
 
 class Decider(Protocol):
@@ -70,6 +74,7 @@ class Position:
     tp2: float
     half_closed: bool = False   # tp1 是否已平掉一半
     realized_R: float = 0.0     # 已平部分贡献的 R（半仓口径）
+    initial_risk: float = 0.0   # 修改止损不改变 R 的分母
 
 
 @dataclass
@@ -95,6 +100,29 @@ class Episode:
     result_R: float | None = None
     outcome: str = ""     # 止盈 / 止损 / 超时平仓 / 未触发作废
     review: str = ""
+    gross_R: float | None = None
+    cost_R: float | None = None
+    net_R: float | None = None
+    cost_bps: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ExecutionCosts:
+    """每笔成交按名义金额估算摩擦，不改变原有 OHLC 触发规则。"""
+    spread: float = field(default_factory=lambda: C.SPREAD_BPS)
+    slippage: float = field(default_factory=lambda: C.SLIPPAGE_BPS)
+    commission: float = field(default_factory=lambda: C.COMMISSION_BPS)
+
+    def __post_init__(self):
+        if any(not math.isfinite(x) or x < 0 for x in asdict(self).values()):
+            raise ValueError("交易成本必须为有限非负基点数")
+
+    def cost_R(self, pos: Position, exit_px: float, risk: float) -> float:
+        if risk <= 0:
+            return 0.0
+        avg_exit = (pos.tp1 + exit_px) / 2 if pos.half_closed else exit_px
+        rate = (self.spread / 2 + self.slippage + self.commission) / 10000
+        return (pos.entry + avg_exit) * rate / risk
 
 
 def _touches_zone(bar, upper_band, lower_band) -> bool:
@@ -224,7 +252,7 @@ def _exit_hit(pos: Position, bar, bar_time: int, *, use_ticks: bool = True):
 
 def _do_half_tp1(pos: Position):
     """tp1 平半仓：记 0.5 * rr1 的 R。剩半仓不移保本,仍用原始止损扛到 tp2。"""
-    risk = abs(pos.entry - pos.sl)
+    risk = pos.initial_risk or abs(pos.entry - pos.sl)
     rr1 = abs(pos.tp1 - pos.entry) / risk if risk > 0 else 0.0
     pos.realized_R += 0.5 * rr1
     pos.half_closed = True
@@ -282,7 +310,11 @@ class EpisodeRunner:
     df 必须含到 j 为止的全部已收盘 K 线（含 atr/ema20 列），下标单调递增不变。
     """
 
-    def __init__(self, decider: Decider, episode_id: str, *, use_ticks: bool = True):
+    def __init__(self, decider: Decider, episode_id: str, *, use_ticks: bool = True,
+                 costs: ExecutionCosts | None = None):
+        self.costs = costs or ExecutionCosts()
+        self._reviews = []
+        self._bars = []
         self.decider = decider
         self.use_ticks = use_ticks
         self.episode_id = episode_id
@@ -348,7 +380,7 @@ class EpisodeRunner:
         self.ep = Episode(
             episode_id=self.episode_id, start_index=i0, real_time_start=t0,
             cycle=self.plan.cycle, upper=self.plan.upper, lower=self.plan.lower,
-            atr=atr, zone_plan_reason=self.plan.reason,
+            atr=atr, zone_plan_reason=self.plan.reason, cost_bps=asdict(self.costs),
         )
         self.ep.steps.extend(self.skip_events)
 
@@ -356,18 +388,59 @@ class EpisodeRunner:
         return {"event": "init_zone", "upper": self.plan.upper, "lower": self.plan.lower,
                 "cycle": self.plan.cycle, "reason": self.plan.reason, "t": t}
 
-    def _finish(self, outcome: str, R: float | None = None):
+    def _finish(self, outcome: str, *, exit_px: float | None = None):
         self.ep.outcome = outcome
-        self.ep.result_R = R
+        if exit_px is not None:
+            st = self.state
+            self.ep.gross_R = _final_R(st.position, exit_px, st.risk, outcome)
+            self.ep.cost_R = self.costs.cost_R(st.position, exit_px, st.risk)
+            self.ep.result_R = self.ep.net_R = self.ep.gross_R - self.ep.cost_R
         self.done = True
+        if self.state.position is None or exit_px is not None:
+            self._review_actions()
+
+    def _review_actions(self):
+        """局末复盘单动作 vs 不动；两支此后均不再决策，截止本局末根。"""
+        for i, (offset, step, before, after) in enumerate(self._reviews):
+            bars = self._bars[offset:]
+            if not bars:
+                continue
+            hold = self._passive_R(before, bars)
+            # 最后一次有效动作之后，实际成交路径就是被动路径（无需重复查 tick）。
+            action = (self.ep.net_R or 0.0) if i == len(self._reviews) - 1 else self._passive_R(after, bars)
+            step['extra']['counterfactual'] = {
+                'action_R': action, 'hold_R': hold, 'delta_R': action - hold, 'bars': len(bars)}
+
+    def _passive_R(self, st, bars):
+        pos, order = st.position, st.pending
+        if not (pos or order):
+            return 0.0
+        for bar in bars:
+            t = int(bar['time'])
+            if pos is None:
+                if not _fill_pending(order, bar):
+                    continue
+                st.risk = abs(order.entry - order.sl)
+                pos = Position(order.side, order.entry, order.sl, order.tp1, order.tp2,
+                               initial_risk=st.risk)
+                result = _entry_bar_exit(pos, order, bar, t, use_ticks=self.use_ticks)
+            else:
+                result = _exit_hit(pos, bar, t, use_ticks=self.use_ticks)
+            done, px, outcome = result
+            if done:
+                break
+        else:
+            if pos is None:
+                return 0.0
+            px, outcome = float(bars[-1]['close']), '超时平仓'
+        return _final_R(pos, px, st.risk, outcome) - self.costs.cost_R(pos, px, st.risk)
 
     def _finish_auto_exit(self, j, bar, exit_px, outcome):
         st = self.state
-        R = _final_R(st.position, exit_px, st.risk, outcome)
         self.ep.steps.append(_snap(j, bar, st, BarDecision("auto_exit"),
                                    extra={"exit": exit_px, "outcome": outcome,
                                           "half_closed": st.position.half_closed}))
-        self._finish(outcome, R)
+        self._finish(outcome, exit_px=exit_px)
 
     def _do_rezone(self, df, j, bar_time):
         self.plan, self.upper_band, self.lower_band, self.atr = _rezone(df, self.decider, j, self.atr)
@@ -392,6 +465,7 @@ class EpisodeRunner:
         if not self.active:
             return self.done
         bar = df.iloc[j]
+        self._bars.append({k: bar[k] for k in ('time', 'open', 'high', 'low', 'close')})
         bar_time = int(bar["time"])
         if self.ep is None:         # 激活后的第一根：建局，画区间
             self._make_ep(j, bar_time, float(bar["atr"]))
@@ -402,8 +476,7 @@ class EpisodeRunner:
             if self.step >= C.MAX_BARS:
                 if self.state.position is not None:
                     exit_px = float(bar["close"])
-                    self._finish("超时平仓", _final_R(self.state.position, exit_px,
-                                                     self.state.risk, "超时平仓"))
+                    self._finish("超时平仓", exit_px=exit_px)
                 else:
                     self._finish("未成交超时")
         return self.done
@@ -448,8 +521,8 @@ class EpisodeRunner:
         # 再判挂单是否成交；只用成交后可确认的走势推进当根出场。
         if st.position is None and st.pending is not None and _fill_pending(st.pending, bar):
             o = st.pending
-            st.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2)
             st.risk = abs(o.entry - o.sl)
+            st.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2, initial_risk=st.risk)
             st.pending = None
             fill = _snap(j, bar, st, BarDecision("filled"), extra={"filled_at": o.entry})
             self.ep.steps.append(fill)
@@ -465,6 +538,7 @@ class EpisodeRunner:
         # 逐根决策（基于到当前根为止的上下文）
         ctx = df.iloc[max(0, j - C.CONTEXT_BARS + 1):j + 1].reset_index(drop=True)
         dec = self.decider.decide(ctx, st)
+        before = deepcopy(st)
         _apply_decision(dec, st)
         # 每根用 AI 重判的支撑/阻力更新区间带（只更新显示参考，不动已有挂单/持仓）。
         self._update_zone(dec, bar)
@@ -473,7 +547,9 @@ class EpisodeRunner:
                                    extra={"zone": {"upper": self.plan.upper, "lower": self.plan.lower,
                                                    "upper_band": list(self.upper_band),
                                                    "lower_band": list(self.lower_band)},
-                                          "trace": trace}))
+                                          "trace": trace, "applied": before != st}))
+        if before != st:
+            self._reviews.append((len(self._bars), self.ep.steps[-1], before, deepcopy(st)))
 
     def _update_zone(self, dec: "BarDecision", bar):
         """AI 每根给的 upper/lower 重判支撑阻力：更新 plan 和区间带（显示用）。
@@ -501,14 +577,18 @@ class EpisodeRunner:
             return
         if self.ep is None:
             return
-        self._finish("未成交超时")
+        if self.state.position is not None and self._bars:
+            self._finish("数据结束平仓", exit_px=float(self._bars[-1]['close']))
+        else:
+            self._finish("未成交超时")
 
 
 def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
-                rng: random.Random, train_only=True, start_index: int | None = None) -> Episode:
+                rng: random.Random, train_only=True, start_index: int | None = None,
+                *, costs: ExecutionCosts | None = None) -> Episode:
     """回测一局：用 EpisodeRunner 逐根喂历史 K 线（与实盘同一套逻辑）。"""
     i0 = start_index if start_index is not None else pick_start(df, rng, train_only)
-    r = EpisodeRunner(decider, episode_id)
+    r = EpisodeRunner(decider, episode_id, costs=costs)
     r.begin(df, i0 - 1)
     j = i0
     while not r.done and j < len(df):

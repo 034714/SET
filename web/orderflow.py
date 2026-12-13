@@ -1,215 +1,182 @@
-"""币安 U 本位永续订单流 + 期权辅助数据（公开接口，无需 key）。
-
-给 AI 的是【关键数字 + 中性标注】，不替它下结论（不写"占优/反指/偏空"）。
-解读交给 AI，和"程序给客观事实、判断交给 AI"的原则一致。
-
-订单流（U本位永续 /futures/data/，对 XAUUSDT 稳定）：
-  1. 持仓量 OI 近几根变化
-  2. 主动买卖量（买量/卖量）
-  3. 多空持仓人数比（多/空账户占比）
-期权（/eapi/，有的标的才有：BTC/ETH/SOL/XAU 等；取不到自动不发）：
-  4. 期权墙：按行权价聚合的 Call/Put 未平仓量最大的几档
-  5. Max Pain（最大痛点行权价）
-  6. Put/Call 持仓比、整体 IV 水平
-
-取不到的那部分自动跳过、只发有的。取数失败不致命：返回空串，决策照常。
-有短 TTL 缓存，避免每根重复打接口。
-"""
+"""币安公开衍生品数据。snapshot_data 提供结构化快照，snapshot 保留 AI 文本接口。"""
 from __future__ import annotations
-import collections
-import statistics as _st
+
+import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from pathlib import Path
+
 import httpx
 
-BASE = "https://fapi.binance.com"
-EOPT = "https://eapi.binance.com"
-_client = httpx.Client(timeout=10)
+from microstructure import options as opt
+from microstructure.symbols import resolve
 
-# 期权标的 -> 期权符号前缀 / underlyingAsset（XAUUSDT 的期权是 XAU-...）
-_OPT_PREFIX = {"BTCUSDT": "BTC", "ETHUSDT": "ETH", "SOLUSDT": "SOL",
-               "BNBUSDT": "BNB", "XRPUSDT": "XRP", "DOGEUSDT": "DOGE",
-               "XAUUSDT": "XAU", "XAGUSDT": "XAG"}
-
-_SUPPORTED = ["5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"]
-_CACHE: dict[tuple, tuple[float, str]] = {}
+BASE = 'https://fapi.binance.com'
+EOPT = 'https://eapi.binance.com'
+_client = httpx.Client(timeout=5)
+_HISTORY = Path(__file__).resolve().parents[1] / 'episodes_live' / 'derivatives.sqlite3'
+_SUPPORTED = ['5m', '15m', '30m', '1h', '2h', '4h', '6h', '12h', '1d']
+_CACHE = {}
 _TTL = 60.0
+_max_pain = opt.max_pain
 
 
-def _period(interval: str) -> str:
-    return interval if interval in _SUPPORTED else "15m"
+def _period(interval):
+    return interval if interval in _SUPPORTED else '15m'
 
 
-def _get(path: str, _base: str = BASE, **params):
+def _get(path, _base=BASE, **params):
     try:
-        r = _client.get(_base + path, params=params)
-        if r.status_code == 200:
-            return r.json()
-    except httpx.HTTPError:
+        response = _client.get(_base + path, params=params)
+        if response.status_code == 200:
+            return response.json()
+    except (httpx.HTTPError, ValueError):
         pass
     return None
 
 
-# ---------- 订单流（给数字，不下结论） ----------
-
-def _fmt_oi(hist) -> str | None:
-    if not hist or len(hist) < 2:
-        return None
-    try:
-        first = float(hist[0]["sumOpenInterest"])
-        last = float(hist[-1]["sumOpenInterest"])
-        if first <= 0:
-            return None
-        pct = (last - first) / first * 100
-        sign = "+" if pct >= 0 else ""
-        return f"持仓量近{len(hist)}根 {sign}{pct:.1f}%（{first:.0f}→{last:.0f}）"
-    except (KeyError, ValueError, TypeError):
-        return None
-
-
-def _fmt_taker(rows) -> str | None:
-    if not rows:
-        return None
-    try:
-        r = float(rows[-1]["buySellRatio"])
-        bv = float(rows[-1].get("buyVol", 0))
-        sv = float(rows[-1].get("sellVol", 0))
-        return f"主动买卖比 {r:.2f}（买{bv:.0f}/卖{sv:.0f}）"
-    except (KeyError, ValueError, TypeError):
-        return None
-
-
-def _fmt_ls(rows) -> str | None:
-    if not rows:
-        return None
-    try:
-        r = float(rows[-1]["longShortRatio"])
-        la = float(rows[-1].get("longAccount", 0)) * 100
-        sa = float(rows[-1].get("shortAccount", 0)) * 100
-        return f"散户多空比 {r:.2f}（多{la:.0f}%/空{sa:.0f}%）"
-    except (KeyError, ValueError, TypeError):
-        return None
-
-
-# ---------- 期权（墙 + max pain + IV，给数字，不下结论） ----------
-
-def _opt_oi_by_strike(prefix: str) -> tuple[dict, dict] | None:
-    """汇总各到期日、按行权价聚合 Call/Put 未平仓量。取不到返回 None。"""
-    info = _get("/eapi/v1/exchangeInfo", _base=EOPT)
-    if not info:
-        return None
-    und = {"BTC": "BTC", "ETH": "ETH", "SOL": "SOL", "BNB": "BNB", "XRP": "XRP",
-           "DOGE": "DOGE", "XAU": "XAU", "XAG": "XAG"}.get(prefix)
-    exps = sorted({s["symbol"].split("-")[1] for s in info.get("optionSymbols", [])
-                   if s.get("symbol", "").split("-")[0] == prefix})
-    if not exps:
-        return None
-    call_oi: dict[float, float] = collections.defaultdict(float)
-    put_oi: dict[float, float] = collections.defaultdict(float)
-    got = False
-    for e in exps[:3]:          # 只看最近几个到期，省请求
-        rows = _get("/eapi/v1/openInterest", _base=EOPT,
-                    underlyingAsset=und, expiration=e)
-        if not rows:
+def _series(rows, fields):
+    series = []
+    for row in opt.records(rows):
+        point = {k: opt.number(row.get(v)) for k, v in fields.items()}
+        if all(x is None for x in point.values()):
             continue
-        for r in rows:
-            sym = r.get("symbol", "")
-            parts = sym.split("-")
-            if len(parts) < 4:
-                continue
-            try:
-                strike = float(parts[2])
-                oi = float(r.get("sumOpenInterest", 0))
-            except (ValueError, TypeError):
-                continue
-            if oi <= 0:
-                continue
-            got = True
-            if sym.endswith("-C"):
-                call_oi[strike] += oi
-            elif sym.endswith("-P"):
-                put_oi[strike] += oi
-    if not got:
-        return None
-    return call_oi, put_oi
+        ts = opt.number(row.get('timestamp'))
+        point['time_ms'] = int(ts) if ts else None
+        series.append(point)
+    return sorted(series, key=lambda x: x['time_ms'] or 0)
 
 
-def _max_pain(call_oi: dict, put_oi: dict) -> float | None:
-    strikes = sorted(set(call_oi) | set(put_oi))
-    if not strikes:
-        return None
+def _futures(symbol, period):
+    data = {'symbol': symbol}
+    queries = [
+        ('oi', 'openInterestHist', {'oi': 'sumOpenInterest'}),
+        ('taker', 'takerlongshortRatio', {'taker_ratio': 'buySellRatio', 'buy': 'buyVol', 'sell': 'sellVol'}),
+        ('account', 'globalLongShortAccountRatio', {'account_ratio': 'longShortRatio',
+                                                   'long_fraction': 'longAccount', 'short_fraction': 'shortAccount'}),
+    ]
+    if symbol:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            jobs = {key: pool.submit(_get, '/futures/data/'+endpoint, symbol=symbol, period=period, limit=4)
+                    for key, endpoint, _ in queries}
+            funding = pool.submit(_get, '/fapi/v1/premiumIndex', symbol=symbol)
+    for key, _, fields in queries:
+        raw = jobs[key].result() if symbol else None
+        rows = _series(raw, fields)
+        data[key+'_history'] = rows
+        data[key+'_time_ms'] = rows[-1]['time_ms'] if rows else None
+        for field in fields:
+            data[field] = rows[-1][field] if rows else None
+    premium = funding.result() if symbol else None
+    if not isinstance(premium, dict):
+        premium = {}
+    data['last_funding_rate'] = opt.number(premium.get('lastFundingRate'))
+    data['funding_time_ms'] = opt.number(premium.get('time'))
+    data['next_funding_time_ms'] = opt.number(premium.get('nextFundingTime'))
+    hist = data['oi_history']
+    data['oi_change_pct'] = ((hist[-1]['oi']/hist[0]['oi']-1)*100
+                             if len(hist) > 1 and hist[0]['oi'] > 0 else None)
+    data['missing'] = [k for k in ('oi', 'oi_change_pct', 'taker_ratio', 'account_ratio',
+                                    'oi_time_ms', 'taker_time_ms', 'account_time_ms', 'last_funding_rate',
+                                    'funding_time_ms') if data[k] is None]
+    return data
 
-    def pain(S):
-        v = 0.0
-        for k in strikes:
-            if S > k:
-                v += call_oi.get(k, 0) * (S - k)
-            elif S < k:
-                v += put_oi.get(k, 0) * (k - S)
-        return v
-    return min(strikes, key=pain)
 
-
-def _fmt_options(symbol: str) -> list[str]:
-    """期权墙 + max pain + Put/Call + IV；取不到的子项各自跳过。返回若干行。"""
-    prefix = _OPT_PREFIX.get(symbol)
+def _options(prefix):
+    out = {'underlying': prefix, 'index_price': None, 'expiries': []}
     if not prefix:
-        return []
-    out: list[str] = []
-
-    oi = _opt_oi_by_strike(prefix)
-    if oi:
-        call_oi, put_oi = oi
-        cw = sorted(call_oi.items(), key=lambda x: -x[1])[:3]
-        pw = sorted(put_oi.items(), key=lambda x: -x[1])[:3]
-        if cw:
-            s = "、".join(f"{k:.0f}({v:.0f})" for k, v in cw)
-            out.append(f"看涨墙(行权价:持仓) {s}")
-        if pw:
-            s = "、".join(f"{k:.0f}({v:.0f})" for k, v in pw)
-            out.append(f"看跌墙(行权价:持仓) {s}")
-        tc, tp = sum(call_oi.values()), sum(put_oi.values())
-        if tc > 0:
-            out.append(f"Put/Call持仓比 {tp / tc:.2f}")
-        mp = _max_pain(call_oi, put_oi)
-        if mp is not None:
-            out.append(f"MaxPain {mp:.0f}")
-
-    mark = _get("/eapi/v1/mark", _base=EOPT)
-    if mark:
-        calls = [float(m["markIV"]) for m in mark
-                 if m.get("symbol", "").split("-")[0] == prefix
-                 and m.get("symbol", "").endswith("-C")
-                 and float(m.get("markIV", 0)) > 0]
-        puts = [float(m["markIV"]) for m in mark
-                if m.get("symbol", "").split("-")[0] == prefix
-                and m.get("symbol", "").endswith("-P")
-                and float(m.get("markIV", 0)) > 0]
-        if calls and puts:
-            out.append(f"期权IV 看涨{_st.mean(calls) * 100:.0f}%/看跌{_st.mean(puts) * 100:.0f}%")
+        return out
+    info = _get('/eapi/v1/exchangeInfo', _base=EOPT)
+    terms = opt.expirations(info, prefix, int(time.time()*1000))
+    if not terms:
+        return out
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        mark = pool.submit(_get, '/eapi/v1/mark', _base=EOPT)
+        index = pool.submit(_get, '/eapi/v1/index', _base=EOPT, underlying=prefix+'USDT')
+        oi = {e: pool.submit(_get, '/eapi/v1/openInterest', _base=EOPT,
+                             underlyingAsset=prefix, expiration=e) for e, _ in terms}
+    price = index.result()
+    if isinstance(price, dict):
+        out['index_price'] = opt.number(price.get('indexPrice'))
+    now = int(time.time()*1000)
+    for e, end in terms:
+        if end > now:
+            out['expiries'].append(opt.profile(prefix, e, end, now, out['index_price'],
+                                                oi[e].result(), mark.result()))
     return out
 
 
-def snapshot(symbol: str, interval: str) -> str:
-    """返回一行订单流+期权辅助文本；取不到返回空串。带 60 秒缓存。
-    取不到的那部分自动跳过，只拼有的。"""
-    period = _period(interval)
-    key = (symbol, period)
-    now = time.time()
-    hit = _CACHE.get(key)
-    if hit and now - hit[0] < _TTL:
-        return hit[1]
+def _text(data):
+    f = data['futures']
+    parts = []
+    if f['oi_change_pct'] is not None:
+        parts.append(f"持仓量近{len(f['oi_history'])}个样本 {f['oi_change_pct']:+.1f}%")
+    if f['taker_ratio'] is not None:
+        ratios = '→'.join(f"{x['taker_ratio']:.2f}" if x['taker_ratio'] is not None else '缺'
+                          for x in f['taker_history'])
+        parts.append('主动买卖比 '+ratios)
+    if f['account_ratio'] is not None:
+        parts.append(f"全市场账户多空比 {f['account_ratio']:.2f}")
+    if f['last_funding_rate'] is not None:
+        parts.append(f"最近资金费率 {f['last_funding_rate']:+.4%}")
+    if parts:
+        parts.insert(0, f"币安永续 {f['symbol']} {data['period']}")
+    for term in data['options']['expiries']:
+        items = []
+        for key, label, fmt in [('call_wall', '看涨OI峰', 'g'), ('put_wall', '看跌OI峰', 'g'),
+                                ('max_pain', 'MaxPain', 'g'), ('pcr_oi', '持仓PCR', '.2f'),
+                                ('atm_iv', 'ATM IV', '.1%'), ('rr25', 'RR25(看涨减看跌)', '+.1%'),
+                                ('gamma_peak_strike', '无方向Gamma×OI峰', 'g')]:
+            if term[key] is not None:
+                items.append(f'{label} {term[key]:{fmt}}')
+        if term.get('call_oi_change') is not None and term.get('put_oi_change') is not None:
+            elapsed = (data['observed_at_ms']-term['previous_observed_at_ms'])/60000
+            items.append(f"距上次{elapsed:.1f}分钟看涨/看跌OI变化 "
+                         f"{term['call_oi_change']:+g}/{term['put_oi_change']:+g}")
+        if items:
+            parts.append(f"{data['options']['underlying']}期权 {term['expiry']}到期"
+                         f"(余{term['hours_to_expiry']:.1f}小时) " + '、'.join(items))
+    return '；'.join(parts)
 
-    parts: list[str] = []
-    oi = _fmt_oi(_get("/futures/data/openInterestHist",
-                      symbol=symbol, period=period, limit=4))
-    tk = _fmt_taker(_get("/futures/data/takerlongshortRatio",
-                         symbol=symbol, period=period, limit=1))
-    ls = _fmt_ls(_get("/futures/data/globalLongShortAccountRatio",
-                      symbol=symbol, period=period, limit=1))
-    for p in (oi, tk, ls):
-        if p:
-            parts.append(p)
-    parts.extend(_fmt_options(symbol))
-    text = "；".join(parts) if parts else ""
-    _CACHE[key] = (now, text)
-    return text
+
+def snapshot_data(symbol: str, interval: str) -> dict:
+    """当前快照；缓存不重写观测时间。历史回放不能调用实时接口。"""
+    mapping = resolve(symbol)
+    period = _period(interval)
+    key = mapping['symbol'], period
+    now = int(time.time()*1000)
+    hit = _CACHE.get(key)
+    if hit and 0 <= now-hit['observed_at_ms'] < _TTL*1000 and all(
+            term['expiry_ms'] > now for term in hit['options']['expiries']):
+        return deepcopy(hit)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = pool.submit(_futures, mapping['futures'], period)
+        options = pool.submit(_options, mapping['options'])
+    data = {'source': 'Binance', 'symbol': key[0], 'period': period,
+            'observed_at_ms': int(time.time()*1000), 'futures': futures.result(),
+            'options': options.result(), 'missing': []}
+    missing = data['missing']
+    if not mapping['futures']:
+        missing.append('futures.unmapped')
+    else:
+        missing.extend('futures.'+k for k in data['futures']['missing'])
+    if not mapping['options']:
+        missing.append('options.unmapped')
+    elif not data['options']['expiries']:
+        missing.append('options.expiries')
+    for term in data['options']['expiries']:
+        missing.extend(f"options.{term['expiry']}.{k}" for k in term['missing'])
+    if data['futures']['oi_history'] or data['options']['expiries']:
+        try:
+            opt.save_history(_HISTORY, data)
+        except (OSError, sqlite3.Error, ValueError):
+            missing.append('oi_history.persistence')
+    data['text'] = _text(data)
+    if mapping['futures'] or mapping['options']:
+        _CACHE[key] = deepcopy(data)
+    return data
+
+
+def snapshot(symbol: str, interval: str) -> str:
+    return snapshot_data(symbol, interval)['text']

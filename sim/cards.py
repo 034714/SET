@@ -2,17 +2,18 @@
 
 设计（用户定）：
 - 不复盘、无 lesson 字段：卡只记当时 AI 的想法(完整理由)、决策、程序算的结果。
-- 不随机抽卡：发卡时直接发该周期现有的盈利卡(最多6)+亏损卡(最多6)。
-- 压缩：某周期盈利卡或亏损卡攒到 10 个，让 AI 选 6 个最有代表性、最不雷同的留下。
+- 不随机抽卡：在周期内按市场环境相似度排序，盈亏分别限额，无上下文保留原顺序。
+- 压缩：各侧达到配置阈值时，让 AI 选择具有代表性的案例。
   被压掉的卡不删，移到 compressed_out/<周期>.jsonl 归档，供日后大复盘。
 """
 from __future__ import annotations
 import json
-import random
+from copy import deepcopy
 import threading
 from pathlib import Path
 import pandas as pd
 from . import config as C, data as D, llm
+from .card_features import features, similarity
 
 _cards_lock = threading.RLock()
 
@@ -182,6 +183,12 @@ def extract_cards_from_episode(ep_dict: dict, df: pd.DataFrame) -> list[dict]:
         return cards  # 没成交的局不产卡
 
     steps = ep_dict["steps"]
+    end_index = max((s['bar_index'] for s in steps if s.get('bar_index') is not None), default=0)
+    end_time = int(df.iloc[end_index]['time']) + C.BASE_TF_SEC
+    result = {"outcome": outcome, "R": round(result_R, 4)}
+    for name in ('gross_R', 'cost_R', 'net_R'):
+        if ep_dict.get(name) is not None:
+            result[name] = round(ep_dict[name], 4)
     plan_reason = ep_dict.get("zone_plan_reason", "")
     zone_reason = plan_reason            # 随事件往后走：最近一次 开局/换区间 的理由
     raw_n, hist_n = C.CARD_RAW_BARS, C.CARD_HIST_BARS
@@ -195,6 +202,9 @@ def extract_cards_from_episode(ep_dict: dict, df: pd.DataFrame) -> list[dict]:
         dec = s["decision"]
         act = dec["action"]
         if act not in ("place_stop", "place_limit", "modify", "cancel"):
+            continue
+        extra = s.get('extra') or {}
+        if extra.get('applied') is False:
             continue
         j = s["bar_index"]
         win = df.iloc[max(0, j - hist_n + 1):j + 1]
@@ -210,7 +220,10 @@ def extract_cards_from_episode(ep_dict: dict, df: pd.DataFrame) -> list[dict]:
         cards.append({
             "card_id": f"{ep_dict['episode_id']}_b{j}",
             "cycle": step_cycle,
-            "fmt": 2,
+            "fmt": 3,
+            "market_context": deepcopy(dec.get('market_context') or {}),
+            "flow_effect": dec.get('flow_effect') or '',
+            "counterfactual": deepcopy(extra.get('counterfactual')),
             # 最近 raw_n 根原始数据 + 更早那几十根的"关键结构"（大小周期都一样）
             "bars": _bars_text(win.tail(raw_n)),
             "bars_struct": structure_text(win.iloc[:-raw_n], len(win)) if len(win) > raw_n else "",
@@ -224,8 +237,9 @@ def extract_cards_from_episode(ep_dict: dict, df: pd.DataFrame) -> list[dict]:
                          "entry": dec.get("entry", 0), "sl": dec.get("sl", 0),
                          "tp1": dec.get("tp1", 0), "tp2": dec.get("tp2", 0)},
             "after": _after_text(steps, idx, j, ep_dict),   # 这一局后面发生了什么
-            "result": {"outcome": outcome, "R": round(result_R, 4)},
+            "result": result.copy(),
             "meta": {"episode": ep_dict["episode_id"], "bar_index": j,
+                     "decision_time": m15_close, "end_time": end_time,
                      "real_time_start": ep_dict.get("real_time_start", 0)},
         })
     return cards
@@ -393,13 +407,28 @@ def _overlaps(card: dict, around_time: int | None) -> bool:
     return abs(ct - around_time) <= C.OVERLAP_EXCLUDE_DAYS * _DAY
 
 
-def pick_cards(cycle: str, around_time: int | None = None) -> list[dict]:
-    """发卡：该周期现有盈利卡(最多CARDS_PER_SIDE) + 亏损卡(最多CARDS_PER_SIDE)。
-    不随机抽，发现有的。只发训练期、且不与当前局时间重叠的卡。"""
-    cards = load_cards(cycle)
-    pool = [c for c in cards
-            if D.is_train(c["meta"].get("real_time_start", 0))
-            and not _overlaps(c, around_time)]
+def pick_cards(cycle: str, around_time: int | None = None, market_context: dict | None = None) -> list[dict]:
+    """只用已结束的训练局。相似度不看结果；缺失字段不加分，旧卡可兜底。"""
+    context = market_context or {}
+    query = features(context)
+    pool = []
+    with _cards_lock:
+        cards = load_cards(cycle)
+    for c in cards:
+        meta = c['meta']
+        start = meta.get('real_time_start', 0)
+        end = meta.get('end_time') or start
+        if not D.is_train(start) or not D.is_train(end) or _overlaps(c, around_time):
+            continue
+        if around_time is not None and end >= around_time:
+            continue
+        past = c.get('market_context') or {}
+        if any(context.get(k) and (past.get(k) or c.get(k)) not in (None, '', context[k])
+               for k in ('source', 'symbol', 'interval')):
+            continue
+        pool.append(c)
+    if query:
+        pool.sort(key=lambda c: similarity(query, features(c.get('market_context'))), reverse=True)
     wins = [c for c in pool if c["result"]["R"] > C.CARD_WIN_R]
     losses = [c for c in pool if c["result"]["R"] < C.CARD_LOSS_R]
     return wins[:C.CARDS_PER_SIDE] + losses[:C.CARDS_PER_SIDE]
@@ -409,8 +438,8 @@ def _indent(s: str) -> str:
     return "\n".join("  " + x for x in s.splitlines())
 
 
-def pick_cards_text(cycle: str, around_time: int | None = None) -> str:
-    chosen = pick_cards(cycle, around_time)
+def pick_cards_text(cycle: str, around_time: int | None = None, market_context: dict | None = None) -> str:
+    chosen = pick_cards(cycle, around_time, market_context)
     if not chosen:
         return ""
     base, high = C.BASE_TF_LABEL, C.HIGH_TF_LABEL
@@ -421,6 +450,14 @@ def pick_cards_text(cycle: str, around_time: int | None = None) -> str:
         res = c["result"]
         tag = "赢" if res["R"] > 0 else "亏"
         parts = [f"[例{i} {tag} R={res['R']} 周期={c['cycle']}]"]
+        env = features(c.get('market_context'))
+        if env:
+            parts.append('当时环境: ' + ' '.join(f'{k}={round(v, 4) if isinstance(v, float) else v}' for k, v in env.items()))
+        if c.get('flow_effect'):
+            parts.append('订单流影响: ' + c['flow_effect'])
+        cf = c.get('counterfactual') or {}
+        if cf.get('delta_R') is not None:
+            parts.append(f"动作相对不动的模拟净差={cf['delta_R']}R（之后均被动持有，非整局收益）")
         if c.get("zone_text"):
             parts.append(f"当时支撑阻力: {c['zone_text']}")
         if c.get("zone_reason"):
@@ -439,13 +476,11 @@ def pick_cards_text(cycle: str, around_time: int | None = None) -> str:
         # 只在开仓卡(place_stop/place_limit)上显示，modify/cancel 卡不重复。
         if c.get("after") and d.get("action") in ("place_stop", "place_limit"):
             parts.append(f"之后发生: {c['after']}")
-        parts.append(f"最终结果: {res['outcome']} R={res['R']}")
+        parts.append(f"整局结果（不代表每步贡献）: {res['outcome']} R={res['R']}")
         lines.append("\n".join(parts))
     return "\n\n".join(lines)
 
 
 def make_provider():
-    """给 AIDecider 用的卡提供函数：provider(cycle, around_time) -> str。"""
-    def provider(cycle: str, around_time: int | None) -> str:
-        return pick_cards_text(cycle, around_time)
-    return provider
+    """兼容原有双参数调用，第三参数为当前市场环境。"""
+    return pick_cards_text

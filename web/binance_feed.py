@@ -46,7 +46,7 @@ def _get(path: str, params: dict):
 
 def klines(symbol: str, interval: str, limit: int) -> tuple[pd.DataFrame, dict | None]:
     """返回 (已收盘K线DataFrame, 正在走的那根dict或None)。
-    DataFrame 列：time open high low close tick_volume（time=开盘UTC秒）。"""
+    time=开盘UTC秒；保留基础资产成交量、成交额、笔数及主动买入字段。"""
     raw = _get("/fapi/v1/klines", {"symbol": symbol, "interval": interval,
                                    "limit": min(limit + 1, 1500)})
     return decode_klines(raw, limit)
@@ -56,14 +56,22 @@ def decode_klines(raw: list, limit: int) -> tuple[pd.DataFrame, dict | None]:
     """币安现货和合约的 K 线行使用相同字段布局。"""
     now_ms = int(time.time() * 1000)
     rows, forming = [], None
+    columns = ["time", "open", "high", "low", "close", "tick_volume"]
+    extras = {"quote_volume": float, "trade_count": int, "taker_buy_volume": float,
+              "taker_buy_quote_volume": float}
     for k in raw:
         bar = {"time": int(k[0]) // 1000, "open": float(k[1]), "high": float(k[2]),
                "low": float(k[3]), "close": float(k[4]), "tick_volume": float(k[5])}
         if int(k[6]) < now_ms:          # close_time 已过 = 已收盘
+            for i, (name, convert) in enumerate(extras.items(), 7):
+                try:
+                    bar[name] = convert(k[i])
+                except (IndexError, TypeError, ValueError, OverflowError):
+                    bar[name] = None  # 缺失不能解释为主动买入量为零
             rows.append(bar)
         else:
             forming = bar
-    df = pd.DataFrame(rows[-limit:], columns=["time", "open", "high", "low", "close", "tick_volume"])
+    df = pd.DataFrame(rows[-limit:], columns=columns + list(extras))
     return df, forming
 
 

@@ -98,6 +98,9 @@ CARD_VOL_SPIKE = 2.0            # 放量：成交量 >= 均量的这么多倍
 CARD_VOL_MAX = 3                # 最多列几根放量的
 CARD_AFTER_MAX = 10             # "之后发生了什么"最多列几步
 
-# 成交：点差/滑点/手续费先不考虑
+# 参考价成交后的成本估算，单位 bp = 0.01%；默认零兼容旧记录，按交易品种校准。
+SPREAD_BPS = 0.0       # 全点差，每边扣一半
+SLIPPAGE_BPS = 0.0     # 每边平均执行损耗（所有成交统一估计）
+COMMISSION_BPS = 0.0   # 单边成交额费率
 # 同一根 K 线里同时碰到止损和止盈时，用 tick 判断谁先到
 USE_TICK_FOR_SAME_BAR = True

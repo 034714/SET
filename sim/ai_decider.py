@@ -1,10 +1,11 @@
-﻿"""AI 决策器：做 plan 和逐根 decide。
+"""AI 决策器：做 plan 和逐根 decide。
 
 卡片来源通过 card_provider 注入（可为 None）：
   card_provider(cycle, around_time) -> str  返回拼好的经验卡文本。
 """
 from __future__ import annotations
 import logging
+import inspect
 import math
 import pandas as pd
 from . import llm, prompt as P, config as C
@@ -25,7 +26,9 @@ class AIDecider:
         self.usage = {"prompt": 0, "completion": 0, "calls": 0}
         self.last_cycle = "震荡区间"   # 上一根模型报告的周期，用于选 seed/卡
         self.last_trace = None          # 最近一次调用的回放数据(prompt/卡/原始输出)
-        self.extra_context = None       # 实盘：callable(phase)->str，附加上下文(如订单流)，回测为None
+        self.extra_context = None       # 兼容原有文字回调
+        self.market_provider = None
+        self.market_context = {}
         self.stream_sink = None         # 兼容旧接口：callable(piece,kind)
         self.stream_open = None         # 实盘：callable(phase)，一根K线决策开始时开一段
         self.stream_factory = None      # 实盘：callable(phase, try_idx)->sink，写入当前段
@@ -52,7 +55,7 @@ class AIDecider:
     def _begin_turn(self, phase: str, system: str, user: str, cards_text: str = ""):
         """一根 K 线的决策开始：开一段流（之后的重试都并进这一段）。"""
         self.last_trace = {"phase": phase, "system": system, "user": user, "cards_text": cards_text,
-                           "raw_output": "", "attempts": []}
+                           "raw_output": "", "attempts": [], "market_context": self.market_context}
         self._turn_try = 0
         if self.stream_open is not None:
             self.stream_open(phase)
@@ -66,8 +69,23 @@ class AIDecider:
         self.usage["completion"] += usage.get("completion_tokens", 0)
         self.usage["calls"] += 1
 
+    def _observe(self, frame):
+        from .data import replay_market
+        self.market_context = {}
+        try:
+            if self.market_provider:
+                self.market_context = self.market_provider(frame) or {}
+            elif (market := replay_market()):
+                from microstructure.context import at_close
+                cutoff = (int(frame['time'].iloc[-1]) + 900) * 1000
+                self.market_context = at_close(*market, '15m', cutoff, 900)
+        except Exception:
+            _LOG.exception('市场快照不可用，本次仅使用价格行为')
+
     def _extra(self, phase: str) -> str:
-        """实盘附加上下文(订单流等)；回测返回空串。"""
+        if self.market_context:
+            from microstructure.context import describe
+            return describe(self.market_context, phase)
         if self.extra_context is None:
             return ""
         try:
@@ -76,6 +94,7 @@ class AIDecider:
             return ""
 
     def plan(self, warmup: pd.DataFrame) -> ZonePlan:
+        self._observe(warmup)
         atr = float(warmup["atr"].iloc[-1])
         min_width = C.MIN_TP1_ATR * atr          # 区间上下价距离至少这么宽（点数）
         # 程序先算好"至少间隔多少点"，直接写进提示词，AI 不用自己估 ATR。
@@ -141,9 +160,14 @@ class AIDecider:
     def decide(self, ctx: pd.DataFrame, state: EpisodeState, *, phase: str = "decide") -> BarDecision:
         # 用上一根模型报告的周期选 seed 和卡（第一根用开局 plan 的周期）。
         cycle = self.last_cycle
+        self._observe(ctx)
+        mode = 'manage' if state.position is not None else 'decide'
         cards_text = ""
         if self.card_provider is not None:
-            cards_text = self.card_provider(cycle, self.around_time) or ""
+            kwargs = {}
+            if self.market_context and 'market_context' in inspect.signature(self.card_provider).parameters:
+                kwargs['market_context'] = self.market_context
+            cards_text = self.card_provider(cycle, self.around_time, **kwargs) or ""
         state_text = P.state_to_text(state)
         # 当前 ATR，用来量 TP1 够不够 MIN_TP1_ATR
         atr = 0.0
@@ -155,7 +179,9 @@ class AIDecider:
         # 把"至少多少点"直接写进提示词，AI 不用自己估 ATR。
         system, user = P.build_decide_prompt(ctx, state_text, cycle, cards_text,
                                              min_tp1_pts=min_tp1_pts, atr=atr,
-                                             extra=self._extra("decide"))   # 辅助数据放在最新K线之前
+                                             extra=self._extra(mode))
+        if self.market_context:
+            user = '在决策JSON中增加 flow_effect 字符串，简述市场证据如何影响本次动作；没有影响写 none。\n' + user
         self._begin_turn(phase, system, user, cards_text)
         d, raw = self._ask_json(system, user, self.mtd, phase)
         # TP1 最小 ATR 校验：不够就把实情打回去，让 AI 重挑 tp1
@@ -184,7 +210,7 @@ class AIDecider:
         self.last_trace.update(user=extra_user, raw_output=raw)
         self._end_turn()
         if d is None:
-            return BarDecision("hold", reason="模型两次无JSON，保守不动")
+            return BarDecision("hold", reason="模型两次无JSON，保守不动", market_context=self.market_context)
         action = d.get("action", "hold")
         if action not in ("hold", "place_stop", "place_limit", "cancel", "modify"):
             action = "hold"      # close(主动平仓)已禁用：AI 不能主动平，只靠止盈/止损/超时出场
@@ -194,6 +220,8 @@ class AIDecider:
         norm_cycle = rep_cycle if rep_cycle in C.CYCLES else cycle
         return BarDecision(
             action=action,
+            market_context=self.market_context,
+            flow_effect=str(d.get('flow_effect') or 'none')[:240] if self.market_context else '',
             side=d.get("side", "") or "",
             entry=_f(d.get("entry")),
             sl=_f(d.get("sl")),

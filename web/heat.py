@@ -22,37 +22,21 @@ from collections import defaultdict
 from pathlib import Path
 
 from . import binance_feed as F
+from microstructure.profile import VP_HOURS, _fl, nice_bin, dynamic_profile, vp_calc
 
 CACHE_FILE = Path(__file__).resolve().parent / ".heat_cache.jsonl"   # 挂单分钟桶存盘（已 gitignore）
 
 DEPTH_SEC = 10            # 取挂单快照的间隔（秒）
 KLINE_SEC = 30            # 刷新 1 分钟 K 线的间隔（秒）
 HEAT_KEEP_H = 48          # 热力图保留多少小时
-VP_HOURS = 72             # 成交量分布看多少小时
-VP_MAX_ROWS = 120         # 成交量分布最多这么多行
 WALL_WINDOW_SEC = 300     # 给 AI 的挂单墙：取最近几秒的平均
-HVN_MIN_RATIO = 1.5       # 高成交量价位：至少是非空格子平均值的这么多倍
 
 
 # ---------------- 小工具 ----------------
 
-def nice_bin(price: float) -> float:
-    """价格格子：现价的 0.025%，取整到 1/2/5 × 10^k。XAU 3780 -> 1，BTC 11 万 -> 20。"""
-    t = max(price * 0.00025, 1e-9)
-    e = math.floor(math.log10(t))
-    m = t / 10 ** e
-    step = 1 if m < 1.5 else 2 if m < 3.5 else 5 if m < 7.5 else 10
-    return round(step * 10 ** e, 10)
-
-
 def _dec(b: float) -> int:
     """格子大小需要几位小数。"""
     return 0 if b >= 1 else min(8, max(0, -math.floor(math.log10(b) + 1e-9)))
-
-
-def _fl(p: float, b: float) -> int:
-    """价格落在第几个格子（加一点容差，避免 3.15/0.05 = 62.9999 这种误差）。"""
-    return math.floor(p / b + 1e-9)
 
 
 def _r3(x: float) -> float:
@@ -62,64 +46,6 @@ def _r3(x: float) -> float:
 def _rng(i: int, b: float, d: int) -> str:
     return f"{i * b:.{d}f}-{(i + 1) * b:.{d}f}"
 
-
-# ---------------- 成交量分布计算（纯函数，方便单测） ----------------
-
-def vp_calc(bars: list[tuple], b0: float, hours: int = VP_HOURS) -> dict | None:
-    """bars: [(high, low, volume), ...]。返回成交量分布；没数据返回 None。"""
-    bars = [x for x in bars if x[2] > 0]
-    if not bars:
-        return None
-    lo = min(l for _, l, _ in bars)
-    hi = max(h for h, _, _ in bars)
-    n0 = max(1, math.ceil((hi - lo) / b0))
-    k = max(1, math.ceil(n0 / VP_MAX_ROWS))
-    vb = round(b0 * k, 10)
-    i0, i1 = _fl(lo, vb), _fl(hi, vb)
-    n = i1 - i0 + 1
-    vol = [0.0] * n
-    for h, l, v in bars:
-        a, c = _fl(l, vb), _fl(h, vb)
-        if a == c or h - l <= 1e-12:
-            vol[a - i0] += v
-            continue
-        span = h - l
-        for i in range(a, c + 1):
-            s_lo, s_hi = max(l, i * vb), min(h, (i + 1) * vb)
-            if s_hi > s_lo:
-                vol[i - i0] += v * (s_hi - s_lo) / span
-    total = sum(vol)
-    if total <= 0:
-        return None
-    poc = max(range(n), key=lambda j: vol[j])
-    lo_j = hi_j = poc
-    acc, target = vol[poc], 0.7 * total
-    while acc < target:                      # 从 POC 往两边扩，每次并入量更大的那一侧
-        up = vol[hi_j + 1] if hi_j + 1 < n else -1.0
-        dn = vol[lo_j - 1] if lo_j - 1 >= 0 else -1.0
-        if up < 0 and dn < 0:
-            break
-        if up >= dn:
-            hi_j += 1; acc += up
-        else:
-            lo_j -= 1; acc += dn
-    nz = [x for x in vol if x > 0]
-    mean_nz = sum(nz) / len(nz)
-    hvn = [j for j in range(n)
-           if vol[j] >= HVN_MIN_RATIO * mean_nz
-           and vol[j] >= (vol[j - 1] if j > 0 else 0.0)
-           and vol[j] >= (vol[j + 1] if j + 1 < n else 0.0)]
-    hvn.sort(key=lambda j: -vol[j])
-    return {
-        "bin": vb,
-        "rows": [[i0 + j, _r3(vol[j])] for j in range(n) if vol[j] > 0],
-        "poc": round((i0 + poc + 0.5) * vb, 8),
-        "val": round((i0 + lo_j) * vb, 8),
-        "vah": round((i0 + hi_j + 1) * vb, 8),
-        "hours": hours,
-        "_total": total,
-        "_hvn": [(i0 + j, vol[j] / total * 100) for j in hvn[:8]],
-    }
 
 
 # ---------------- 数据源 ----------------
@@ -140,7 +66,7 @@ class HeatFeed:
         self.started_at = 0.0
         # 分钟 -> {格子序号: [买单量和, 卖单量和, 次数]}
         self.minutes: dict[int, dict[int, list]] = {}
-        # 1 分钟 K 线：开盘秒 -> (high, low, volume)
+        # 1 分钟 K 线：开盘秒 -> (high, low, volume, close)
         self.k1: dict[int, tuple] = {}
         self.last_depth: dict | None = None
         self._need_backfill = False
@@ -306,7 +232,9 @@ class HeatFeed:
             if not raw:
                 break
             for k in raw:
-                got[int(k[0]) // 1000] = (float(k[2]), float(k[3]), float(k[5]))
+                if int(k[0]) // 1000 + 60 > time.time():
+                    continue
+                got[int(k[0]) // 1000] = (float(k[2]), float(k[3]), float(k[5]), float(k[4]))
             end_ms = int(raw[0][0]) - 1
             if len(raw) < self.kline_limit:
                 break
@@ -326,7 +254,9 @@ class HeatFeed:
             if gen != self.gen:
                 return
             for k in raw:
-                self.k1[int(k[0]) // 1000] = (float(k[2]), float(k[3]), float(k[5]))
+                if int(k[0]) // 1000 + 60 > time.time():
+                    continue
+                self.k1[int(k[0]) // 1000] = (float(k[2]), float(k[3]), float(k[5]), float(k[4]))
             cut = time.time() - VP_HOURS * 3600 - 120
             for t in [t for t in self.k1 if t < cut]:
                 del self.k1[t]
@@ -419,6 +349,24 @@ class HeatFeed:
             if gen == self.gen:
                 self._vp_cache[hours] = (now, gen, res)
         return res
+
+    def profile_data(self, price: float | None, atr: float | None) -> dict:
+        """仅使用已收盘的连续分钟线，阻断过期或缺口数据。"""
+        end = int(time.time() // 60) * 60
+        with self.lock:
+            # 分钟线轮询与整点不一定同步，允许落后一次，并保留实际截止时刻。
+            if end - 60 not in self.k1:
+                end -= 60
+            bars = []
+            for t in range(end - 60, end - VP_HOURS * 3600 - 1, -60):
+                row = self.k1.get(t)
+                if not row or len(row) < 4:
+                    break
+                bars.append(row)
+        result = dynamic_profile(bars[::-1], price, atr, seconds=60)
+        if result:
+            result["as_of"] = end
+        return result
 
     def payload(self, tf_sec: int, since: int, price: float | None) -> dict:
         col_sec = max(60, tf_sec // 5)

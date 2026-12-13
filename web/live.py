@@ -187,6 +187,7 @@ class LiveEngine:
         self.started = True
         D.H1_PROVIDER = self._h1_provider       # AI 提示词/经验卡/回放图都改用实时 H1
         threading.Thread(target=self._poll_loop, name="live-poll", daemon=True).start()
+        threading.Thread(target=self._capture_loop, name="market-snapshots", daemon=True).start()
         threading.Thread(target=self._worker_loop, name="live-ai", daemon=True).start()
 
     @property
@@ -272,27 +273,80 @@ class LiveEngine:
                 self.stream_log = self.stream_log[-12:]
             self.stream_cond.notify_all()
 
-    def _orderflow_ctx(self, phase: str) -> str:
-        """订单流/期权 与 挂单热力图/成交量分布，各有一个开关；取不到的部分跳过，都关就返回空串。"""
-        if self.heat is None:
-            return ""
-        parts = []
-        if self.orderflow_on and self.source in _BINANCE_SOURCES:
+    def _capture_loop(self):
+        """网络与存储不占用 AI 线程；单线程拥有 stream，切换后丢弃旧请求。"""
+        from microstructure import storage, tradeflow
+        stream = active = None
+        due = 0
+        while True:
             try:
-                flow = OF.snapshot(self.symbol, self.interval)
-                if flow:
-                    if self.source == DEFAULT_SOURCE:
-                        flow = f"币安合约／期权参考（{self.symbol}，非现货订单流）：{flow}"
-                    parts.append(flow)
+                with self.lock:
+                    key = self.source, self.symbol, self.interval, self.orderflow_on, self.heat_ai_on
+                    frame, price, heat = self.m15, self.price, self.heat
+                source, symbol, interval, flow_on, heat_on = key
+                if key != active:
+                    if stream is not None:
+                        stream.stop()
+                    stream, active, due = None, key, 0
+                if (source not in _BINANCE_SOURCES or not (flow_on or heat_on) or
+                        frame is None or price is None or time.monotonic() < due):
+                    time.sleep(1)
+                    continue
+                due = time.monotonic() + 30
+                data = {}
+                if flow_on:
+                    if stream is None:
+                        try:
+                            from microstructure.stream import MarketStream
+                            stream = MarketStream(symbol, spot=source == DEFAULT_SOURCE)
+                            stream.start()
+                        except Exception:
+                            stream = None
+                            _LOG.exception('实时深度不可用，保留K线成交数据')
+                    try:
+                        data['options'] = OF.snapshot_data(symbol, interval)
+                    except Exception:
+                        _LOG.exception('衍生品数据不可用')
+                    try:
+                        minutes, _ = _FEEDS[source].klines(symbol, '1m', 180)
+                        data['flow'] = tradeflow.features(minutes, '1m')
+                    except Exception:
+                        _LOG.exception('分钟成交数据不可用')
+                    if stream is not None:
+                        data['book'] = stream.snapshot()
+                if heat_on and heat is not None and heat.symbol == symbol:
+                    try:
+                        atr = float(frame['atr'].iloc[-1])
+                        profile = heat.profile_data(price, atr)
+                        profile['text'] = '\n'.join(filter(None, [heat.ai_text(price, atr), profile.get('text')]))
+                        data['profile'] = profile
+                    except Exception:
+                        _LOG.exception('成交分布不可用')
+                if data and key == (self.source, self.symbol, self.interval, self.orderflow_on, self.heat_ai_on):
+                    storage.save(source, symbol, interval, time.time_ns() // 1000000, data)
             except Exception:
-                pass
-        if self.heat_ai_on:
-            try:
-                atr = float(self.m15["atr"].iloc[-1])
-                parts.append(self.heat.ai_text(self.price, atr))
-            except Exception:
-                pass
-        return "\n".join(p for p in parts if p)
+                _LOG.exception('市场快照采集失败')
+                time.sleep(5)
+
+    def _market_context(self, frame):
+        from microstructure import context, tradeflow
+        if self.source not in _BINANCE_SOURCES or not (self.orderflow_on or self.heat_ai_on):
+            return {}
+        period = C.TF_SECONDS[self.interval]
+        close = int(frame['time'].iloc[-1]) + period
+        # 补跑积压K线绝不能带入现在的盘口。最新一根则按实际决策时刻取数。
+        now = time.time_ns() // 1000000
+        cutoff = now if close <= now / 1000 < close + period else close * 1000
+        data = context.at_close(self.source, self.symbol, self.interval, cutoff, period,
+                                flow=self.orderflow_on, heat=self.heat_ai_on)
+        if self.orderflow_on and not data.get('flow', {}).get('available'):
+            flow = tradeflow.features(frame, self.interval)
+            if flow.get('available'):
+                if not data:
+                    data = dict(source=self.source, symbol=self.symbol, interval=self.interval,
+                                available_ms=close * 1000, age_s=(cutoff - close * 1000) // 1000)
+                data['flow'] = flow
+        return data
 
     def stream_events(self):
         """SSE 生成器：先发快照，再按片段推增量。只比较长度，不排队，断线重连也不会乱。"""
@@ -342,7 +396,7 @@ class LiveEngine:
             fresh = m[m["time"] > last_t]
         updated = previous
         if len(fresh):
-            base = previous[["time", "open", "high", "low", "close", "tick_volume"]]
+            base = previous.drop(columns=['atr', 'ema20', 'close_time'], errors='ignore')
             updated = F.add_indicators(pd.concat([base, fresh], ignore_index=True), self.interval)
         refresh_high = len(fresh) > 0 or h1_tick <= 0
         if refresh_high:
@@ -502,7 +556,7 @@ class LiveEngine:
         self.ai.stream_open = self._open_stream      # 一根K线决策开始时开一段
         self.ai.stream_factory = self._make_sink     # 每次调用模型写入当前段，重试并进来
         self.ai.stream_end = self._flush_stream
-        self.ai.extra_context = self._orderflow_ctx  # 勾选时注入订单流辅助
+        self.ai.market_provider = self._market_context
         # 本地历史报价属于固定品种和周期，不能用于实时行情的同根先后判定。
         self.runner = EpisodeRunner(self.ai, self._next_id(), use_ticks=False)
 

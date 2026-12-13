@@ -2,6 +2,26 @@
 
 **交流 QQ 群：1103996979**
 
+## 市场辅助与历史回放
+
+服务环境使用 `python -m pip install "websocket-client>=1.6" httpx`。重启原服务，在设置中使用已有的两个辅助开关。只作用于币安；仍然是模拟交易。`XAUTUSDT` 不代理成 `XAUUSDT`，没有显式映射的衍生品会跳过。
+
+- 订单流开启：后台采集已收盘 1m 成交、aggTrade 和增量盘口；盘口至少预热 60 秒，事件需要完整 5 分钟。断序重同步。OFI 是交易所批量更新近似，吸收和突破是候选而非成交保证。不同期限的期权单独计算；Gamma×OI 不代表做市商净仓位。
+- 热力图开启：保留挂单及静态分布，增加动态 POC、价值区迁移、突破前冻结边界。K 线分布为估算，实时逐价 POC 来自另一路 aggTrade。计划看风险和位置，决策看即时证据，持仓时复核原依据。辅助不可用时不阻断 PA。
+- 服务运行时约每 30 秒保存一次特征而非完整逐笔流。默认 `data/market_snapshots.sqlite3`（可设 `TRADER_SNAPSHOT_DB`），衍生品历史在 `episodes_live/derivatives.sqlite3`。本地持续增长，需自行管理磁盘。关闭 AI 决策不等于关闭辅助采集。
+- `python -m sim.environment_stats` 从原始局生成环境统计。相似卡按决策时的市场特征检索；动作净差是固定后续行情、不再干预直到本局结束的模拟估值，不是因果证明。
+
+历史回放（在项目目录新开 PowerShell，示例文件需自行准备，使用币安原始 K 线 CSV/JSON/ZIP）：
+
+```powershell
+python -m microstructure.replay .\BTCUSDT-15m.zip --source binance_spot --symbol BTCUSDT --interval 15m
+$env:TRADER_REPLAY_SOURCE='binance_spot'
+$env:TRADER_REPLAY_SYMBOL='BTCUSDT'
+python -c "from sim.data import load_m15,load_h1; print(len(load_m15()),len(load_h1()))"
+```
+
+在同一进程环境按原方式运行模拟器（模型调用可能收费，检查采样日期是否覆盖数据）。合约源为 `binance`。默认从完整四根 M15 聚合 H1，也可单独导入 H1。关闭此终端后恢复默认历史源。历史导入按收盘时间加可选 `--delay-ms` 判定特征可用时刻；不从 M15 推造分钟成交、实时盘口或期权。要重放后一类信息，需已有相同市场和周期的时点快照。未配置回放变量时读取原 MT5 数据。
+
 AI 在行情里反复练习价格行为交易，自己积累经验、越练越好。
 
 实战看盘：使用币安现货（默认）、币安合约、MT5 或 TradingView 行情，同样的流程，不真下单，成交和出场按收盘 K 线模拟。
@@ -39,7 +59,7 @@ AI 在行情里反复练习价格行为交易，自己积累经验、越练越�
 - **TP1 最小点距** `MIN_TP1_ATR` 默认 3：程序先算好点数（3×当前 ATR）写进提示词，不够打回重挑，最多 2 次，仍不够保持 AI 决策。
 - **区间宽度** ≥ `MIN_TP1_ATR`×ATR：不够打回重画最多 2 次，仍太窄 → 当铁丝网跳过（skip=5）。
 - 同根 K 线同时碰止损止盈，用 tick 判谁先到（`USE_TICK_FOR_SAME_BAR`）。
-- 不考虑点差、滑点、手续费。
+- `sim/config.py` 的 `SPREAD_BPS` 为完整点差，`SLIPPAGE_BPS`、`COMMISSION_BPS` 为单边成本（1 bp = 0.01%），默认均为 0，按实际费率配置后生效。`result_R` 为净 R，另存毛 R 和成本 R。
 
 ## 经验卡
 
@@ -130,5 +150,5 @@ python viz\serve.py                         # 回放器（先停掉实战服务�
 
 ## 先不做
 
-- 点差、滑点、手续费先不考虑。
+- 成本按成交额估算，不模拟挂单排队、部分成交或跳空时实际成交路径。
 - GRPO 先不做（等有显卡）。学习只靠经验库。
