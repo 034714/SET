@@ -9,13 +9,17 @@
 //! 同根 K 线 tick 判先后、资金费、真实交易所签名下单将在后续补齐，
 //! 并与 Python 引擎做一致性对比。
 
+pub mod intent;
+pub mod journal;
 pub mod mode;
 pub mod paper;
 pub mod risk;
 pub mod rules;
 pub mod types;
 
-pub use mode::TradingMode;
+pub use intent::{OrderIntent, OrderSource};
+pub use journal::{JournalSummary, TradeJournal, TradeRecord};
+pub use mode::{LiveConfirm, TradingMode};
 pub use paper::{
     ExecutionCosts, ExitReason, ExitAdvance, PaperBroker, Position,
 };

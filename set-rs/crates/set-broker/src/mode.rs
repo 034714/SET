@@ -43,6 +43,49 @@ impl TradingMode {
     }
 }
 
+/// 切换到实盘的确认强度。
+///
+/// 用户可在设置里选择：
+/// - [`LiveConfirm::None`]：不弹二次确认（仍需手动切换模式；熔断与密钥安全保留）；
+/// - [`LiveConfirm::Single`]：一次明确确认（默认）；
+/// - [`LiveConfirm::Double`]：两次确认（最保守）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveConfirm {
+    None,
+    Single,
+    Double,
+}
+
+impl Default for LiveConfirm {
+    fn default() -> Self {
+        LiveConfirm::Single
+    }
+}
+
+impl LiveConfirm {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LiveConfirm::None => "none",
+            LiveConfirm::Single => "single",
+            LiveConfirm::Double => "double",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "0" => Some(LiveConfirm::None),
+            "single" | "one" | "1" => Some(LiveConfirm::Single),
+            "double" | "two" | "2" => Some(LiveConfirm::Double),
+            _ => None,
+        }
+    }
+
+    /// 是否需要第二次确认。
+    pub fn requires_second_confirm(self) -> bool {
+        matches!(self, LiveConfirm::Double)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,5 +100,15 @@ mod tests {
         assert!(TradingMode::Live.allows_real_orders());
         assert!(TradingMode::Paper.uses_live_market_data());
         assert!(!TradingMode::Backtest.uses_live_market_data());
+    }
+
+    #[test]
+    fn live_confirm_levels() {
+        assert_eq!(LiveConfirm::default(), LiveConfirm::Single);
+        assert!(!LiveConfirm::None.requires_second_confirm());
+        assert!(!LiveConfirm::Single.requires_second_confirm());
+        assert!(LiveConfirm::Double.requires_second_confirm());
+        assert_eq!(LiveConfirm::from_str("double"), Some(LiveConfirm::Double));
+        assert_eq!(LiveConfirm::from_str("off"), Some(LiveConfirm::None));
     }
 }

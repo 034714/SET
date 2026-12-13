@@ -78,6 +78,26 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 6. **实盘安全**：默认模拟盘；实盘需显式开关 + 二次确认；仅“读取+交易”权限、
    禁止提币、IP 白名单、限额/熔断/日亏停机；不绕过交易所风控、不做刷单/高频对倒。
 
+## 4.1 面向界面的管理能力（本轮新增）
+
+- **经验卡可视化管理**（`set-decision::cards::CardStore`）：按周期 JSONL 存储，
+  支持列表/按周期筛选、单张删除、整周期或全部清空、编辑用户备注 `note`、
+  修改 AI 理由 `reason`、归档/恢复（软删除）。字段与 Python `sim/cards.py`
+  的 `decision`/`result` 嵌套兼容，旧卡片可直接读取。
+- **交易日志**（`set-broker::journal::TradeJournal`）：按"一笔完整交易"聚合
+  开仓/平仓/出场原因/净 R，提供持仓中列表与汇总（胜率、总 R、平均 R），
+  供 GUI 一键查看"AI 下了什么单、何时平、盈亏多少"。
+- **手动改价/手动下单**（`set-broker::intent::OrderIntent` + `OrderSource`）：
+  区分 AI 单与人工单；人工单默认跳过 AI 规则的自动盈亏比修正，保留基础合法性
+  校验，来源写入日志便于复盘。
+- **实盘确认强度可配置**（`mode::LiveConfirm`）：`none`（不弹二次确认，仍需
+  手动切换模式）/`single`（默认一次）/`double`（两次）。熔断、密钥安全与
+  禁提币等底线不随确认级别关闭。
+
+> 说明：AI 决策本身输出完整价位（entry/sl/tp1/tp2），止盈分两批——TP1 平半仓、
+> 剩余仓位以原止损扛到 TP2（与 Python 一致）。手动改价入口与上述存储/日志的
+> GUI 绑定将在界面阶段完成；当前为可单测的后端能力。
+
 ## 5. 已知差异与风险
 
 - 成交当根的精细区间推断（Python `_entry_bar_exit`）目前用统一保守 OHLC 规则，
