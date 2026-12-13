@@ -63,3 +63,7 @@ htmlcov/
 # IDE / 编辑器
 .idea/
 .vscode/
+
+# Rust（set-rs）
+set-rs/target/
+**/*.rs.bk

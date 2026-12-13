@@ -1,0 +1,23 @@
+# Self-Evolving Trader — Rust 重写工作区
+# 目标：在保留 Python 版行为口径的前提下，逐步迁移为多交易所、可模拟/实盘、
+#       原生 GUI、可打包为 Windows 单 exe 的实现。
+#
+# 现阶段 set-core 仅使用标准库，保证在无网络/无第三方依赖时也能 cargo test。
+# 后续按模块引入：serde / serde_json / reqwest / tokio / polars / parquet /
+#                 rusqlite / ccxt（或 ccxt-pro）/  GUI 框架等。
+
+[workspace]
+members = ["crates/set-core"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/034714/SET"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = true
