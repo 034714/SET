@@ -12,6 +12,7 @@ pub enum ExchangeId {
     Coinbase,
     Kraken,
     Gate,
+    Huobi,
     Other,
 }
 
@@ -25,6 +26,7 @@ impl ExchangeId {
             ExchangeId::Coinbase => "coinbase",
             ExchangeId::Kraken => "kraken",
             ExchangeId::Gate => "gate",
+            ExchangeId::Huobi => "huobi",
             ExchangeId::Other => "other",
         }
     }
@@ -39,6 +41,7 @@ impl ExchangeId {
             "coinbase" | "coinbasepro" => ExchangeId::Coinbase,
             "kraken" => ExchangeId::Kraken,
             "gate" | "gateio" => ExchangeId::Gate,
+            "huobi" | "htx" | "huobipro" => ExchangeId::Huobi,
             _ => return None,
         })
     }

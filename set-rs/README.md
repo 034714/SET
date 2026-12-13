@@ -3,12 +3,13 @@
 本目录是 Self-Evolving Trader 的 **Rust 全量重写**工作区。Python 版（仓库根目录的 `sim/`、`web/`、`microstructure/`）保留为**行为基准与参考实现**，在 Rust 各模块通过一致性测试前不删除。
 
 > 状态：核心地基 + 模拟撮合/风控/规则/标签/LLM 客户端 + 可替换策略源（EMA/AI 决策映射）
-> + 回测自动沉淀经验卡 + 本地 Web 控制台 + 多交易所公共行情（币安/Bybit/OKX）
-> + 实时模拟盘轮询会话（AI 逐根决策、EMA 回退、限频、持仓/挂单跨重启快照）已完成，96 个单测通过；
-> + 币安现货私有接口（HMAC-SHA256 签名、余额/限价下单/撤单，默认只读、显式开启交易）已落地；
+> + 回测自动沉淀经验卡 + 本地 Web 控制台 + 多交易所公共行情（币安/Bybit/OKX/Gate/火币HTX）
+> + 实时模拟盘轮询会话（AI 逐根决策、EMA 回退、限频、持仓/挂单跨重启快照）已完成，111 个单测通过；
+> + 私有接口：币安（HMAC-SHA256）、Gate（HMAC-SHA512）、火币/HTX（HMAC-SHA256+Base64）
+>   余额/限价下单/撤单，默认只读、显式开启交易；
 > Tauri 2 桌面壳已接入单实例与系统托盘（关闭最小化到托盘、菜单退出），
 > 自动更新提供签名/更新源配置模板（`tauri.conf.updater.example.json`，需密钥后启用）；
-> Windows CI 打包 NSIS/MSI；Bybit/OKX 私有签名仍在完善中。
+> Windows CI 打包 NSIS/MSI；Bybit/OKX 私有签名仍在完善中；MT5 需本地终端桥接（见 `docs/MT5_BRIDGE.md`）。
 
 ## 快速开始（Windows 单 exe）
 

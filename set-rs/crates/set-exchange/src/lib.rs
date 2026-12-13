@@ -12,7 +12,9 @@
 pub mod binance;
 pub mod bybit;
 pub mod crypto;
+pub mod gate;
 pub mod http;
+pub mod huobi;
 pub mod market;
 pub mod okx;
 pub mod private;
@@ -21,6 +23,8 @@ pub mod types;
 
 pub use binance::BinanceSpot;
 pub use bybit::BybitSpot;
+pub use gate::{GatePrivate, GateSpot};
+pub use huobi::{HuobiPrivate, HuobiSpot};
 pub use market::MarketData;
 pub use okx::OkxSpot;
 pub use private::{Balance, BinancePrivate, OrderReceipt, PrivateConfig, PrivateTrading};

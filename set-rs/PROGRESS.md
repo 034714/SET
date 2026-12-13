@@ -278,6 +278,22 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   二次确认；不被实时模拟自动调用；密钥不写日志。Bybit/OKX 私有签名待按同 trait 补齐。
 - 沙箱无外网，未做真实联网调用；签名/参数编码/开关拦截均有单测。
 
+### Gate.io / 火币（HTX）行情与私有接口（2026-12-13）
+
+- `gate.rs`：公共 K 线/ticker（`BTC_USDT` 下划线、字段 `[t,vol,close,high,low,open]`）；
+  私有 `GatePrivate` 用 **HMAC-SHA512**（签名串 `METHOD\npath?query\nsha512(body)\nts`，
+  头 `KEY/Timestamp/SIGN`），余额 `/wallet/accounts`、下单 `POST /orders`、撤单 `DELETE /orders/{id}`。
+- `huobi.rs`：公共 K 线/ticker（小写 `btcusdt`、`[id,open,close,high,low,vol,count]` 降序）；
+  私有 `HuobiPrivate` 用 **HMAC-SHA256+Base64 签名 v2**（`METHOD\nhost\npath\ncanonical_query`，
+  头 `Access-Key/Signature-*`），自动取现货账户 ID、聚合 trade/frozen 余额、
+  `buy-limit/sell-limit` 下单与 `submitcancel` 撤单；自带 UTC ISO8601 时间戳格式化（无 chrono）。
+- `crypto.rs` 增补 `sha512/hmac_sha512/base64_encode`，向量经 openssl 交叉验证。
+- `ExchangeId` 增加 `Huobi`（别名 `htx/huobipro`），`MarketSource` 工厂与前端交易所下拉同步；
+  Web 实时会话走通用 `ExchangeId::from_str` + `MarketSource::from_id`，无需额外改动。
+- 测试：set-exchange 35 个通过；全工作区 111 个通过。真实联网与下单需用户在本机用密钥验证。
+- **MT5 说明**：MetaTrader 5 无公开 REST/HMAC 接口，必须经本地 MT5 终端 + EA/Python 桥接，
+  不能像交易所那样直连；集成方案见 `docs/MT5_BRIDGE.md`（如已创建）。
+
 ## 6. 提交与 CI
 
 - 分支：`feat/rust-full-rewrite`（本地与远端同名）。

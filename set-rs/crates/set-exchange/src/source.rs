@@ -4,6 +4,8 @@ use set_core::model::Bar;
 
 use crate::binance::BinanceSpot;
 use crate::bybit::BybitSpot;
+use crate::gate::GateSpot;
+use crate::huobi::HuobiSpot;
 use crate::market::MarketData;
 use crate::okx::OkxSpot;
 use crate::types::{ExchangeError, ExchangeId, Symbol};
@@ -14,6 +16,8 @@ pub enum MarketSource {
     Binance(BinanceSpot),
     Bybit(BybitSpot),
     Okx(OkxSpot),
+    Gate(GateSpot),
+    Huobi(HuobiSpot),
 }
 
 impl MarketSource {
@@ -23,6 +27,8 @@ impl MarketSource {
             ExchangeId::Binance => Ok(Self::Binance(BinanceSpot::new())),
             ExchangeId::Bybit => Ok(Self::Bybit(BybitSpot::new())),
             ExchangeId::Okx => Ok(Self::Okx(OkxSpot::new())),
+            ExchangeId::Gate => Ok(Self::Gate(GateSpot::new())),
+            ExchangeId::Huobi => Ok(Self::Huobi(HuobiSpot::new())),
             other => Err(ExchangeError::Unsupported(format!(
                 "{} 的公共行情尚未适配",
                 other.as_str()
@@ -37,6 +43,8 @@ impl MarketSource {
             ExchangeId::Binance => Ok(Self::Binance(BinanceSpot::with_base(base))),
             ExchangeId::Bybit => Ok(Self::Bybit(BybitSpot::with_base(base))),
             ExchangeId::Okx => Ok(Self::Okx(OkxSpot::with_base(base))),
+            ExchangeId::Gate => Ok(Self::Gate(GateSpot::with_base(base))),
+            ExchangeId::Huobi => Ok(Self::Huobi(HuobiSpot::with_base(base))),
             other => Err(ExchangeError::Unsupported(format!(
                 "{} 的公共行情尚未适配",
                 other.as_str()
@@ -49,6 +57,8 @@ impl MarketSource {
             MarketSource::Binance(_) => ExchangeId::Binance,
             MarketSource::Bybit(_) => ExchangeId::Bybit,
             MarketSource::Okx(_) => ExchangeId::Okx,
+            MarketSource::Gate(_) => ExchangeId::Gate,
+            MarketSource::Huobi(_) => ExchangeId::Huobi,
         }
     }
 }
@@ -64,6 +74,8 @@ impl MarketData for MarketSource {
             MarketSource::Binance(c) => c.klines(symbol, interval, limit).await,
             MarketSource::Bybit(c) => c.klines(symbol, interval, limit).await,
             MarketSource::Okx(c) => c.klines(symbol, interval, limit).await,
+            MarketSource::Gate(c) => c.klines(symbol, interval, limit).await,
+            MarketSource::Huobi(c) => c.klines(symbol, interval, limit).await,
         }
     }
 
@@ -72,6 +84,8 @@ impl MarketData for MarketSource {
             MarketSource::Binance(c) => c.last_price(symbol).await,
             MarketSource::Bybit(c) => c.last_price(symbol).await,
             MarketSource::Okx(c) => c.last_price(symbol).await,
+            MarketSource::Gate(c) => c.last_price(symbol).await,
+            MarketSource::Huobi(c) => c.last_price(symbol).await,
         }
     }
 }
