@@ -521,7 +521,8 @@
     else if (a === "filled") cls = "b-fill"; else if (a === "auto_exit") cls = "b-exit";
     else if (a === "cancel" || a === "modify") cls = "b-order";
     const side = (a === "place_stop" || a === "place_limit") ? (st.side === "buy" ? " · 多" : " · 空") : "";
-    return `<span class="badge ${cls}">${ACT[a] || a}${side}</span>`;
+    const status = st.applied === false && a !== 'hold' ? ' · 未执行' : '';
+    return `<span class="badge ${cls}">${st.manual ? '手动 · ' : ''}${ACT[a] || a}${side}${status}</span>`;
   }
   const rr = st => (st.entry && st.sl && st.tp1) ? (Math.abs(st.tp1 - st.entry) / Math.abs(st.entry - st.sl)).toFixed(2) : "—";
 
@@ -559,7 +560,7 @@
 
   /* ---------------- AI 实时分析（SSE 流式 + 打字机） ---------------- */
   const PHASE_NAME = { planning: "开局判周期", skipping: "重新判周期", waiting: "等待入场",
-                       engaged: "逐根决策", plan: "开局判周期", decide: "逐根决策", preview: "手动收盘分析" };
+                       engaged: "逐根决策", plan: "开局判周期", decide: "逐根决策", manual: "手动模拟决策" };
   const segs = new Map();            // id -> 段
   let streamAtBottom = true, liveSeg = null;
   const pane = $("streamPane");
@@ -876,11 +877,11 @@
           <label for="setSym">品种</label>
           <input class="txt" id="setSym" list="symbolOptions" maxlength="${isBinance ? 20 : 64}" autocomplete="off" spellcheck="false" required style="flex:1;min-width:0">
           <datalist id="symbolOptions">${symbolOptions}</datalist>
-          <button type="submit" class="icon-btn" id="applySymbol">应用</button>
+          <button type="submit" class="icon-btn" id="applySymbol">应用并决策</button>
         </form>
         <div class="set-row"><label>当前周期</label><select class="sel w" id="setTf">${iv}</select></div>
         <div class="set-row"><label>大周期</label><span class="set-val" id="setHigh">${CFG.high_interval}（自动）</span></div>
-        <div class="set-hint settings-footer">可选常用品种，也可手动${symbolHint}切换市场设置会结束当前模拟局。点「应用」会额外分析最新已收盘 K 线，仅供查看，不会挂单。</div></div>
+        <div class="set-hint settings-footer">可选常用品种，也可手动${symbolHint}切换市场会结束当前模拟局。「应用并决策」可在等待区间时提前决策，通过校验后创建模拟挂单，后续触价才成交。暂停、跳过或本根已处理时不重复执行。</div></div>
 
       <div class="card experience-cards"><div class="card-h"><span class="card-t">CARDS · 经验卡库</span>
         <button type="button" class="icon-btn" id="refreshCards">刷新</button></div>
@@ -1104,7 +1105,7 @@
     if (!t || !t.user) { $("traceBody").innerHTML = `<div class="empty">还没有发给 AI 的内容</div>`; return; }
     const blk = (title, body, open) => `<details class="blk"${open ? " open" : ""}><summary>${title}（${(body || "").length} 字）</summary><pre>${esc(body || "（空）")}</pre></details>`;
     const nCards = (t.cards_text || "").split("[例").length - 1;
-    const phase = { plan: "开局判周期", decide: "逐根决策", preview: "手动收盘分析（不挂单）" }[t.phase];
+    const phase = { plan: "开局判周期", decide: "逐根决策", manual: "手动模拟决策" }[t.phase];
     const endLabels = { done: "收到 [DONE]", eof: "流结束，未收到 [DONE]", response: "收到非流式响应", error: "请求异常" };
     const diagnostics = Array.isArray(t.attempts) && t.attempts.length ? t.attempts.map(a => {
       const end = endLabels[a.termination] || "未知";

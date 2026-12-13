@@ -58,7 +58,7 @@ def test_failed_opening_plan_retries_and_keeps_new_candles(monkeypatch):
     e.lock, e.queue, e.runner, e.ai = RLock(), deque(), None, None
     e._plan_retry_index = None
     e.m15 = bars(*(900 * i for i in range(C.WARMUP_BARS)))
-    e.switch_req, e._preview_requested, e.paused = None, False, False
+    e.switch_req, e._decision_requested, e.paused = None, False, False
     e._next_id = lambda: "test"
     e.source, e.interval = "binance", "15m"
     plan = Mock(side_effect=[RuntimeError("temporary outage"), ZonePlan("震荡区间", 110, 90)])

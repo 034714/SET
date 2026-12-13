@@ -7,7 +7,6 @@
 """
 from __future__ import annotations
 import collections
-import copy
 import dataclasses
 import json
 import logging
@@ -173,7 +172,9 @@ class LiveEngine:
         self.stream_cur = {"id": 0, "reasoning": "", "content": "", "t": 0, "phase": "", "done": True}
         self.stream_log: list[dict] = []       # 过去几段，新的在后
         self.switch_req: dict | None = None     # 待处理的切换请求
-        self._preview_requested = False
+        self._decision_requested = False
+        self._order_window = None
+        self._last_action_time = None
         self._poll_wakeup = threading.Event()
         LIVE_EP_DIR.mkdir(parents=True, exist_ok=True)
         LIVE_CARDS_DIR.mkdir(parents=True, exist_ok=True)
@@ -232,7 +233,7 @@ class LiveEngine:
             self.stream_cur = {"id": self.stream_seq, "reasoning": "", "content": "",
                                "t": int(time.time()), "phase": phase, "done": False}
             self.ai_busy = True
-            self.ai_task = {"plan": "开局判周期", "preview": "手动收盘分析"}.get(phase, "逐根决策")
+            self.ai_task = {"plan": "开局判周期", "manual": "手动模拟决策"}.get(phase, "逐根决策")
             self.stream_cond.notify_all()
 
     def _make_sink(self, phase: str, try_idx: int = 0):
@@ -261,7 +262,7 @@ class LiveEngine:
         self.stream_cur = {"id": self.stream_seq, "reasoning": "", "content": "",
                            "t": int(time.time()), "phase": phase, "done": False}
         self.ai_busy = True
-        self.ai_task = {"plan": "开局判周期", "preview": "手动收盘分析"}.get(phase, "逐根决策")
+        self.ai_task = {"plan": "开局判周期", "manual": "手动模拟决策"}.get(phase, "逐根决策")
         self.stream_cond.notify_all()
 
     def _flush_stream(self):
@@ -409,6 +410,8 @@ class LiveEngine:
         # 指标和大周期成功后才一起提交主图游标与决策队列，失败留待下轮补抓。
         with self.lock:
             self.m15, self.forming, self.price = updated, fm, price
+            if getattr(self, '_order_window', None) is not None and fm:
+                self._observe_after_order(fm)
             if refresh_high:
                 self.h1, self.forming_h1 = h, fh
             self.queue.extend(range(len(previous), len(updated)))
@@ -457,12 +460,8 @@ class LiveEngine:
     def _worker_step(self):
         if self.m15 is None or self.switch_req:
             return 1
-        if self._preview_requested:
-            self._preview_requested = False
-            if self.runner is None or self.runner.phase != "skipping":
-                self._analyze_latest_close()
-            return 0
         if self.paused:
+            self._decision_requested = False
             return 1
         if self.runner is None or self.runner.done:
             if self.runner is not None and self.runner.done:
@@ -476,14 +475,28 @@ class LiveEngine:
             j = self.queue[0] if self.queue else None
             df = self.m15
         if j is None:
-            return 0.5
+            if not self._decision_requested:
+                return 0.5
+            self._decision_requested = False
+            self._decide_latest_close(df)
+            return 0
         self._set_busy(True, self._task_name())
         previous_order = self.runner.state.pending
-        self.runner.feed(df, j)
         with self.lock:
+            execution_bar = self._observe_after_order(df.iloc[j]) if self._order_window else None
+        self.runner.feed(df, j, execution_bar=execution_bar)
+        with self.lock:
+            self._order_window = None
+            ep = self.runner.ep
+            if ep and ep.steps and ep.steps[-1].get('bar_index') == j and 'decision' in ep.steps[-1]:
+                self._last_action_time = int(df['time'].iloc[j])
             if self.queue and self.queue[0] == j:
                 self.queue.popleft()
         self._set_busy(False)
+        self._notify_order(previous_order)
+        return 0
+
+    def _notify_order(self, previous_order):
         url = self.feishu_webhook_url
         order = self.runner.state.pending
         if url and order is not None and order is not previous_order and order != previous_order:
@@ -491,23 +504,50 @@ class LiveEngine:
             threading.Thread(target=_send_feishu_order, name="feishu-notify", daemon=True,
                              args=(url, self.symbol, self.interval, order,
                                    decision.get("reason") or "")).start()
-        return 0
 
-    def _analyze_latest_close(self):
-        """手动快照只供查看，不推进模拟局，也不创建挂单或发通知。"""
-        if self.runner is not None and self.runner.phase == "skipping":
+    def _decide_latest_close(self, df):
+        """仅绕过等区间，不绕过暂停、跳过或已处理的收盘线。"""
+        j = len(df) - 1
+        stamp = int(df['time'].iloc[j])
+        if self.runner.phase != 'waiting' or stamp == self._last_action_time:
             return
-        if self.ai is None or self.runner is None:
-            self._new_episode()
-        with self.lock:
-            ctx = self.m15.tail(C.CONTEXT_BARS).reset_index(drop=True)
-            state = copy.deepcopy(self.runner.state)
-        previous_cycle = self.ai.last_cycle
+        ctx = df.tail(C.CONTEXT_BARS).reset_index(drop=True)
+        self._set_busy(True, '手动模拟决策')
+        previous_order = self.runner.state.pending
         try:
-            self.ai.decide(ctx, state, phase="preview")
+            dec = self.ai.decide(ctx, self.runner.state, phase='manual')
+            with self.lock:
+                switching = self.switch_req and any(self.switch_req[k] != getattr(self, k)
+                                                    for k in ('source', 'symbol', 'interval'))
+                if self.paused or switching or self.queue or int(self.m15['time'].iloc[-1]) != stamp:
+                    self.error = '行情或运行状态已变化，手动决策未执行'
+                    return
+                if not self.runner.commit_decision(df, j, dec, manual=True):
+                    return
+                self._last_action_time = stamp
+                if self.runner.state.pending is not None:
+                    # 当前未收盘线可能早在挂单前就触价，不能整根用于成交判断。
+                    self._order_window = {'time': stamp + self.tf_sec, 'baseline': dict(self.forming or {}),
+                                          'bar': None}
+            self._notify_order(previous_order)
         finally:
-            self.ai.last_cycle = previous_cycle
             self._set_busy(False)
+
+    def _observe_after_order(self, bar):
+        """仅采纳挂单后轮询到的价格及突破原极值的新高低；无法确认的触价不算。"""
+        window = self._order_window
+        if window is None or int(bar['time']) != window['time']:
+            return None
+        base, seen = window['baseline'], window['bar']
+        px = float(bar['close'])
+        if seen is None:
+            seen = window['bar'] = dict(time=window['time'], open=px, high=px, low=px)
+        seen['close'] = px
+        high = float(bar['high']) if bar['high'] > base.get('high', float('inf')) else px
+        low = float(bar['low']) if bar['low'] < base.get('low', -float('inf')) else px
+        seen['high'] = max(seen['high'], high, px)
+        seen['low'] = min(seen['low'], low, px)
+        return dict(seen)
 
     def _task_name(self) -> str:
         ph = self.runner.phase if self.runner else "planning"
@@ -550,6 +590,7 @@ class LiveEngine:
 
     def _prepare_ai(self, df, last_idx: int):
         """建好 AIDecider + runner（开局 plan 之前）。调用方已持锁或在单线程里。"""
+        self._order_window = None
         self.ai = AIDecider(card_provider=CARDS.make_provider(),
                             around_time=int(df["time"].iloc[last_idx]),
                             max_tokens_plan=None, max_tokens_decide=None)
@@ -665,7 +706,7 @@ class LiveEngine:
                                     analyze_now=analyze_now)
             if not r.get("ok"):
                 return r
-            changed.append("行情设置（已请求分析最新收盘 K 线）" if analyze_now else "行情设置")
+            changed.append("行情设置（已请求模拟决策，暂停、跳过或本根已处理时不重复执行）" if analyze_now else "行情设置")
         with self.lock:
             previous_url = self.feishu_webhook_url
             if "feishu_webhook_url" in body:
@@ -719,9 +760,11 @@ class LiveEngine:
                 if not req:
                     return
                 if (req["source"], req["symbol"], req["interval"]) == (self.source, self.symbol, self.interval):
-                    self._preview_requested |= req["analyze_now"]
+                    self._decision_requested |= req["analyze_now"]
                     return
-                self._preview_requested = req["analyze_now"]
+                self._decision_requested = req["analyze_now"]
+                self._last_action_time = None
+                self._order_window = None
                 self._abandon(f"切换到 {req['source']} {req['symbol']} {req['interval']}")
                 old_heat = self.heat
                 self.source, self.symbol, self.interval = req["source"], req["symbol"], req["interval"]
@@ -918,7 +961,10 @@ class LiveEngine:
         if self.forming and not self.queue and not self.ai_busy:
             from sim.engine import _fill_pending, Position
             o = st.pending
-            if _fill_pending(o, self.forming):
+            bar = self.forming
+            if self._order_window and self._order_window['time'] == int(bar['time']):
+                bar = self._order_window['bar']
+            if bar is not None and _fill_pending(o, bar):
                 p = Position(o.side, o.entry, o.sl, o.tp1, o.tp2)
                 return _pos(p, self.price, abs(o.entry - o.sl)), None, True
         return None, dataclasses.asdict(st.pending), False
@@ -975,6 +1021,7 @@ def _compact(s: dict, eid: str) -> dict:
     d = s.get("decision", {})
     ex = s.get("extra", {}) or {}
     return {"kind": "decision", "action": d.get("action"), "side": d.get("side"),
+            "manual": ex.get('manual', False), "applied": ex.get('applied'),
             "entry": d.get("entry"), "sl": d.get("sl"), "tp1": d.get("tp1"), "tp2": d.get("tp2"),
             "cycle": d.get("cycle"), "reason": d.get("reason", ""), "t": s.get("t"), "ep": eid,
             "filled_at": ex.get("filled_at"), "exit": ex.get("exit"), "outcome": ex.get("outcome")}

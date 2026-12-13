@@ -451,7 +451,7 @@ class EpisodeRunner:
                               "count": self.rezone_count, "t": bar_time})
 
     # ---------- 喂一根已收盘 K 线 ----------
-    def feed(self, df: pd.DataFrame, j: int) -> bool:
+    def feed(self, df: pd.DataFrame, j: int, *, execution_bar=None) -> bool:
         if self.done:
             return True
         # 跳过中：只数根数，数满就重新判
@@ -464,7 +464,8 @@ class EpisodeRunner:
             return self.done
         if not self.active:
             return self.done
-        bar = df.iloc[j]
+        # 盘中手动挂单的首根仅用挂单后观测到的行情撮合，AI 仍看完整收盘线。
+        bar = df.iloc[j] if execution_bar is None else execution_bar
         self._bars.append({k: bar[k] for k in ('time', 'open', 'high', 'low', 'close')})
         bar_time = int(bar["time"])
         if self.ep is None:         # 激活后的第一根：建局，画区间
@@ -538,6 +539,19 @@ class EpisodeRunner:
         # 逐根决策（基于到当前根为止的上下文）
         ctx = df.iloc[max(0, j - C.CONTEXT_BARS + 1):j + 1].reset_index(drop=True)
         dec = self.decider.decide(ctx, st)
+        self.commit_decision(df, j, dec)
+
+    def commit_decision(self, df, j, dec, *, manual=False):
+        """手动和自动共用同一个动作入口。手动决策不重复撮合、计时或推进跳过期。"""
+        if not self.active or self.done or self.skip_left:
+            return False
+        bar = df.iloc[j]
+        if self.ep is None:
+            self._make_ep(j, int(bar['time']), float(bar['atr']))
+            self.ep.steps.append(self._zone_event(int(bar['time'])))
+        if any(s.get('bar_index') == j and 'decision' in s for s in reversed(self.ep.steps)):
+            return False
+        st = self.state
         before = deepcopy(st)
         _apply_decision(dec, st)
         # 每根用 AI 重判的支撑/阻力更新区间带（只更新显示参考，不动已有挂单/持仓）。
@@ -547,9 +561,11 @@ class EpisodeRunner:
                                    extra={"zone": {"upper": self.plan.upper, "lower": self.plan.lower,
                                                    "upper_band": list(self.upper_band),
                                                    "lower_band": list(self.lower_band)},
-                                          "trace": trace, "applied": before != st}))
+                                          "trace": trace, "manual": manual, "applied": before != st}))
         if before != st:
+            self.engaged = True
             self._reviews.append((len(self._bars), self.ep.steps[-1], before, deepcopy(st)))
+        return True
 
     def _update_zone(self, dec: "BarDecision", bar):
         """AI 每根给的 upper/lower 重判支撑阻力：更新 plan 和区间带（显示用）。
