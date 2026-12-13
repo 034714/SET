@@ -1,0 +1,74 @@
+name: Rust CI & Windows Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: set-rs
+      - name: Run tests
+        working-directory: set-rs
+        run: cargo test --workspace --verbose
+
+  build-windows:
+    name: Build Windows exe
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: set-rs
+      - name: Build release
+        working-directory: set-rs
+        run: cargo build --release --workspace
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: set-windows-x86_64
+          path: set-rs/target/release/set-cli.exe
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux binary
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: set-rs
+      - name: Build release
+        working-directory: set-rs
+        run: cargo build --release --workspace
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: set-linux-x86_64
+          path: set-rs/target/release/set-cli
+          if-no-files-found: error

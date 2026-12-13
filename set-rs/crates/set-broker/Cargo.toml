@@ -1,0 +1,10 @@
+[package]
+name = "set-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "订单/持仓/账户、风控与模拟撮合（对齐 Python sim 规则，新增真实交易安全层）"
+
+[dependencies]
+set-core = { path = "../set-core" }

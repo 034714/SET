@@ -13,12 +13,16 @@ pub fn ema(values: &[f64], period: usize) -> Vec<f64> {
         return out;
     }
     let alpha = 2.0 / (period as f64 + 1.0);
-    // adjust=False：y[0] = x[0]；min_periods=n 使前 n-1 个结果被掩码。
+    // adjust=False：y[0] = x[0]，递推从第 0 根就开始；
+    // min_periods=n 仅掩码前 n-1 个输出，不影响内部递推状态。
     let mut prev = values[0];
-    out[period - 1] = prev;
-    for i in period..n {
-        prev = alpha * values[i] + (1.0 - alpha) * prev;
-        out[i] = prev;
+    for i in 0..n {
+        if i > 0 {
+            prev = alpha * values[i] + (1.0 - alpha) * prev;
+        }
+        if i >= period - 1 {
+            out[i] = prev;
+        }
     }
     out
 }
@@ -50,11 +54,15 @@ pub fn atr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> 
     }
     let tr = true_range(high, low, close);
     let alpha = 1.0 / period as f64;
+    // 与 EMA 相同：递推从首根开始，min_periods 只掩码输出。
     let mut prev = tr[0];
-    out[period - 1] = prev;
-    for i in period..n {
-        prev = alpha * tr[i] + (1.0 - alpha) * prev;
-        out[i] = prev;
+    for i in 0..n {
+        if i > 0 {
+            prev = alpha * tr[i] + (1.0 - alpha) * prev;
+        }
+        if i >= period - 1 {
+            out[i] = prev;
+        }
     }
     out
 }
@@ -95,6 +103,18 @@ mod tests {
         let a = atr(&h, &l, &c, 2);
         assert!(a[0].is_nan());
         assert!(approx(a[1], 1.0));
+    }
+
+    #[test]
+    fn atr_recurses_from_first_bar_not_seed() {
+        // period=2, alpha=0.5；TR0=2, TR1=4。
+        // 递推：y0=2（掩码），y1=0.5*4+0.5*2=3。
+        let h = [3.0, 6.0];
+        let l = [1.0, 2.0];
+        let c = [2.0, 4.0];
+        let a = atr(&h, &l, &c, 2);
+        assert!(a[0].is_nan());
+        assert!(approx(a[1], 3.0));
     }
 
     #[test]

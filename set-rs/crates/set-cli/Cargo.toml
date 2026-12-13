@@ -1,0 +1,15 @@
+[package]
+name = "set-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SET 命令行入口（当前为自检；后续承载回测/模拟盘/服务启动）"
+
+[[bin]]
+name = "set-cli"
+path = "src/main.rs"
+
+[dependencies]
+set-core = { path = "../set-core" }
+set-broker = { path = "../set-broker" }

@@ -7,7 +7,7 @@
 #                 rusqlite / ccxt（或 ccxt-pro）/  GUI 框架等。
 
 [workspace]
-members = ["crates/set-core"]
+members = ["crates/set-core", "crates/set-broker", "crates/set-cli"]
 resolver = "2"
 
 [workspace.package]
