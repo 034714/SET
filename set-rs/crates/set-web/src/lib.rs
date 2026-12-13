@@ -22,7 +22,8 @@ use serde_json::{json, Value};
 use set_exchange::{ExchangeId, MarketData, MarketSource, Symbol};
 
 use set_broker::{
-    LiveConfirm, OrderKind, RulePolicy, Side, TradeJournal, TradeRecord, TradingMode,
+    LiveConfirm, OrderKind, RiskError, RiskLimits, RiskManager, RulePolicy, Side, TradeJournal,
+    TradeRecord, TradingMode,
 };
 use set_data::{BarSource, CsvBarSource};
 use set_decision::{
@@ -45,6 +46,8 @@ pub struct AppState {
     pub mode: Arc<Mutex<TradingMode>>,
     pub confirm: Arc<Mutex<LiveConfirm>>,
     pub rules: Arc<Mutex<RulePolicy>>,
+    /// 下单前风控（限额/熔断）；配置持久化在 risk.json。
+    pub risk: Arc<Mutex<RiskManager>>,
     pub data_dir: PathBuf,
     pub live: LiveManager,
     /// 本地保存的 AI 模型配置（密钥仅存本机数据目录，不入库/不提交）。
@@ -169,6 +172,19 @@ impl AppState {
             }
         }
 
+        // 风控配置（限额/开关/熔断），独立 risk.json；缺失时用保守默认值。
+        let mut risk = RiskManager::new(RiskLimits::default());
+        let risk_path = data_dir.join("risk.json");
+        if let Ok(text) = std::fs::read_to_string(&risk_path) {
+            if let Ok(cfg) = serde_json::from_str::<RiskConfig>(&text) {
+                risk = RiskManager::new(cfg.limits);
+                risk.set_enabled(cfg.enabled);
+                if cfg.kill_switch {
+                    risk.kill();
+                }
+            }
+        }
+
         let mut mode = TradingMode::Paper;
         let mut confirm = LiveConfirm::default();
         let settings_path = data_dir.join("settings.json");
@@ -207,6 +223,7 @@ impl AppState {
             mode: Arc::new(Mutex::new(mode)),
             confirm: Arc::new(Mutex::new(confirm)),
             rules: Arc::new(Mutex::new(rules)),
+            risk: Arc::new(Mutex::new(risk)),
             data_dir,
             live: LiveManager::new(),
             ai_config: Arc::new(Mutex::new(ai_config)),
@@ -272,6 +289,20 @@ impl AppState {
         );
     }
 
+    fn save_risk(&self) {
+        let rm = self.risk.lock().unwrap();
+        let cfg = RiskConfig {
+            limits: rm.limits().clone(),
+            enabled: rm.is_enabled(),
+            kill_switch: rm.is_killed(),
+        };
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let _ = std::fs::write(
+            self.data_dir.join("risk.json"),
+            serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+        );
+    }
+
     fn save_settings(&self) {
         let settings = Settings {
             mode: Some(self.mode.lock().unwrap().as_str().to_string()),
@@ -307,6 +338,24 @@ impl AppState {
 struct Settings {
     mode: Option<String>,
     confirm: Option<String>,
+}
+
+/// 风控持久化配置。
+#[derive(Serialize, Deserialize)]
+struct RiskConfig {
+    limits: RiskLimits,
+    enabled: bool,
+    kill_switch: bool,
+}
+
+impl Default for RiskConfig {
+    fn default() -> Self {
+        Self {
+            limits: RiskLimits::default(),
+            enabled: true,
+            kill_switch: false,
+        }
+    }
 }
 
 async fn index() -> Html<String> {
@@ -494,6 +543,70 @@ async fn set_rules(State(st): State<AppState>, Json(req): Json<RulePolicy>) -> A
     ok(json!({ "ok": true, "rules": req }))
 }
 
+// ---------- 风控 ----------
+
+#[derive(Deserialize, Default)]
+struct RiskReq {
+    max_order_notional: Option<f64>,
+    max_position_notional: Option<f64>,
+    max_daily_loss: Option<f64>,
+    enabled: Option<bool>,
+    kill_switch: Option<bool>,
+}
+
+async fn get_risk(State(st): State<AppState>) -> ApiResult {
+    let rm = st.risk.lock().unwrap();
+    ok(json!({
+        "limits": rm.limits(),
+        "enabled": rm.is_enabled(),
+        "kill_switch": rm.is_killed(),
+    }))
+}
+
+async fn set_risk(State(st): State<AppState>, Json(req): Json<RiskReq>) -> ApiResult {
+    {
+        let mut rm = st.risk.lock().unwrap();
+        let mut limits = rm.limits().clone();
+        if let Some(v) = req.max_order_notional {
+            if !(v > 0.0) {
+                return Err(bad("单笔名义上限必须为正数"));
+            }
+            limits.max_order_notional = v;
+        }
+        if let Some(v) = req.max_position_notional {
+            if !(v > 0.0) {
+                return Err(bad("持仓名义上限必须为正数"));
+            }
+            limits.max_position_notional = v;
+        }
+        if let Some(v) = req.max_daily_loss {
+            if v < 0.0 {
+                return Err(bad("当日最大亏损不能为负"));
+            }
+            limits.max_daily_loss = v;
+        }
+        rm.set_limits(limits);
+        if let Some(e) = req.enabled {
+            rm.set_enabled(e);
+        }
+        if let Some(k) = req.kill_switch {
+            if k {
+                rm.kill();
+            } else {
+                rm.resume();
+            }
+        }
+    }
+    st.save_risk();
+    let rm = st.risk.lock().unwrap();
+    ok(json!({
+        "ok": true,
+        "limits": rm.limits(),
+        "enabled": rm.is_enabled(),
+        "kill_switch": rm.is_killed(),
+    }))
+}
+
 // ---------- 回测 ----------
 
 #[derive(Deserialize)]
@@ -555,6 +668,7 @@ async fn run_backtest(State(st): State<AppState>, Json(req): Json<BacktestReq>) 
         "closed": result.closed,
         "win_rate": result.win_rate,
         "total_net_r": result.total_net_r,
+        "performance": result.performance,
         "cards_added": cards_added,
         "records": result.records,
     }))
@@ -891,6 +1005,43 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
         }
     }
 
+    // 风控前置校验：熔断始终生效；名义/持仓/当日亏损限额可在设置中开关。
+    let order_notional = req.qty * req.entry;
+    let account = {
+        let journal = st.journal.lock().unwrap();
+        journal.account_snapshot(now_secs())
+    };
+    if let Err(e) = st.risk.lock().unwrap().approve(order_notional, &account) {
+        let (code, msg) = match e {
+            RiskError::KillSwitchActive => (
+                StatusCode::FORBIDDEN,
+                "一键熔断已开启，禁止新开仓；请在风控设置中解除。",
+            ),
+            RiskError::OrderNotionalTooLarge => {
+                (StatusCode::FORBIDDEN, "单笔名义价值超过风控上限。")
+            }
+            RiskError::PositionNotionalTooLarge => {
+                (StatusCode::FORBIDDEN, "累计持仓名义价值超过风控上限。")
+            }
+            RiskError::DailyLossExceeded => (
+                StatusCode::FORBIDDEN,
+                "当日已实现亏损达到上限，禁止新开仓。",
+            ),
+        };
+        return Err((
+            code,
+            Json(json!({
+                "ok": false,
+                "risk_blocked": true,
+                "error": msg,
+                "risk_error": format!("{e:?}"),
+                "order_notional": order_notional,
+                "position_notional": account.position_notional,
+                "realized_pnl_today": account.realized_pnl_today,
+            })),
+        ));
+    }
+
     let mut journal = st.journal.lock().unwrap();
     let next_id = journal
         .records()
@@ -956,6 +1107,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/trades/summary", get(trades_summary))
         .route("/api/mode", get(get_mode).post(set_mode))
         .route("/api/rules", get(get_rules).post(set_rules))
+        .route("/api/risk", get(get_risk).post(set_risk))
         .route("/api/backtest", post(run_backtest))
         .route("/api/live/start", post(live_start))
         .route("/api/live/stop", post(live_stop))

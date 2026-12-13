@@ -396,6 +396,28 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - 验证：`cargo test --workspace` 113 通过；`scripts/smoke.py` 全过；
   `node --check` 终端脚本通过；三个 workflow YAML 解析通过。
 
+### 风控真正接入下单链路 + 回测绩效指标（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 风控此前只有独立单测，**web 下单与实时引擎均未调用**。本轮把 `RiskManager`
+  接入 `/api/orders/manual`：下单前按 `qty*entry` 计算单笔名义、由交易日志估算
+  持仓名义与 UTC 当日已实现盈亏（净 R × 初始风险还原），依次校验熔断/单笔/
+  持仓/当日亏损；命中返回 403 与 `risk_blocked`。
+- 新增 `GET/POST /api/risk`：查看/修改三项限额、开关、熔断；持久化到
+  `risk.json`（`RiskConfig`），启动自动加载。图表终端下单区新增风控状态条与
+  「一键熔断/解除熔断」按钮，下单后自动刷新。
+- 回测指标扩充：`TradeJournal::performance()` 输出平均盈利/平均亏损、
+  盈亏比（毛利/毛损，无亏损时为 `null` 不除零）、最大回撤（已实现 R 口径）、
+  权益曲线；`BacktestResult.performance` 与 `/api/backtest` 返回，旧控制台
+  回测结果展示这些字段。
+- 测试：新增账户快照、绩效（回撤/盈亏比/无亏损除零）单测，全工作区 **115 通过**；
+  冒烟新增 GET /api/risk、熔断 403、单笔限额 403、解除后恢复下单；浏览器实测
+  熔断条与 toast。截图 `docs/screenshots/terminal-risk-kill-switch.png`。
+- 仍未做（如实）：① 实时引擎 `LiveEngine` 的自动下单尚未接同一风控（当前仅
+  web 手动单接入）；② 真实账户余额/持仓/成交只读路由、实盘下单路由、密钥加密、
+  tick/lot 精度；③ 拖拽改单目前只改本地表单与风险预览，没有撤单/改单后端，
+  本地模拟委托的撤单/改单也未实现；④ 回测仍是交易级 R 回撤，逐根盯市回撤、
+  手续费/滑点敏感性与参数扫描待补。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

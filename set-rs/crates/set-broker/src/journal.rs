@@ -4,7 +4,9 @@
 //! 与 [`crate::paper::PaperBroker`] 的成交记录互补：Fills 是逐笔成交，
 //! [`TradeJournal`] 是按"一笔完整交易（含 TP1 半仓与最终平仓）"聚合的视图。
 
-use crate::types::Side;
+use serde::Serialize;
+
+use crate::types::{Account, Side};
 
 /// 一笔完整交易（开仓到平仓）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -81,6 +83,30 @@ pub struct JournalSummary {
     pub avg_net_r: f64,
 }
 
+/// 权益曲线的一个点（按平仓时间排序的累计已实现 R）。
+#[derive(Debug, Clone, Serialize)]
+pub struct EquityPoint {
+    pub time: i64,
+    pub order_id: u64,
+    pub equity_r: f64,
+}
+
+/// 基于已平仓交易的绩效指标（R 口径，非逐根盯市）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Performance {
+    pub wins: usize,
+    pub losses: usize,
+    pub gross_profit_r: f64,
+    pub gross_loss_r: f64,
+    pub avg_win_r: f64,
+    pub avg_loss_r: f64,
+    /// 盈利总额 / 亏损总额；无亏损交易时为 None（避免除零）。
+    pub profit_factor: Option<f64>,
+    /// 累计 R 权益曲线的最大回撤（非负）。
+    pub max_drawdown_r: f64,
+    pub equity_curve: Vec<EquityPoint>,
+}
+
 /// 交易日志。
 #[derive(Debug, Default)]
 pub struct TradeJournal {
@@ -117,8 +143,101 @@ impl TradeJournal {
         false
     }
 
+    /// 计算已平仓交易的绩效：平均盈亏、盈亏比、最大回撤与权益曲线。
+    ///
+    /// 口径：按平仓时间排序，逐笔累加净 R 得到已实现权益；最大回撤为
+    /// 权益曲线相对历史峰值的最大回落（R 单位）。这是交易级口径，不含
+    /// 持仓中的浮动盈亏（逐根盯市回撤需引擎额外记录）。
+    pub fn performance(&self) -> Performance {
+        let mut closed: Vec<&TradeRecord> = self.records.iter().filter(|r| r.is_closed()).collect();
+        closed.sort_by_key(|r| r.closed_time.unwrap_or(0));
+
+        let mut gross_profit_r = 0.0;
+        let mut gross_loss_r = 0.0;
+        let mut wins = 0usize;
+        let mut losses = 0usize;
+        let mut equity_r: f64 = 0.0;
+        let mut peak_r: f64 = 0.0;
+        let mut max_drawdown_r: f64 = 0.0;
+        let mut equity_curve = Vec::with_capacity(closed.len());
+
+        for r in closed {
+            let net = r.net_r.unwrap_or(0.0);
+            if net > 0.0 {
+                gross_profit_r += net;
+                wins += 1;
+            } else if net < 0.0 {
+                gross_loss_r += net.abs();
+                losses += 1;
+            }
+            equity_r += net;
+            peak_r = peak_r.max(equity_r);
+            max_drawdown_r = max_drawdown_r.max(peak_r - equity_r);
+            equity_curve.push(EquityPoint {
+                time: r.closed_time.unwrap_or(0),
+                order_id: r.order_id,
+                equity_r,
+            });
+        }
+
+        Performance {
+            wins,
+            losses,
+            gross_profit_r,
+            gross_loss_r,
+            avg_win_r: if wins > 0 {
+                gross_profit_r / wins as f64
+            } else {
+                0.0
+            },
+            avg_loss_r: if losses > 0 {
+                gross_loss_r / losses as f64
+            } else {
+                0.0
+            },
+            profit_factor: if gross_loss_r > 0.0 {
+                Some(gross_profit_r / gross_loss_r)
+            } else {
+                None
+            },
+            max_drawdown_r,
+            equity_curve,
+        }
+    }
+
     pub fn records(&self) -> &[TradeRecord] {
         &self.records
+    }
+
+    /// 基于日志估算风控所需的账户快照。
+    ///
+    /// - `position_notional`：所有未平仓记录的 `qty * entry` 之和（多空均按名义绝对值）。
+    /// - `realized_pnl_today`：UTC 当日已平仓记录的已实现盈亏（报价币种）。
+    ///   日志只存净 R，故按 `净R × 单笔初始风险(qty*|entry-sl|)` 还原；
+    ///   未设止损（sl=0）的记录无法还原金额，不计入当日盈亏。
+    /// - `cash`/`equity`：交易日志不跟踪现金余额，置 0；风控当前只使用上面两项。
+    pub fn account_snapshot(&self, now_secs: i64) -> Account {
+        let day_start = now_secs.rem_euclid(86_400);
+        let mut position_notional = 0.0;
+        let mut realized_pnl_today = 0.0;
+        for r in &self.records {
+            if !r.is_closed() {
+                position_notional += r.qty * r.entry.abs();
+            } else if let Some(ct) = r.closed_time {
+                if ct >= day_start {
+                    if r.sl > 0.0 {
+                        let risk_per_unit = (r.entry - r.sl).abs();
+                        realized_pnl_today += r.net_r.unwrap_or(0.0) * r.qty * risk_per_unit;
+                    }
+                }
+            }
+        }
+        Account {
+            cash: 0.0,
+            equity: 0.0,
+            realized_pnl_today,
+            position_notional,
+        }
     }
 
     pub fn open_positions(&self) -> Vec<&TradeRecord> {
@@ -169,6 +288,67 @@ mod tests {
         assert_eq!(r.exit_price, Some(105.));
         assert_eq!(r.outcome.as_deref(), Some("止盈"));
         assert_eq!(r.net_r, Some(1.0));
+    }
+
+    #[test]
+    fn performance_drawdown_and_profit_factor() {
+        let mut j = TradeJournal::new();
+        // 平仓序列（按时间）：+2, -1, +3。权益 2,1,4；峰值 2→1 回撤 1。
+        let mut r1 = rec(1);
+        j.open(r1);
+        j.close(1, 105., 1000, "止盈", 2.0);
+        let mut r2 = rec(2);
+        j.open(r2);
+        j.close(2, 95., 2000, "止损", -1.0);
+        let mut r3 = rec(3);
+        j.open(r3);
+        j.close(3, 110., 3000, "止盈", 3.0);
+
+        let p = j.performance();
+        assert_eq!(p.wins, 2);
+        assert_eq!(p.losses, 1);
+        assert!((p.gross_profit_r - 5.0).abs() < 1e-9);
+        assert!((p.gross_loss_r - 1.0).abs() < 1e-9);
+        assert!((p.avg_win_r - 2.5).abs() < 1e-9);
+        assert!((p.avg_loss_r - 1.0).abs() < 1e-9);
+        assert!((p.profit_factor.unwrap() - 5.0).abs() < 1e-9);
+        assert!((p.max_drawdown_r - 1.0).abs() < 1e-9);
+        assert_eq!(p.equity_curve.len(), 3);
+        assert!((p.equity_curve[2].equity_r - 4.0).abs() < 1e-9);
+
+        // 无亏损时 profit_factor 为 None（不除零）。
+        let mut j2 = TradeJournal::new();
+        let mut a = rec(1);
+        j2.open(a);
+        j2.close(1, 105., 1000, "止盈", 1.0);
+        assert!(j2.performance().profit_factor.is_none());
+    }
+
+    #[test]
+    fn account_snapshot_position_and_today_pnl() {
+        let mut j = TradeJournal::new();
+        // 未平仓：qty=1, entry=100 -> 名义 100
+        j.open(rec(1));
+        // 当日平仓：entry=100, sl=95, qty=1, net_r=1.0 -> 盈亏 +5
+        let mut r2 = rec(2);
+        r2.opened_time = 1000;
+        j.open(r2);
+        j.close(2, 105., 2000, "止盈", 1.0);
+        // 昨日平仓（closed_time < 当日起点），不应计入今日
+        let mut r3 = rec(3);
+        r3.opened_time = 100;
+        j.open(r3);
+        j.close(3, 95., 2000, "止损", -1.0);
+
+        // now=2000，UTC 当日起点为 0（2000 < 86400），故两笔平仓都在"今天"。
+        let snap = j.account_snapshot(2000);
+        assert!((snap.position_notional - 100.0).abs() < 1e-9);
+        // +5（r2）与 -5（r3）抵消为 0
+        assert!((snap.realized_pnl_today - 0.0).abs() < 1e-9);
+
+        // now=90000（次日），day_start=86400；两笔平仓时间 2000 均早于起点
+        let snap2 = j.account_snapshot(90_000);
+        assert!((snap2.realized_pnl_today - 0.0).abs() < 1e-9);
     }
 
     #[test]

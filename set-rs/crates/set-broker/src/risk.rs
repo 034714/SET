@@ -4,8 +4,9 @@
 //! 品种波动率与交易所规则校准。
 
 use crate::types::Account;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RiskLimits {
     /// 单笔订单名义价值上限（按入场价 × 数量）。
     pub max_order_notional: f64,
@@ -74,6 +75,11 @@ impl RiskManager {
 
     pub fn limits(&self) -> &RiskLimits {
         &self.limits
+    }
+
+    /// 更新限额（调用方需保证数值合法）。
+    pub fn set_limits(&mut self, limits: RiskLimits) {
+        self.limits = limits;
     }
 
     /// 下单前校验。`order_notional` 为该笔订单的名义价值。

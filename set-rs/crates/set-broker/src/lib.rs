@@ -18,7 +18,7 @@ pub mod rules;
 pub mod types;
 
 pub use intent::{OrderIntent, OrderSource};
-pub use journal::{JournalSummary, TradeJournal, TradeRecord};
+pub use journal::{EquityPoint, JournalSummary, Performance, TradeJournal, TradeRecord};
 pub use mode::{LiveConfirm, TradingMode};
 pub use paper::{ExecutionCosts, ExitAdvance, ExitReason, ExitRecord, PaperBroker, Position};
 pub use risk::{RiskError, RiskLimits, RiskManager};

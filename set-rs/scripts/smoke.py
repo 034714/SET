@@ -170,6 +170,38 @@ def main():
         assert code == 400, f"非法数量应返回 400，实际 {code}"
         print("[ok] 非法参数返回 400")
 
+        # ---- 风控：熔断 / 单笔限额 / 恢复 ----
+        code, raw = req("GET", "/api/risk")
+        assert code == 200 and "limits" in json.loads(raw), "GET /api/risk 异常"
+        print("[ok] GET /api/risk 返回限额与开关")
+
+        code, _ = req("POST", "/api/risk", {"kill_switch": True})
+        assert code == 200, "开启熔断失败"
+        blocked = dict(order, client_order_id=f"smoke-kill-{int(time.time()*1000)}")
+        code, raw = req("POST", "/api/orders/manual", blocked)
+        assert code == 403, f"熔断开启时应返回 403，实际 {code}"
+        assert json.loads(raw).get("risk_blocked") is True, "熔断拦截未标记 risk_blocked"
+        print("[ok] 一键熔断拦截新开仓（403）")
+
+        code, _ = req("POST", "/api/risk", {"kill_switch": False, "max_order_notional": 1.0})
+        assert code == 200, "恢复熔断/设置限额失败"
+        blocked2 = dict(order, client_order_id=f"smoke-limit-{int(time.time()*1000)}")
+        code, raw = req("POST", "/api/orders/manual", blocked2)
+        assert code == 403, f"超单笔限额应返回 403，实际 {code}"
+        assert b"OrderNotionalTooLarge" in raw, "未命中单笔限额错误"
+        print("[ok] 单笔名义限额拦截（403）")
+
+        code, _ = req("POST", "/api/risk", {
+            "kill_switch": False, "enabled": True,
+            "max_order_notional": 1_000_000.0, "max_position_notional": 1_000_000.0,
+            "max_daily_loss": 1_000_000.0,
+        })
+        assert code == 200, "恢复风控失败"
+        ok_order = dict(order, client_order_id=f"smoke-resume-{int(time.time()*1000)}")
+        code, _ = req("POST", "/api/orders/manual", ok_order)
+        assert code == 200, f"解除风控后应可下单，实际 {code}"
+        print("[ok] 解除熔断/限额后恢复下单")
+
     except AssertionError as e:
         failures.append(str(e))
     except Exception as e:

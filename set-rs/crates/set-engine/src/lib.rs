@@ -9,7 +9,7 @@
 
 use serde::Serialize;
 
-use set_broker::{ExecutionCosts, RulePolicy, Side, TradeJournal, TradeRecord};
+use set_broker::{ExecutionCosts, Performance, RulePolicy, Side, TradeJournal, TradeRecord};
 use set_core::model::Bar;
 use set_decision::{CardDecision, CardResult, ExperienceCard};
 
@@ -124,6 +124,8 @@ pub struct BacktestResult {
     pub final_net_r: f64,
     pub win_rate: f64,
     pub total_net_r: f64,
+    /// 绩效指标：平均盈亏、盈亏比、最大回撤、权益曲线（R 口径）。
+    pub performance: Performance,
     pub records: Vec<TradeRecord>,
     /// 每笔平仓自动生成的经验卡。
     pub cards: Vec<ExperienceCard>,
@@ -155,6 +157,8 @@ impl BacktestRunner {
         eng.finalize();
 
         let summary = eng.summary();
+        let records = eng.records().to_vec();
+        let performance = TradeJournal::from_records(records.clone()).performance();
         BacktestResult {
             bars: n,
             signals: eng.signals_count(),
@@ -162,7 +166,8 @@ impl BacktestRunner {
             final_net_r: summary.total_net_r,
             win_rate: summary.win_rate,
             total_net_r: summary.total_net_r,
-            records: eng.records().to_vec(),
+            performance,
+            records,
             cards: eng.cards().to_vec(),
         }
     }
