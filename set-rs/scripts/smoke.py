@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""SET Web 终端冒烟脚本（跨平台，仅本地模拟，不访问真实下单）。
+
+前置：已执行 `cargo build`（debug 或 release）。
+用法：
+    python3 scripts/smoke.py                 # 自动找 target/debug/set-cli
+    python3 scripts/smoke.py --release       # 用 release 二进制
+    SET_PORT=8777 python3 scripts/smoke.py  # 指定端口
+
+检查项：健康、终端页、本地图表库、行情路由（离线允许 502）、
+实时状态/成交、手动下单、幂等去重、非法参数 400。
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PORT = int(os.environ.get("SET_PORT", "0"))  # 0 = 由系统分配（这里固定回退 8799）
+if PORT == 0:
+    PORT = 8799
+BASE = f"http://127.0.0.1:{PORT}"
+
+
+def find_binary(release: bool) -> Path:
+    name = "set-cli.exe" if sys.platform.startswith("win") else "set-cli"
+    sub = "release" if release else "debug"
+    cand = ROOT / "target" / sub / name
+    if not cand.exists():
+        cand = ROOT / "target" / "debug" / name
+    if not cand.exists():
+        sys.exit(f"未找到 {name}，请先 cargo build（期望路径 {cand}）")
+    return cand
+
+
+def req(method: str, path: str, body=None, timeout=10):
+    data = None
+    headers = {}
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    r = urllib.request.Request(BASE + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def wait_health(proc, deadline=30):
+    start = time.time()
+    while time.time() - start < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"服务进程提前退出，code={proc.returncode}")
+        try:
+            code, _ = req("GET", "/api/health", timeout=3)
+            if code == 200:
+                return
+        except Exception:
+            pass
+        time.sleep(0.5)
+    raise RuntimeError("等待 /api/health 超时")
+
+
+def main():
+    release = "--release" in sys.argv
+    binary = find_binary(release)
+    data_dir = tempfile.mkdtemp(prefix="set_smoke_")
+    env = dict(os.environ, SET_DATA_DIR=data_dir, RUST_LOG="warn")
+    proc = subprocess.Popen(
+        [str(binary), "serve", "--port", str(PORT), "--no-open"],
+        cwd=str(ROOT), env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    failures = []
+    try:
+        wait_health(proc)
+        print("[ok] /api/health")
+
+        code, html = req("GET", "/terminal")
+        assert code == 200 and b"lightweight-charts" in html, "终端页缺少图表库引用"
+        print("[ok] /terminal 渲染（含 lightweight-charts）")
+
+        code, js = req("GET", "/static/vendor/lightweight-charts.js")
+        assert code == 200 and len(js) > 100_000, f"图表库静态资源异常 code={code} len={len(js)}"
+        print(f"[ok] /static/vendor/lightweight-charts.js ({len(js)} bytes)")
+
+        try:
+            code, raw = req("GET", "/api/market/klines?exchange=binance&symbol=BTC/USDT&interval=15m&limit=50", timeout=6)
+        except Exception as e:
+            code, raw = 0, str(e).encode()
+        if code == 200:
+            bars = json.loads(raw).get("bars", [])
+            assert isinstance(bars, list), "bars 不是数组"
+            print(f"[ok] /api/market/klines 在线返回 {len(bars)} 根")
+        elif code == 502:
+            print("[warn] /api/market/klines 上游不可达（离线环境预期 502），前端将回退模拟数据")
+        else:
+            print(f"[warn] /api/market/klines 离线/超时（code={code}），前端将回退模拟数据")
+
+        for path in ("/api/live/status", "/api/trades"):
+            code, raw = req("GET", path)
+            assert code == 200, f"{path} code={code}"
+            json.loads(raw)
+            print(f"[ok] {path}")
+
+        cid = f"smoke-{int(time.time()*1000)}"
+        order = {
+            "symbol": "BTCUSDT", "side": "long", "kind": "limit",
+            "qty": 0.1, "entry": 60000.0, "sl": 59000.0, "tp1": 61500.0,
+            "client_order_id": cid,
+        }
+        code, raw = req("POST", "/api/orders/manual", order)
+        assert code == 200, f"首次下单失败 code={code} {raw[:200]}"
+        first = json.loads(raw)
+        oid = first["record"]["order_id"]
+        print(f"[ok] 首次模拟下单 order_id={oid}")
+
+        code, raw = req("POST", "/api/orders/manual", order)
+        assert code == 200, f"重复下单应被幂等拦截 code={code}"
+        second = json.loads(raw)
+        assert second.get("duplicate") is True, "未标记 duplicate"
+        assert second["record"]["order_id"] == oid, "幂等返回的订单号不一致"
+        print("[ok] 相同 client_order_id 重复提交被拦截（幂等）")
+
+        bad = dict(order, qty=0)
+        code, _ = req("POST", "/api/orders/manual", bad)
+        assert code == 400, f"非法数量应返回 400，实际 {code}"
+        print("[ok] 非法参数返回 400")
+
+    except AssertionError as e:
+        failures.append(str(e))
+    except Exception as e:
+        failures.append(f"异常: {e}")
+    finally:
+        proc.terminate()
+        try:
+            out, _ = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out = ""
+        if failures:
+            print("\n=== 冒烟失败 ===")
+            for f in failures:
+                print(" -", f)
+            if out:
+                print("--- 服务日志尾部 ---\n" + "\n".join(out.splitlines()[-20:]))
+            sys.exit(1)
+        print("\n全部冒烟检查通过。")
+
+
+if __name__ == "__main__":
+    main()

@@ -77,6 +77,10 @@ pub struct LiveStatus {
     pub total_net_r: f64,
     pub updated_at: i64,
     pub error: Option<String>,
+    /// 最近一次行情拉取是否成功（断线/重连状态）。
+    pub connected: bool,
+    /// 连续失败次数（用于前端展示退避重连）。
+    pub consecutive_errors: u32,
     pub last_signal_reason: Option<String>,
     pub ai_note: Option<String>,
     pub ai_calls: usize,
@@ -253,15 +257,34 @@ async fn run_loop(
     let mut persisted_cards = engine.cards().len();
     let mut ai_calls = 0usize;
     let mut ai_last_at: Option<i64> = None;
-    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    // 连续失败计数：用于指数退避（10s→20s→40s→60s 封顶），成功后立即复位。
+    let mut fail_streak: u32 = 0;
 
     while !stop.load(Ordering::Relaxed) {
-        tick.tick().await;
+        // 健康时每 10s 轮询；断线时指数退避，避免对交易所造成压力。
+        let delay_secs = if fail_streak == 0 {
+            10
+        } else {
+            10u64
+                .saturating_mul(2u64.saturating_pow(fail_streak.saturating_sub(1).min(3)))
+                .min(60)
+        };
+        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
 
         let now = now_secs();
         let fetched = source.klines(&symbol, &interval, 200).await;
         let bars = match fetched {
             Ok(mut b) => {
+                fail_streak = 0;
+                {
+                    let mut st = status.lock().unwrap();
+                    st.connected = true;
+                    st.consecutive_errors = 0;
+                    st.error = None;
+                }
                 b.sort_by_key(|x| x.time);
                 // 只保留已收盘 K 线（当前未走完的根不参与成交，避免未来函数）。
                 b.into_iter()
@@ -269,8 +292,13 @@ async fn run_loop(
                     .collect::<Vec<_>>()
             }
             Err(e) => {
+                fail_streak = fail_streak.saturating_add(1);
                 let mut st = status.lock().unwrap();
-                st.error = Some(format!("行情拉取失败: {e}"));
+                st.connected = false;
+                st.consecutive_errors = fail_streak;
+                st.error = Some(format!(
+                    "行情拉取失败（第 {fail_streak} 次，{delay_secs}s 后重试）: {e}"
+                ));
                 st.updated_at = now;
                 continue;
             }

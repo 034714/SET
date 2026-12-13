@@ -9,14 +9,17 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::Html;
+use axum::response::{Html, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use set_exchange::{ExchangeId, MarketData, MarketSource, Symbol};
 
 use set_broker::{
     LiveConfirm, OrderKind, RulePolicy, Side, TradeJournal, TradeRecord, TradingMode,
@@ -94,6 +97,17 @@ struct ManualOrderReq {
     sl: Option<f64>,
     tp1: Option<f64>,
     tp2: Option<f64>,
+    /// 客户端幂等键（同一笔确认/重试在窗口内只记录一次）。
+    client_order_id: Option<String>,
+}
+
+/// 下单幂等表：client_order_id -> (order_id, 写入时间戳)，仅保留近期窗口。
+static ORDER_IDEM: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (u64, i64)>>,
+> = std::sync::OnceLock::new();
+
+fn order_idem() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u64, i64)>> {
+    ORDER_IDEM.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 impl AppState {
@@ -200,6 +214,72 @@ async fn index() -> Html<String> {
 
 async fn health() -> ApiResult {
     ok(json!({ "status": "ok", "service": "set-web" }))
+}
+
+#[derive(Deserialize, Default)]
+struct KlinesQ {
+    exchange: Option<String>,
+    symbol: Option<String>,
+    interval: Option<String>,
+    limit: Option<u32>,
+}
+
+/// 公共 K 线（无需密钥）。上游不可达时返回 502，前端可回退到明确标注的模拟数据。
+async fn market_klines(Query(q): Query<KlinesQ>) -> ApiResult {
+    let ex_s = q.exchange.as_deref().unwrap_or("binance");
+    let sym_s = q.symbol.as_deref().unwrap_or("BTC/USDT");
+    let interval = q.interval.as_deref().unwrap_or("15m");
+    let limit = q.limit.unwrap_or(300).clamp(10, 1000);
+
+    let exchange = ExchangeId::from_str(ex_s)
+        .ok_or_else(|| bad(format!("不支持的交易所: {ex_s}")))?;
+    let symbol = Symbol::parse(sym_s).map_err(|e| bad(e.to_string()))?;
+    let source = MarketSource::from_id(exchange).map_err(|e| bad(e.to_string()))?;
+
+    let bars = source
+        .klines(&symbol, interval, limit)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": e.to_string(), "source": "live" })),
+            )
+        })?;
+
+    ok(json!({
+        "exchange": exchange.as_str(),
+        "symbol": symbol.ccxt(),
+        "interval": interval,
+        "source": "live",
+        "bars": bars,
+    }))
+}
+
+async fn terminal_page() -> Html<String> {
+    let html = Assets::get("terminal.html")
+        .map(|c| String::from_utf8_lossy(&c.data).into_owned())
+        .unwrap_or_else(|| "<h1>terminal.html 缺失</h1>".into());
+    Html(html)
+}
+
+/// 内嵌静态资源（图表库等），按扩展名给正确 MIME。
+async fn static_asset(Path(path): Path<String>) -> Result<Response, StatusCode> {
+    let asset = Assets::get(&path).ok_or(StatusCode::NOT_FOUND)?;
+    let ct = if path.ends_with(".js") {
+        "application/javascript; charset=utf-8"
+    } else if path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if path.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if path.ends_with(".svg") {
+        "image/svg+xml"
+    } else {
+        "application/octet-stream"
+    };
+    Response::builder()
+        .header("content-type", ct)
+        .body(Body::from(asset.data.to_vec()))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 // ---------- 经验卡 ----------
@@ -509,6 +589,34 @@ async fn manual_order(
         }
     }
 
+    // 幂等去重：同一 client_order_id 在 120s 内的重复提交直接返回首笔结果，不再写日志。
+    let cid = req
+        .client_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(cid) = &cid {
+        let now = now_secs();
+        let mut map = order_idem().lock().unwrap();
+        map.retain(|_, (_, ts)| now - *ts < 120);
+        if let Some((oid, _)) = map.get(cid) {
+            let journal = st.journal.lock().unwrap();
+            let existing = journal
+                .records()
+                .iter()
+                .rev()
+                .find(|r| r.order_id == *oid)
+                .cloned();
+            return ok(json!({
+                "ok": true,
+                "duplicate": true,
+                "record": existing,
+                "note": "检测到重复提交（相同 client_order_id），已幂等拦截，未重复记录。",
+            }));
+        }
+    }
+
     let mut journal = st.journal.lock().unwrap();
     let next_id = journal.records().iter().map(|r| r.order_id).max().unwrap_or(0) + 1;
     let record = TradeRecord::open(
@@ -526,9 +634,17 @@ async fn manual_order(
     drop(journal);
     st.save_journal();
 
+    if let Some(cid) = cid {
+        order_idem()
+            .lock()
+            .unwrap()
+            .insert(cid, (next_id, now_secs()));
+    }
+
     ok(json!({
         "ok": true,
         "record": record,
+        "duplicate": false,
         "warnings": warnings,
         "note": "已记录为本地模拟/手动交易；真实交易所下单将在私有交易接口接入后开放。",
         "kind": kind.as_str(),
@@ -546,7 +662,11 @@ fn rand_suffix() -> u64 {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/terminal", get(terminal_page))
+        .route("/terminal.html", get(terminal_page))
+        .route("/static/{*path}", get(static_asset))
         .route("/api/health", get(health))
+        .route("/api/market/klines", get(market_klines))
         .route("/api/cards", get(list_cards).post(add_card))
         .route("/api/cards/clear", post(cards_clear))
         .route("/api/cards/{id}", delete(delete_card))
