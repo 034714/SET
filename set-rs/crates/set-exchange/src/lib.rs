@@ -1,0 +1,18 @@
+//! set-exchange：多交易所统一接入层。
+//!
+//! 目标是用一套归一化接口屏蔽各交易所差异（交易对格式、K 线字段、精度、限速、
+//! 签名与下单语义）。当前已实现：
+//! - [`ExchangeId`] / [`Symbol`]：交易所与交易对归一化；
+//! - [`MarketData`]：行情接口（K 线、最新价）；
+//! - [`binance::BinanceSpot`]：币安现货公共行情（无需密钥）。
+//!
+//! 私有交易（HMAC 签名、下单、撤单、余额、持仓）将在后续接入，
+//! 且默认只开放“读取 + 现货交易”，禁止提币权限。
+
+pub mod binance;
+pub mod market;
+pub mod types;
+
+pub use binance::BinanceSpot;
+pub use market::MarketData;
+pub use types::{ExchangeError, ExchangeId, Symbol};
