@@ -3,15 +3,20 @@
 //! 当前提供：
 //! - [`types`]：方向、订单、成交、账户；
 //! - [`rules`]：方向、TP1 盈亏比与最小点距校验；
-//! - [`risk`]：限额、当日亏损与一键熔断。
+//! - [`risk`]：限额、当日亏损与一键熔断；
+//! - [`paper`]：OHLC 保守模拟撮合、TP1 半仓止盈、成本折算 R。
 //!
-//! 模拟撮合（PaperBroker）、持仓半仓止盈、同根 K 线 tick 判先后、
-//! 手续费/滑点/资金费等将在后续迁移中补齐，并与 Python 引擎做一致性对比。
+//! 同根 K 线 tick 判先后、资金费、真实交易所签名下单将在后续补齐，
+//! 并与 Python 引擎做一致性对比。
 
+pub mod paper;
 pub mod risk;
 pub mod rules;
 pub mod types;
 
+pub use paper::{
+    ExecutionCosts, ExitReason, ExitAdvance, PaperBroker, Position,
+};
 pub use risk::{RiskError, RiskLimits, RiskManager};
 pub use rules::LevelError;
 pub use types::{Account, Fill, Order, OrderKind, OrderStatus, Side};
