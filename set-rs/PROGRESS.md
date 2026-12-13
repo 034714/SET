@@ -307,6 +307,56 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - 仍未开放：前端密钥录入/加密存储、私有余额与真实下单/撤单路由（需二次确认、风控联调）；
   Bybit/OKX 私有签名；MT5 Rust 直连（待本地桥契约确认）。
 
+### 专业图表交易终端 `/terminal`（2026-12-13，未提交待确认）
+
+- 新增 `crates/set-web/static/terminal.html`：深色专业交易终端布局
+  （顶栏行情/状态、左自选与搜索、中央 K 线+成交量+副图、右侧下单/持仓/委托/成交、底部日志），
+  统一配色/字体/间距/控件样式，等宽数字，响应式断点。
+- 图表库：**TradingView lightweight-charts v4.2.0 UMD**，本地化 vendoring 到
+  `static/vendor/lightweight-charts.js`（Apache-2.0），离线可用、无 npm 构建链。
+  注意该 standalone 包运行时仅暴露 v3 风格 `addCandlestickSeries/addHistogramSeries/
+  addLineSeries`，无 `addSeries`/系列类/`paneIndex`；副图用独立第二图表并双向同步时间轴。
+- 指标：K 线、成交量、MA(5/20/60)、EMA(12/26)、BOLL(20,2)，副图 MACD/RSI/KDJ 切换；
+  多周期（1m/5m/15m/30m/1h/4h/1d）、缩放、十字光标、价格/时间轴。
+- 画线：水平线/趋势线/矩形/斐波那契/文字，localStorage 按交易所+交易对+周期持久化，
+  可选中删除/清空。
+- 订单可视化与估算：canvas 叠加入场/止损/TP1/TP2 价格线，可拖拽改价；拖动实时显示
+  数量、名义价值、手续费、风险金额、盈亏比；松手弹确认（默认开启确认，「一键下单」开关默认关）。
+- 下单校验：数量/价格>0、最小名义 10 USDT、多空方向与 SL/TP 顺序；确认后走既有
+  `POST /api/orders/manual`（仅本地模拟日志，不发真实单）。
+- 数据：新增公共行情路由 `GET /api/market/klines`（limit 10–1000，复用
+  `MarketSource::klines`，上游失败 502）与 `/static/{*path}` 静态资源、`/terminal` 页面路由；
+  前端异步加载（AbortController 8s 超时）+ loading/错误态，失败回退 seeded 随机游走 300 根，
+  顶栏与日志明确标注「模拟数据（非真实行情）」。
+- 面板：持仓/委托/成交读 `/api/live/status`、`/api/trades`；定时状态轮询+手动刷新；
+  交易对搜索/自选；精度按价格量级自适应。
+- 真实浏览器验证（Chromium）：300 根模拟 K 线、指标切换、画线、拖拽估算、确认弹窗、
+  提交后成交表与日志闭环均通过；截图存 `docs/screenshots/terminal-*.png`。
+- 仍未做（需后续确认）：真实账户余额/委托/成交的私有路由与密钥加密存储；
+  按各交易所 tickSize/lotSize 的精确精度与最小量；滑点/重复下单保护；
+  订单线拖拽的真实改单/撤单后端；模拟/实盘隔离目前为模式标记，无真实实盘路由；
+  画线命中删除的完整回归；Bybit/OKX 私有签名、MT5 桥接。
+
+### 信号口径/后台可靠性/幂等与冒烟（2026-12-13，分支 feature/chart-advanced-ui，未提交待确认）
+
+- 新增 `docs/SIGNAL_SEMANTICS.md`：明确图表渲染（含未收盘根）、策略信号（仅收盘根）、
+  撮合（下根开盘、同根双触保守按止损）三层口径；轮询非 tick/盘口；断线补处理与边界。
+  终端图上增加「未收盘 K 线仅展示」提示。
+- 实时会话 `set-web/src/live.rs`：状态新增 `connected`/`consecutive_errors`，
+  断线指数退避（10→20→40→60s 封顶），恢复自动复位；失败不产生信号/成交。
+- 终端告警：应用内 toast + 可选浏览器/系统 `Notification`（断线/重连/开仓/平仓），
+  「开启通知」按钮；`/api/live/status` 轮询做状态跳变检测。
+- 重复下单保护：前端提交锁（防双击/并发）+ 每笔确认生成 `client_order_id`；
+  后端 `ORDER_IDEM` 120s 窗口幂等去重，重复请求返回首笔 `duplicate:true`，不重复写日志。
+- 工程：新增 `set-rs/.gitignore`（target/、运行数据、jsonl、settings、.env、密钥、日志）；
+  新增跨平台冒烟脚本 `scripts/smoke.py`（健康/终端/图表库/行情容错/状态/成交/幂等/400），
+  实测全部通过；新增 `docs/BACKGROUND_TRAY.md`、`docs/PACKAGING_WINDOWS.md`。
+- 测试：全工作区 111 个单测通过；`cargo build` 与 JS `node --check` 通过；
+  真实浏览器验证通知按钮、脚注、toast、成交量杂标清除。
+- 仍待办：真实账户/委托/成交私有路由与密钥加密；按交易所 tickSize/lotSize 精确精度；
+  滑点模型；订单线拖拽的真实改单/撤单；Tauri 原生通知插件与托盘状态图标（需桌面环境验证）；
+  开机自启/崩溃重启。
+
 ## 6. 提交与 CI
 
 - 分支：`feat/rust-full-rewrite`（本地与远端同名）。

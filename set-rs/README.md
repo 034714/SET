@@ -41,6 +41,23 @@ SET.exe data inspect sample.csv
 
 > 当前手动下单仅写入本地模拟日志，**不会真实下单**；真实交易所私有接口接入后开放。
 
+### 专业图表终端 `/terminal`
+
+控制台顶栏「图表终端」进入（或直接访问 `/terminal`）。基于本地 vendored 的
+TradingView lightweight-charts，提供 K 线/成交量、MA/EMA/BOLL 与 MACD/RSI/KDJ 副图、
+多周期与十字光标、画线工具（水平线/趋势线/矩形/斐波那契/文字，本地持久化）、
+入场/止损/止盈订单线拖拽改价与实时风险估算、下单确认弹窗（一键下单默认关闭）。
+行情优先走公共接口 `GET /api/market/klines`，失败时回退明确标注的本地模拟数据；
+持仓/委托/成交读实时会话状态；断线指数退避重连、成交/平仓/断线 toast 与系统通知；
+手动下单带前端提交锁与 `client_order_id` 幂等去重。截图见 `docs/screenshots/terminal-*.png`。
+信号口径（仅收盘 K 线触发、下根开盘成交、同根双触保守按止损）见
+[`docs/SIGNAL_SEMANTICS.md`](docs/SIGNAL_SEMANTICS.md)；
+托盘后台/重连/告警与可靠性边界见 [`docs/BACKGROUND_TRAY.md`](docs/BACKGROUND_TRAY.md)；
+Windows 打包（cargo/Tauri，非 PyInstaller）见 [`docs/PACKAGING_WINDOWS.md`](docs/PACKAGING_WINDOWS.md)。
+当前为模拟/只读演示，真实余额、私有下单、密钥加密与精确 tickSize/lotSize、滑点模型仍在完善中。
+
+冒烟自检：`python3 scripts/smoke.py`（健康/静态资源/行情容错/下单幂等/参数校验）。
+
 ## 构建与测试（Windows）
 
 ```powershell
