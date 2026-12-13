@@ -12,6 +12,7 @@ set-broker = { path = "../set-broker" }
 set-data = { path = "../set-data" }
 set-decision = { path = "../set-decision" }
 set-engine = { path = "../set-engine" }
+set-exchange = { path = "../set-exchange" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync"] }

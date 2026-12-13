@@ -97,6 +97,7 @@
 
 <nav>
   <button class="active" data-tab="trades" onclick="switchTab('trades')">交易总览</button>
+  <button data-tab="live" onclick="switchTab('live')">实时模拟</button>
   <button data-tab="cards" onclick="switchTab('cards')">经验卡</button>
   <button data-tab="manual" onclick="switchTab('manual')">手动下单</button>
   <button data-tab="settings" onclick="switchTab('settings')">设置</button>
@@ -134,6 +135,58 @@
         </table>
       </div>
       <div id="tradesEmpty" class="empty">暂无交易记录。AI 回测/模拟产生成交后会显示在这里；也可在「手动下单」记录一笔。</div>
+    </div>
+  </section>
+
+  <!-- 实时模拟 -->
+  <section id="tab-live" class="tab">
+    <div class="panel">
+      <h2>实时模拟盘（公共行情轮询 · 仅纸面成交，不下单）</h2>
+      <p class="hint">从交易所公共 K 线接口拉取已收盘 K 线，按 EMA 基线策略逐根推进；信号在收盘确认、下一根开盘成交。启动时用最近约 200 根做指标预热，不会把历史 K 线当成新交易。</p>
+      <div class="row" style="align-items:flex-end;flex-wrap:wrap">
+        <div style="width:130px">
+          <label>交易所</label>
+          <select id="lvExchange">
+            <option value="binance">Binance 币安</option>
+            <option value="bybit">Bybit</option>
+            <option value="okx">OKX</option>
+          </select>
+        </div>
+        <div style="width:150px">
+          <label>交易对</label>
+          <input id="lvSymbol" value="BTC/USDT" placeholder="BTC/USDT">
+        </div>
+        <div style="width:110px">
+          <label>周期</label>
+          <select id="lvInterval">
+            <option value="1m">1m</option>
+            <option value="5m">5m</option>
+            <option value="15m" selected>15m</option>
+            <option value="30m">30m</option>
+            <option value="1h">1h</option>
+            <option value="4h">4h</option>
+            <option value="1d">1d</option>
+          </select>
+        </div>
+        <div style="width:100px"><label>数量</label><input id="lvQty" type="number" step="any" value="0.1"></div>
+        <button class="primary" id="lvStartBtn" onclick="liveStart()">启动模拟</button>
+        <button id="lvStopBtn" onclick="liveStop()" disabled>停止</button>
+      </div>
+      <div id="lvMsg" class="hint" style="margin-top:10px"></div>
+    </div>
+    <div class="cards" id="lvSummary"></div>
+    <div class="panel">
+      <h2>实时成交（最近 10 笔）</h2>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr>
+            <th>方向</th><th>入场</th><th>止损</th><th>TP1</th><th>TP2</th>
+            <th>开仓时间</th><th>状态</th><th>平仓价/时间</th><th>净 R</th>
+          </tr></thead>
+          <tbody id="lvTradesBody"></tbody>
+        </table>
+      </div>
+      <div id="lvEmpty" class="empty">尚未产生成交。启动后等待新 K 线收盘与信号。</div>
     </div>
   </section>
 
@@ -256,6 +309,7 @@ function switchTab(name){
   document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active',t.id==='tab-'+name));
   if(name==='cards') loadCards();
   if(name==='trades') loadTrades();
+  if(name==='live') loadLiveStatus();
 }
 
 async function api(path, opts){
@@ -483,6 +537,73 @@ function applyAiToManual(){
   toast('已填入，核对后提交模拟单');
 }
 
+function renderLive(s){
+  const running=!!s.running;
+  $('lvStartBtn').disabled=running;
+  $('lvStopBtn').disabled=!running;
+  const msg=$('lvMsg');
+  if(s.error){ msg.innerHTML=`<span style="color:var(--red)">${esc(s.error)}</span>`; }
+  else if(running){ msg.textContent=`运行中 · ${s.exchange} ${s.symbol} ${s.interval} · 每 10 秒轮询，仅处理已收盘 K 线`; }
+  else { msg.textContent='未运行。启动后将用最近约 200 根 K 线预热指标，再逐根推进。'; }
+
+  const stats=[
+    ['状态', running?'运行中':'已停止'],
+    ['最新价', s.last_price!=null?Number(s.last_price).toFixed(2):'—'],
+    ['持仓', s.position_open?'持仓中':'空仓'],
+    ['信号', s.signals??0],
+    ['已平仓', s.closed??0],
+    ['累计净 R', fmtR(s.total_net_r)],
+    ['最近K线', s.last_bar_time?fmtTime(s.last_bar_time):'—'],
+    ['更新时间', s.updated_at?fmtTime(s.updated_at):'—']
+  ];
+  $('lvSummary').innerHTML=stats.map(([k,v])=>
+    `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+
+  const body=$('lvTradesBody'); body.innerHTML='';
+  const recs=s.recent_records||[];
+  $('lvEmpty').style.display=recs.length?'none':'block';
+  recs.slice().reverse().forEach(t=>{
+    const closed=t.closed_time;
+    const tr=document.createElement('tr');
+    tr.innerHTML=`<td style="color:${t.side==='long'?'var(--green)':'var(--red)'}">${t.side==='long'?'多':'空'}</td>
+      <td>${t.entry??'—'}</td><td>${t.sl||'—'}</td><td>${t.tp1||'—'}</td><td>${t.tp2||'—'}</td>
+      <td>${fmtTime(t.opened_time)}</td>
+      <td>${closed?'<span class="muted">已平仓</span>':'<span style="color:var(--amber)">持仓中</span>'}</td>
+      <td>${t.exit_price??'—'}<br><span class="muted">${fmtTime(t.closed_time)}</span></td>
+      <td class="${t.net_r>0?'pos':(t.net_r<0?'neg':'')}">${fmtR(t.net_r)}</td>`;
+    body.appendChild(tr);
+  });
+}
+
+async function loadLiveStatus(){
+  try{ const d=await api('/api/live/status'); renderLive(d.status||{}); }
+  catch(e){ /* 服务未就绪时静默 */ }
+}
+
+async function liveStart(){
+  const body={
+    exchange:$('lvExchange').value,
+    symbol:$('lvSymbol').value.trim(),
+    interval:$('lvInterval').value,
+    qty:parseFloat($('lvQty').value)||0.1
+  };
+  if(!body.symbol){ toast('请填写交易对',true); return; }
+  $('lvMsg').textContent='正在连接行情源并预热…';
+  try{
+    const d=await api('/api/live/start',{method:'POST',body:JSON.stringify(body)});
+    renderLive(d.status||{});
+    toast('实时模拟已启动');
+  }catch(e){ $('lvMsg').textContent=''; toast(e.message,true); }
+}
+
+async function liveStop(){
+  try{
+    const d=await api('/api/live/stop',{method:'POST'});
+    renderLive(d.status||{});
+    toast('已停止（持仓保留，未自动平仓）');
+  }catch(e){ toast(e.message,true); }
+}
+
 async function pingHealth(){
   const dot=$('healthDot'), txt=$('healthText');
   try{
@@ -491,9 +612,10 @@ async function pingHealth(){
   }catch(e){ dot.className='dot bad'; txt.textContent='服务未连接'; }
 }
 
-async function loadAll(){ await pingHealth(); await loadMode(); await loadRules(); await loadTrades(); await loadCards(); }
+async function loadAll(){ await pingHealth(); await loadMode(); await loadRules(); await loadTrades(); await loadCards(); await loadLiveStatus(); }
 loadAll();
 setInterval(pingHealth, 30000);
+setInterval(loadLiveStatus, 5000);
 </script>
 </body>
 </html>

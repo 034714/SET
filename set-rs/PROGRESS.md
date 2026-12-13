@@ -199,6 +199,42 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   本云机无 webkit2gtk/GTK，无法本地编译 Tauri，桌面壳以 Windows CI 结果为准迭代。
 - 后续可选：系统托盘、开机自启、单实例锁、代码签名、自动更新。
 
+## 5.2 多交易所公共行情 + 实时模拟盘（2026-12-13）
+
+### 多交易所行情（`set-exchange`）
+- 新增 `bybit.rs`（Bybit v5：`/v5/market/kline`、`/v5/market/tickers`）与
+  `okx.rs`（OKX v5：`/api/v5/market/candles`、`/api/v5/market/ticker`），
+  与既有 `binance.rs` 共用 `http.rs`（超时、HTTP 429/403/418 限流归一、JSON 错误码）。
+- 统一处理：毫秒→秒、K 线倒序转正序、交易对格式（Bybit/币安 `BTCUSDT`，
+  OKX `BTC-USDT`）、周期映射（`1h→60/1H`、`4h→240/4H`、`1d→D/1D`）、
+  业务错误码（Bybit 必须 `retCode==0`，OKX 必须 `code=="0"`，HTTP 200 也可能报错）。
+- `source.rs` 提供 `MarketSource` 枚举与 `from_id/with_base` 工厂，
+  实现统一 `MarketData` trait；`ExchangeId` 已含 Binance/Bybit/OKX/Bitget/
+  Coinbase/Kraken/Gate。各交易所可用 `*_API_BASE` 环境变量指向代理/备用域名。
+- 解析单测覆盖 Bybit/OKX 倒序、周期映射、交易对格式；`set-exchange` 共 10 个测试。
+- 其他候选（尚未适配，落地前需再核实字段/限速）：Coinbase v3 candles、
+  Kraken OHLC、Gate v4 candlesticks、Bitget v2、MEXC、HTX。
+
+### 增量实时引擎（`set-engine`）
+- 新增 `live.rs` 的 `LiveEngine`：保留券商/挂单/成交/日志/经验卡状态，
+  `process_bar`（开盘提交上一根信号→撮合→成交/平仓/超时）、
+  `generate_signal`（收盘评估，信号等下一根）、`warmup_history`（只预热指标不成交）、
+  `finalize`（末尾强平）。
+- 批量 `BacktestRunner.run` 改为复用 `LiveEngine.feed`，保证实时与回测逐根口径一致；
+  `Strategy` 增加 `clone_box`（trait object 加 `Send` 以跨 tokio 任务）。
+- 新增增量/批量逐笔一致性回归测试（信号数、平仓数、累计净 R、经验卡数、每笔净 R）。
+
+### Web 实时会话（`set-web`）
+- 新增 `live.rs`：`LiveManager` 后台 tokio 轮询（10s），每次拉最近 200 根，
+  仅喂入**已收盘** K 线（`time + 周期秒数 <= now`），首次用历史预热；
+  新增平仓记录并入共享交易日志（重排订单号）、经验卡写入 CardStore。
+- 路由：`POST /api/live/start`、`POST /api/live/stop`、`GET /api/live/status`；
+  前端新增「实时模拟」页（交易所/交易对/周期/数量、启停、状态卡片、最近 10 笔），
+  每 5s 轮询状态。停止时保留持仓、不自动平仓。
+- CLI 新增 `set-cli fetch <exchange> <symbol> <interval> [limit]` 验证行情连通性。
+- 仅读公共行情 + 纸面模拟，不做任何真实下单；沙箱无外网，未做真实联网验证，
+  需在可访问对应交易所的网络环境实测。
+
 ## 6. 提交与 CI
 
 - 分支：`feat/rust-full-rewrite`（本地与远端同名）。

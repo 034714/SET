@@ -15,5 +15,6 @@ set-core = { path = "../set-core" }
 set-broker = { path = "../set-broker" }
 set-data = { path = "../set-data" }
 set-engine = { path = "../set-engine" }
+set-exchange = { path = "../set-exchange" }
 set-web = { path = "../set-web" }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }

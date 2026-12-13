@@ -28,6 +28,9 @@ use set_decision::{
 };
 use set_engine::{BacktestRunner, EngineConfig};
 
+mod live;
+use live::{LiveManager, LiveStartReq};
+
 #[derive(RustEmbed)]
 #[folder = "static"]
 struct Assets;
@@ -40,6 +43,7 @@ pub struct AppState {
     pub confirm: Arc<Mutex<LiveConfirm>>,
     pub rules: Arc<Mutex<RulePolicy>>,
     pub data_dir: PathBuf,
+    pub live: LiveManager,
 }
 
 type ApiResult = Result<Json<Value>, (StatusCode, Json<Value>)>;
@@ -137,6 +141,7 @@ impl AppState {
             confirm: Arc::new(Mutex::new(confirm)),
             rules: Arc::new(Mutex::new(rules)),
             data_dir,
+            live: LiveManager::new(),
         }
     }
 
@@ -368,6 +373,27 @@ async fn run_backtest(
     }))
 }
 
+// ---------- 实时模拟盘（公共行情轮询，仅纸面成交） ----------
+
+async fn live_start(
+    State(st): State<AppState>,
+    Json(req): Json<LiveStartReq>,
+) -> ApiResult {
+    match st.live.start(st.clone(), req) {
+        Ok(status) => ok(json!({ "ok": true, "status": status })),
+        Err(e) => Err(bad(e)),
+    }
+}
+
+async fn live_stop(State(st): State<AppState>) -> ApiResult {
+    let status = st.live.stop();
+    ok(json!({ "ok": true, "status": status }))
+}
+
+async fn live_status(State(st): State<AppState>) -> ApiResult {
+    ok(json!({ "status": st.live.status() }))
+}
+
 // ---------- AI 看盘决策（只读分析，不下单） ----------
 
 #[derive(Deserialize)]
@@ -531,6 +557,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/mode", get(get_mode).post(set_mode))
         .route("/api/rules", get(get_rules).post(set_rules))
         .route("/api/backtest", post(run_backtest))
+        .route("/api/live/start", post(live_start))
+        .route("/api/live/stop", post(live_stop))
+        .route("/api/live/status", get(live_status))
         .route("/api/ai/decide", post(ai_decide))
         .route("/api/orders/manual", post(manual_order))
         .with_state(state)

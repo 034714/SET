@@ -10,9 +10,16 @@
 //! 且默认只开放“读取 + 现货交易”，禁止提币权限。
 
 pub mod binance;
+pub mod bybit;
+pub mod http;
 pub mod market;
+pub mod okx;
+pub mod source;
 pub mod types;
 
 pub use binance::BinanceSpot;
+pub use bybit::BybitSpot;
 pub use market::MarketData;
+pub use okx::OkxSpot;
+pub use source::MarketSource;
 pub use types::{ExchangeError, ExchangeId, Symbol};

@@ -27,6 +27,7 @@ fn print_help() {
          \x20 set-cli --help                 显示帮助\n\
          \x20 set-cli serve [--port 8777] [--data-dir DIR] [--no-open]\n\
          \x20 set-cli backtest <csv> [--qty 0.1] [--fast 9] [--slow 21]\n\
+         \x20 set-cli fetch <binance|bybit|okx> <BTC/USDT> <15m> [limit]\n\
          \x20 set-cli data inspect <csv>    概览 CSV K 线数据\n\
          \n\
          serve 启动本地 Web 控制台（经验卡/交易日志/手动记录/模式设置）。\n\
@@ -212,6 +213,62 @@ fn cmd_data_inspect(path: &str) -> i32 {
     }
 }
 
+fn cmd_fetch(exchange: &str, symbol: &str, interval: &str, limit: u32) -> i32 {
+    use set_exchange::{ExchangeId, MarketData, MarketSource, Symbol};
+
+    let id = match ExchangeId::from_str(exchange) {
+        Some(id) => id,
+        None => {
+            eprintln!("不支持的交易所: {exchange}（可选 binance/bybit/okx）");
+            return 2;
+        }
+    };
+    let sym = match Symbol::parse(symbol) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("交易对格式错误: {e}");
+            return 2;
+        }
+    };
+
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("启动运行时失败: {e}");
+            return 1;
+        }
+    };
+    rt.block_on(async {
+        let source = match MarketSource::from_id(id) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("行情源初始化失败: {e}");
+                return 1;
+            }
+        };
+        match source.last_price(&sym).await {
+            Ok(p) => println!("{exchange} {}/{} 最新价: {p}", sym.base, sym.quote),
+            Err(e) => eprintln!("最新价获取失败: {e}"),
+        }
+        match source.klines(&sym, interval, limit).await {
+            Ok(bars) => {
+                println!("K 线 {interval} 共 {} 根（按时间升序，显示最后 5 根）:", bars.len());
+                for b in bars.iter().rev().take(5).collect::<Vec<_>>().into_iter().rev() {
+                    println!(
+                        "  t={} O={:.2} H={:.2} L={:.2} C={:.2} V={:.2}",
+                        b.time, b.open, b.high, b.low, b.close, b.volume
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("K 线获取失败: {e}");
+                1
+            }
+        }
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
@@ -237,6 +294,15 @@ fn main() {
             eprintln!("用法: set-cli backtest <csv> [--qty 0.1] [--fast 9] [--slow 21]");
             std::process::exit(2);
         }
+    }
+
+    // 子命令：fetch <exchange> <symbol> <interval> [limit]
+    if args.get(1).map(|s| s.as_str()) == Some("fetch") {
+        let exchange = args.get(2).map(|s| s.as_str()).unwrap_or("binance");
+        let symbol = args.get(3).map(|s| s.as_str()).unwrap_or("BTC/USDT");
+        let interval = args.get(4).map(|s| s.as_str()).unwrap_or("15m");
+        let limit = args.get(5).and_then(|s| s.parse::<u32>().ok()).unwrap_or(20);
+        std::process::exit(cmd_fetch(exchange, symbol, interval, limit));
     }
 
     // 子命令：data inspect <path>

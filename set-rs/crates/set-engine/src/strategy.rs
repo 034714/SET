@@ -82,6 +82,9 @@ pub trait Strategy {
 
     /// 第 `i` 根 K 线收盘时调用；返回的信号在下一根成交。
     fn evaluate(&mut self, bars: &[Bar], i: usize) -> Option<StrategySignal>;
+
+    /// 克隆为 trait object（用于把策略移入增量引擎而不消耗原 runner）。
+    fn clone_box(&self) -> Box<dyn Strategy + Send>;
 }
 
 /// EMA 金叉/死叉基线策略。
@@ -143,6 +146,10 @@ impl Strategy for EmaStrategy {
             None
         }
     }
+
+    fn clone_box(&self) -> Box<dyn Strategy + Send> {
+        Box::new(self.clone())
+    }
 }
 
 /// 按预设 K 线索引返回信号的脚本策略（测试/确定性回放）。
@@ -183,6 +190,10 @@ impl Strategy for ScriptedStrategy {
         } else {
             None
         }
+    }
+
+    fn clone_box(&self) -> Box<dyn Strategy + Send> {
+        Box::new(self.clone())
     }
 }
 
@@ -275,5 +286,9 @@ impl Strategy for DecisionMapStrategy {
         let sig = Self::signal_from_decision(d, atr)?;
         self.fired.insert(i);
         Some(sig)
+    }
+
+    fn clone_box(&self) -> Box<dyn Strategy + Send> {
+        Box::new(self.clone())
     }
 }

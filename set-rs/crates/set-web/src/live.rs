@@ -1,0 +1,296 @@
+//! 实时模拟盘会话：按周期轮询公共行情，仅喂入已收盘 K 线，复用增量引擎。
+//!
+//! 只读行情、只做纸面模拟，不产生任何真实下单。会话状态与最近成交通过
+//! [`LiveManager`] 暴露给 Web；平仓记录并入交易日志、经验卡写入 CardStore。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use set_broker::TradeRecord;
+use set_core::model::Bar;
+use set_engine::{EngineConfig, EmaStrategy, LiveEngine};
+use set_exchange::{ExchangeId, MarketData, MarketSource, Symbol};
+use tokio::task::JoinHandle;
+
+use crate::{now_secs, AppState};
+
+/// 启动实时模拟所需参数。
+#[derive(Debug, Clone, Deserialize)]
+pub struct LiveStartReq {
+    /// binance / bybit / okx。
+    pub exchange: String,
+    /// `BTC/USDT`。
+    pub symbol: String,
+    /// 1m/5m/15m/30m/1h/4h/1d。
+    pub interval: String,
+    #[serde(default = "default_qty")]
+    pub qty: f64,
+    #[serde(default = "default_fast")]
+    pub fast: usize,
+    #[serde(default = "default_slow")]
+    pub slow: usize,
+}
+
+fn default_qty() -> f64 {
+    0.1
+}
+fn default_fast() -> usize {
+    9
+}
+fn default_slow() -> usize {
+    21
+}
+
+/// 对外状态快照。
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct LiveStatus {
+    pub running: bool,
+    pub exchange: String,
+    pub symbol: String,
+    pub interval: String,
+    pub last_bar_time: Option<i64>,
+    pub last_price: Option<f64>,
+    pub position_open: bool,
+    pub signals: usize,
+    pub closed: usize,
+    pub total_net_r: f64,
+    pub updated_at: i64,
+    pub error: Option<String>,
+    pub recent_records: Vec<TradeRecord>,
+}
+
+struct Running {
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<LiveStatus>>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Clone, Default)]
+pub struct LiveManager {
+    inner: Arc<Mutex<Option<Running>>>,
+}
+
+impl LiveManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn status(&self) -> LiveStatus {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|r| r.status.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.status.lock().unwrap().running)
+            .unwrap_or(false)
+    }
+
+    pub fn start(&self, state: AppState, req: LiveStartReq) -> Result<LiveStatus, String> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.as_ref().map(|r| r.status.lock().unwrap().running).unwrap_or(false) {
+            return Err("实时模拟已在运行".into());
+        }
+
+        let exchange = ExchangeId::from_str(&req.exchange)
+            .ok_or_else(|| format!("不支持的交易所: {}", req.exchange))?;
+        let source = MarketSource::from_id(exchange)
+            .map_err(|e| format!("行情源初始化失败: {e}"))?;
+        let symbol = Symbol::parse(&req.symbol)
+            .map_err(|e| format!("交易对格式错误: {e}"))?;
+        let interval_secs = interval_seconds(&req.interval)
+            .ok_or_else(|| format!("不支持的周期: {}", req.interval))?;
+
+        let cfg = EngineConfig {
+            symbol: symbol.compact(),
+            qty: req.qty,
+            fast: req.fast,
+            slow: req.slow,
+            cycle: req.interval.clone(),
+            strategy_name: "EMA基线(实时)".to_string(),
+            ..EngineConfig::default()
+        };
+        let engine = LiveEngine::new(cfg, Box::new(EmaStrategy::new(req.fast, req.slow, 14)));
+
+        let status = Arc::new(Mutex::new(LiveStatus {
+            running: true,
+            exchange: exchange.as_str().to_string(),
+            symbol: symbol.ccxt(),
+            interval: req.interval.clone(),
+            updated_at: now_secs(),
+            ..Default::default()
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let task = tokio::spawn(run_loop(
+            state,
+            source,
+            symbol,
+            req.interval.clone(),
+            interval_secs,
+            engine,
+            status.clone(),
+            stop.clone(),
+        ));
+
+        *inner = Some(Running {
+            stop,
+            status,
+            task: Mutex::new(Some(task)),
+        });
+        Ok(self.status())
+    }
+
+    pub fn stop(&self) -> LiveStatus {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(r) = inner.take() {
+            r.stop.store(true, Ordering::Relaxed);
+            if let Ok(mut task) = r.task.lock() {
+                if let Some(t) = task.take() {
+                    t.abort();
+                }
+            }
+            let mut st = r.status.lock().unwrap();
+            st.running = false;
+            st.updated_at = now_secs();
+        }
+        self.status()
+    }
+}
+
+/// 周期对应的秒数。
+fn interval_seconds(interval: &str) -> Option<i64> {
+    Some(match interval {
+        "1m" => 60,
+        "5m" => 300,
+        "15m" => 900,
+        "30m" => 1800,
+        "1h" => 3600,
+        "4h" => 14400,
+        "1d" => 86400,
+        _ => return None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_loop(
+    state: AppState,
+    source: MarketSource,
+    symbol: Symbol,
+    interval: String,
+    interval_secs: i64,
+    mut engine: LiveEngine,
+    status: Arc<Mutex<LiveStatus>>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut last_time: i64 = 0;
+    let mut persisted_records = 0usize;
+    let mut persisted_cards = 0usize;
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
+
+    while !stop.load(Ordering::Relaxed) {
+        tick.tick().await;
+
+        let now = now_secs();
+        let fetched = source.klines(&symbol, &interval, 200).await;
+        let bars = match fetched {
+            Ok(mut b) => {
+                b.sort_by_key(|x| x.time);
+                // 只保留已收盘 K 线（当前未走完的根不参与成交，避免未来函数）。
+                b.into_iter()
+                    .filter(|x| x.time + interval_secs <= now)
+                    .collect::<Vec<_>>()
+            }
+            Err(e) => {
+                let mut st = status.lock().unwrap();
+                st.error = Some(format!("行情拉取失败: {e}"));
+                st.updated_at = now;
+                continue;
+            }
+        };
+
+        if bars.is_empty() {
+            continue;
+        }
+
+        if last_time == 0 {
+            // 首次：用历史做指标预热，不把历史 K 线当成新成交。
+            engine.warmup_history(&bars);
+            last_time = bars.last().map(|b| b.time).unwrap_or(0);
+        } else {
+            let new_bars: Vec<Bar> = bars
+                .iter()
+                .filter(|b| b.time > last_time)
+                .cloned()
+                .collect();
+            for bar in new_bars {
+                engine.process_bar(bar);
+                // 该根已收盘，立即评估，信号等待下一根开盘成交。
+                engine.generate_signal();
+                last_time = bar.time;
+            }
+        }
+
+        // 持久化新增交易记录（重新分配订单号，避免与既有日志冲突）。
+        let all_records = engine.records();
+        if all_records.len() > persisted_records {
+            let fresh = &all_records[persisted_records..];
+            let mut journal = state.journal.lock().unwrap();
+            let mut next_id = journal
+                .records()
+                .iter()
+                .map(|r| r.order_id)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            for mut rec in fresh.to_vec() {
+                rec.order_id = next_id;
+                next_id += 1;
+                journal.open(rec);
+            }
+            drop(journal);
+            state.save_journal();
+            persisted_records = all_records.len();
+        }
+
+        // 持久化新增经验卡。
+        let all_cards = engine.cards();
+        if all_cards.len() > persisted_cards {
+            for card in &all_cards[persisted_cards..] {
+                let _ = state.cards.add(card);
+            }
+            persisted_cards = all_cards.len();
+        }
+
+        let summary = engine.summary();
+        let recent: Vec<TradeRecord> = engine
+            .records()
+            .iter()
+            .rev()
+            .take(10)
+            .cloned()
+            .collect();
+        let mut st = status.lock().unwrap();
+        st.last_bar_time = engine.last_bar_time();
+        st.last_price = engine.last_close();
+        st.position_open = engine.has_position();
+        st.signals = engine.signals_count();
+        st.closed = summary.closed;
+        st.total_net_r = summary.total_net_r;
+        st.recent_records = recent;
+        st.error = None;
+        st.updated_at = now;
+    }
+
+    let mut st = status.lock().unwrap();
+    st.running = false;
+    st.updated_at = now_secs();
+}

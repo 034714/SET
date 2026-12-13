@@ -3,9 +3,10 @@
 本目录是 Self-Evolving Trader 的 **Rust 全量重写**工作区。Python 版（仓库根目录的 `sim/`、`web/`、`microstructure/`）保留为**行为基准与参考实现**，在 Rust 各模块通过一致性测试前不删除。
 
 > 状态：核心地基 + 模拟撮合/风控/规则/标签/LLM 客户端 + 可替换策略源（EMA/AI 决策映射）
-> + 回测自动沉淀经验卡 + 本地 Web 控制台已完成，75 个单测通过；
+> + 回测自动沉淀经验卡 + 本地 Web 控制台 + 多交易所公共行情（币安/Bybit/OKX）
+> + 实时模拟盘轮询会话已完成，84 个单测通过；
 > Tauri 2 桌面壳已搭骨架（`--features desktop`，Windows CI 打包 NSIS/MSI）；
-> 实时行情驱动的模拟盘、交易所私有下单仍在迁移中。
+> 交易所私有下单、LLM 逐根实时决策仍在迁移中。
 
 ## 快速开始（Windows 单 exe）
 
@@ -16,8 +17,13 @@
 SET.exe serve                 # 启动控制台并自动打开浏览器（默认 127.0.0.1:8777）
 SET.exe serve --port 9000 --no-open
 SET.exe backtest data.csv     # EMA 基线策略逐根回测，打印胜率/净R/最近交易
+SET.exe fetch bybit BTC/USDT 15m 20   # 拉取 Bybit 公共行情（binance/okx 同理）
 SET.exe data inspect sample.csv
 ```
+
+控制台「实时模拟」页可选币安/Bybit/OKX、交易对与周期，启动后每 10 秒轮询，
+仅对**已收盘** K 线逐根推进纸面成交（首次用约 200 根预热指标），
+平仓并入交易日志并自动沉淀经验卡；停止时保留持仓、不自动平仓。
 
 控制台「交易总览」可直接填写 CSV 路径运行回测，结果会并入交易日志并自动沉淀经验卡；
 也可点「AI 分析当前数据」调用 OpenAI 兼容模型（需 `AI_API_KEY`），返回完整价位，

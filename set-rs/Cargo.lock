@@ -2877,6 +2877,7 @@ dependencies = [
  "set-core",
  "set-data",
  "set-engine",
+ "set-exchange",
  "set-web",
  "tokio",
 ]
@@ -2954,6 +2955,7 @@ dependencies = [
  "set-data",
  "set-decision",
  "set-engine",
+ "set-exchange",
  "tokio",
 ]
 

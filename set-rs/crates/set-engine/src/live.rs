@@ -1,0 +1,409 @@
+//! 状态化、可逐根喂入的实时模拟引擎。
+//!
+//! 与一次性批量跑完整段 K 线的 [`crate::BacktestRunner`] 不同，[`LiveEngine`]
+//! 保留券商、持仓、挂单、成交、交易日志与经验卡状态，调用方每收到一根**已收盘**
+//! K 线就喂入：
+//! 1. 上一根收盘产生的信号在本根开盘提交（避免未来函数）；
+//! 2. 推进本根撮合（挂单成交、止盈/止损/超时）；
+//! 3. 本根收盘后可调用 [`LiveEngine::generate_signal`] 产生下一根待成交信号。
+//!
+//! 批量回测只是“连续喂入 + 末尾强平”的特例，因此两者共用同一套逐根逻辑，
+//! 保证实时与回测口径一致。
+
+use std::collections::{HashMap, HashSet};
+
+use set_broker::{
+    enforce_levels, ExitRecord, ExitReason, Order, OrderKind, PaperBroker, Side, TradeJournal,
+};
+use set_core::model::Bar;
+use set_decision::ExperienceCard;
+
+use crate::strategy::{Strategy, StrategySignal};
+use crate::EngineConfig;
+
+/// 一次逐根推进的结果（便于调用方打印/落库）。
+#[derive(Debug, Clone, Default)]
+pub struct LiveStep {
+    /// 本根发生的平仓事件（止损/止盈/超时）。
+    pub exits: Vec<ExitRecord>,
+    /// 本根收盘新产生、等待下一根开盘成交的信号。
+    pub signal: Option<StrategySignal>,
+    /// 本根处理后是否仍有持仓。
+    pub position_open: bool,
+}
+
+/// 实时/增量模拟引擎。
+pub struct LiveEngine {
+    cfg: EngineConfig,
+    strategy: Box<dyn Strategy + Send>,
+    bars: Vec<Bar>,
+    broker: PaperBroker,
+    journal: TradeJournal,
+    cards: Vec<ExperienceCard>,
+    orders: HashMap<u64, Order>,
+    opened: HashSet<u64>,
+    seen_fills: usize,
+    open_id: Option<u64>,
+    entry_bar: Option<usize>,
+    pending: Option<StrategySignal>,
+    signals: usize,
+}
+
+impl LiveEngine {
+    pub fn new(cfg: EngineConfig, strategy: Box<dyn Strategy + Send>) -> Self {
+        let broker = PaperBroker::new(cfg.costs);
+        Self {
+            cfg,
+            strategy,
+            bars: Vec::new(),
+            broker,
+            journal: TradeJournal::new(),
+            cards: Vec::new(),
+            orders: HashMap::new(),
+            opened: HashSet::new(),
+            seen_fills: 0,
+            open_id: None,
+            entry_bar: None,
+            pending: None,
+            signals: 0,
+        }
+    }
+
+    /// 已喂入的 K 线数。
+    pub fn bar_count(&self) -> usize {
+        self.bars.len()
+    }
+
+    /// 最近一根 K 线的时间（秒），无数据时为 None。
+    pub fn last_bar_time(&self) -> Option<i64> {
+        self.bars.last().map(|b| b.time)
+    }
+
+    /// 最近一根 K 线收盘价。
+    pub fn last_close(&self) -> Option<f64> {
+        self.bars.last().map(|b| b.close)
+    }
+
+    /// 仅灌入历史 K 线用于指标预热，不产生成交/信号（实盘启动时避免把历史当新交易）。
+    pub fn warmup_history(&mut self, bars: &[Bar]) {
+        self.bars.extend(bars.iter().cloned());
+        self.strategy.prepare(&self.bars);
+    }
+
+    pub fn has_position(&self) -> bool {
+        self.broker.has_position()
+    }
+
+    pub fn signals_count(&self) -> usize {
+        self.signals
+    }
+
+    pub fn records(&self) -> &[set_broker::TradeRecord] {
+        self.journal.records()
+    }
+
+    /// 交易汇总（平仓数、胜率、累计净 R）。
+    pub fn summary(&self) -> set_broker::JournalSummary {
+        self.journal.summary()
+    }
+
+    pub fn cards(&self) -> &[ExperienceCard] {
+        &self.cards
+    }
+
+    /// 累计已平仓笔数。
+    pub fn closed_count(&self) -> usize {
+        self.journal.summary().closed
+    }
+
+    /// 喂入一根 K 线并推进撮合；返回本根的平仓事件。
+    ///
+    /// 调用方应只喂入**已收盘**的 K 线（未收盘的当前根会导致用未来数据成交）。
+    pub fn process_bar(&mut self, bar: Bar) -> Vec<ExitRecord> {
+        self.bars.push(bar);
+        let i = self.bars.len() - 1;
+        let mut exited = Vec::new();
+
+        // 1) 上一根收盘产生的信号，在本根开盘提交。
+        if let Some(sig) = self.pending.take() {
+            if self.broker.position.is_none() && self.broker.pending.is_empty() {
+                let entry = sig.entry.unwrap_or(self.bars[i].open);
+                let derived: Option<(f64, f64, f64, f64)> = if sig.has_full_levels() {
+                    Some((sig.sl.unwrap(), sig.tp1.unwrap(), sig.tp2.unwrap(), sig.atr))
+                } else if sig.atr > 0.0 {
+                    let risk = self.cfg.atr_sl_mult * sig.atr;
+                    let (sl, tp1, tp2) = match sig.side {
+                        Side::Long => (
+                            entry - risk,
+                            entry + self.cfg.rr * risk,
+                            entry + self.cfg.tp2_r_mult * risk,
+                        ),
+                        Side::Short => (
+                            entry + risk,
+                            entry - self.cfg.rr * risk,
+                            entry - self.cfg.tp2_r_mult * risk,
+                        ),
+                    };
+                    Some((sl, tp1, tp2, sig.atr))
+                } else {
+                    None
+                };
+
+                if let Some((raw_sl, raw_tp1, raw_tp2, atr_value)) = derived {
+                    let (sl, tp1, tp2) = if atr_value > 0.0 {
+                        match enforce_levels(
+                            sig.side,
+                            entry,
+                            raw_sl,
+                            raw_tp1,
+                            raw_tp2,
+                            atr_value,
+                            &self.cfg.policy,
+                        ) {
+                            Ok(e) => (e.sl, e.tp1, e.tp2),
+                            Err(_) => (raw_sl, raw_tp1, raw_tp2),
+                        }
+                    } else {
+                        (raw_sl, raw_tp1, raw_tp2)
+                    };
+                    let order = Order::new(
+                        0,
+                        self.cfg.symbol.clone(),
+                        sig.side,
+                        OrderKind::Limit,
+                        self.cfg.qty,
+                        Some(entry),
+                        Some(sl),
+                        Some(tp1),
+                        Some(tp2),
+                        self.bars[i].time,
+                    );
+                    let id = self.broker.submit(order.clone());
+                    self.orders.insert(id, order);
+                }
+            }
+        }
+
+        // 2) 推进本根撮合。
+        self.broker.on_bar(&self.bars[i]);
+
+        // 3) 处理新增成交，建立交易记录。
+        for fill in &self.broker.fills[self.seen_fills..] {
+            if !self.opened.contains(&fill.order_id) {
+                self.opened.insert(fill.order_id);
+                if let Some(order) = self.orders.get(&fill.order_id) {
+                    let rec = set_broker::TradeRecord::open(
+                        fill.order_id,
+                        order.symbol.clone(),
+                        order.side,
+                        fill.price,
+                        order.sl.unwrap_or(fill.price),
+                        order.tp1.unwrap_or(fill.price),
+                        order.tp2.unwrap_or(fill.price),
+                        order.qty,
+                        fill.time,
+                    );
+                    self.journal.open(rec);
+                    self.open_id = Some(fill.order_id);
+                    self.entry_bar = Some(i);
+                }
+            }
+        }
+        self.seen_fills = self.broker.fills.len();
+
+        // 4) 处理止盈/止损平仓事件。
+        while let Some(ex) = self.broker.exits.pop() {
+            if let Some(id) = self.open_id {
+                if id == ex.order_id {
+                    exited.push(ex.clone());
+                    super::close_and_card(
+                        &mut self.journal,
+                        &mut self.cards,
+                        id,
+                        ex.price,
+                        ex.time,
+                        ex.reason.as_str(),
+                        ex.net_r,
+                        &self.cfg.cycle,
+                        &self.cfg.strategy_name,
+                    );
+                    self.open_id = None;
+                    self.entry_bar = None;
+                }
+            }
+        }
+
+        // 5) 超时强平（按当根收盘）。
+        if self.broker.has_position() {
+            if let Some(eb) = self.entry_bar {
+                if i - eb >= self.cfg.max_hold_bars {
+                    self.broker
+                        .force_close(self.bars[i].close, self.bars[i].time);
+                    while let Some(ex) = self.broker.exits.pop() {
+                        if let Some(id) = self.open_id {
+                            if id == ex.order_id {
+                                exited.push(ex.clone());
+                                super::close_and_card(
+                                    &mut self.journal,
+                                    &mut self.cards,
+                                    id,
+                                    ex.price,
+                                    ex.time,
+                                    ExitReason::Timeout.as_str(),
+                                    ex.net_r,
+                                    &self.cfg.cycle,
+                                    &self.cfg.strategy_name,
+                                );
+                                self.open_id = None;
+                                self.entry_bar = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        exited
+    }
+
+    /// 本根收盘后评估信号；若空仓且在预热期之后，返回并暂存待下一根成交的信号。
+    pub fn generate_signal(&mut self) -> Option<StrategySignal> {
+        let i = self.bars.len().checked_sub(1)?;
+        let warmup = self.strategy.warmup();
+        if i < warmup
+            || self.broker.position.is_some()
+            || !self.broker.pending.is_empty()
+        {
+            return None;
+        }
+        // 指标随新增 K 线重算（EMA/ATR 为确定性窗口计算，成本可忽略）。
+        self.strategy.prepare(&self.bars);
+        let sig = self.strategy.evaluate(&self.bars, i)?;
+        self.signals += 1;
+        self.pending = Some(sig.clone());
+        Some(sig)
+    }
+
+    /// 会话结束（或回测末尾）按最后收盘价强平剩余持仓。
+    pub fn finalize(&mut self) -> Vec<ExitRecord> {
+        let mut exited = Vec::new();
+        if self.broker.has_position() {
+            if let Some(last) = self.bars.last() {
+                self.broker.force_close(last.close, last.time);
+                while let Some(ex) = self.broker.exits.pop() {
+                    if let Some(id) = self.open_id {
+                        if id == ex.order_id {
+                            exited.push(ex.clone());
+                            super::close_and_card(
+                                &mut self.journal,
+                                &mut self.cards,
+                                id,
+                                ex.price,
+                                ex.time,
+                                ex.reason.as_str(),
+                                ex.net_r,
+                                &self.cfg.cycle,
+                                &self.cfg.strategy_name,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        exited
+    }
+
+    /// 一次性喂入多根 K 线（回测/批量回放用），信号在每根收盘产生、下根成交。
+    pub fn feed(&mut self, bars: &[Bar]) {
+        let n = bars.len();
+        for (idx, bar) in bars.iter().enumerate() {
+            self.process_bar(bar.clone());
+            if idx + 1 < n {
+                self.generate_signal();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BacktestRunner, EmaStrategy};
+
+    fn synth() -> Vec<Bar> {
+        let mut bars = Vec::new();
+        let mut price = 100.0;
+        let seq = [
+            -1.0, -0.8, -0.6, -0.4, -0.2, 0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.0, 0.8,
+            0.5, 0.2, -0.1, -0.3, -0.5, -0.7, -0.9, -1.0, -0.8, -0.5, -0.2, 0.1,
+            0.4, 0.7, 1.0, 1.2, 1.1,
+        ];
+        for (i, d) in seq.iter().enumerate() {
+            let open: f64 = price;
+            let close: f64 = price + d;
+            let high = open.max(close) + 0.1;
+            let low = open.min(close) - 0.1;
+            bars.push(Bar {
+                time: 1_700_000_000 + (i as i64) * 900,
+                open,
+                high,
+                low,
+                close,
+                volume: 100.0,
+            });
+            price = close;
+        }
+        bars
+    }
+
+    #[test]
+    fn incremental_feed_matches_batch() {
+        let bars = synth();
+
+        let mut batch = BacktestRunner::new(EngineConfig::default());
+        let br = batch.run(&bars);
+
+        let mut live = LiveEngine::new(
+            EngineConfig::default(),
+            Box::new(EmaStrategy::new(9, 21, 14)),
+        );
+        for (i, b) in bars.iter().enumerate() {
+            live.process_bar(b.clone());
+            if i + 1 < bars.len() {
+                live.generate_signal();
+            }
+        }
+        live.finalize();
+
+        assert_eq!(live.bar_count(), bars.len());
+        assert_eq!(live.signals_count(), br.signals);
+        assert_eq!(live.closed_count(), br.closed);
+        assert!((live.summary().total_net_r - br.total_net_r).abs() < 1e-9);
+        assert_eq!(live.cards().len(), br.cards.len());
+        for (a, b) in live.records().iter().zip(br.records.iter()) {
+            assert_eq!(a.order_id, b.order_id);
+            assert!((a.net_r.unwrap_or(0.0) - b.net_r.unwrap_or(0.0)).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn process_bar_returns_exits_and_keeps_state() {
+        let bars = synth();
+        let mut live = LiveEngine::new(
+            EngineConfig::default(),
+            Box::new(EmaStrategy::new(9, 21, 14)),
+        );
+        let mut total_exits = 0;
+        for (i, b) in bars.iter().enumerate() {
+            let exits = live.process_bar(b.clone());
+            total_exits += exits.len();
+            if i + 1 < bars.len() {
+                live.generate_signal();
+            }
+        }
+        let final_exits = live.finalize();
+        total_exits += final_exits.len();
+        // 每笔平仓都有对应事件。
+        assert_eq!(total_exits, live.closed_count());
+    }
+}
