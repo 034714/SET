@@ -1,12 +1,23 @@
 """全局配置。改默认规则就改这里。"""
+import os
 from pathlib import Path
+
+# 可选：自动加载项目根目录 .env（不覆盖已存在的环境变量）。
+# 未安装 python-dotenv 时静默跳过，仍可通过系统环境变量配置。
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+except ImportError:
+    pass
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# 数据路径
-M15_PATH = Path(r"D:\MT5_K线数据\XAUUSD_M15.parquet")
-H1_PATH = Path(r"D:\MT5_K线数据\XAUUSD_H1.parquet")
-TICK_DIR = Path(r"D:\MT5_tick数据\tickmonths")
+# 数据路径：可用环境变量覆盖，便于非 Windows 环境/容器/多数据集使用。
+# 不设置时保持原 Windows 默认路径（仅在文件存在时才会被读取）。
+M15_PATH = Path(os.environ.get("SET_M15_PATH", r"D:\MT5_K线数据\XAUUSD_M15.parquet"))
+H1_PATH = Path(os.environ.get("SET_H1_PATH", r"D:\MT5_K线数据\XAUUSD_H1.parquet"))
+TICK_DIR = Path(os.environ.get("SET_TICK_DIR", r"D:\MT5_tick数据\tickmonths"))
 TICK_PRICE_SCALE = 100.0        # tick 里的 bid_p/ask_p 要除以这个数
 
 # 产物路径

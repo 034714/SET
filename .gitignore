@@ -47,3 +47,19 @@ sim/report.py
 sim/labels_report.py
 sim/cards_stat.py
 sim/backtest_exit.py
+
+# 打包产物（PyInstaller / setuptools）
+build/
+dist/
+*.egg-info/
+
+# 测试/类型检查/覆盖率缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# IDE / 编辑器
+.idea/
+.vscode/
