@@ -285,6 +285,10 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
           <span id="riskStatus" style="font-size:12px;color:var(--muted)">风控加载中…</span>
           <button id="killBtn" onclick="toggleKill()" style="padding:4px 10px;border-radius:6px;border:1px solid #5a2b2b;background:#2a1414;color:#ff8a8a;cursor:pointer;font-size:12px">一键熔断</button>
         </div>
+        <div id="activeOrderBar" style="display:none;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;padding:8px 10px;border:1px solid #2f5d43;border-radius:8px;background:#12291d;font-size:12px">
+          <span id="activeOrderText" style="color:#7fe0a8"></span>
+          <button id="clearActiveBtn" style="padding:3px 8px;border-radius:6px;border:1px solid #2f5d43;background:transparent;color:#7fe0a8;cursor:pointer;font-size:11px">退出改单</button>
+        </div>
         <button class="primary" id="submitBtn" style="width:100%;margin-top:12px;padding:10px">提交模拟订单</button>
         <div class="mini" id="orderMsg"></div>
         <div class="sim-banner" id="modeBanner" style="margin-top:12px"></div>
@@ -295,7 +299,7 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
       </div>
       <!-- 委托 -->
       <div class="rpane" id="rp-orders">
-        <div class="empty">私有交易所委托/撤单需接入 API Key 与签名（Gate/火币库层已就绪，前端路由待开放）。<br>当前显示本地模拟订单。</div>
+        <div class="empty">本地模拟订单支持：点行或「改单」载入后，拖动图上止损/止盈线改单；「平仓」按出场价结算。<br>真实交易所委托/撤单仍需接入 API Key 加密存储与私有下单路由（Gate/火币签名库已就绪）。</div>
         <div id="openOrders"></div>
       </div>
       <!-- 成交 -->
@@ -367,6 +371,8 @@ const S={
   side:'long', lines:[], live:null, trades:[],
   feeRate:0.001, minNotional:10, oneClick:false,
   submitting:false, pendingCid:null,
+  // 当前选中、正在拖拽改止损/止盈的未平仓订单；null 表示表单是"新单草稿"。
+  activeOrderId:null,
 };
 const IV_SEC={'1m':60,'5m':300,'15m':900,'30m':1800,'1h':3600,'4h':14400,'1d':86400};
 const WATCH=['BTC/USDT','ETH/USDT','SOL/USDT','BNB/USDT','XRP/USDT','DOGE/USDT','ADA/USDT','LINK/USDT','LTC/USDT','TRX/USDT'];
@@ -379,13 +385,13 @@ function log(msg,type=''){
   el.appendChild(d); el.scrollTop=el.scrollHeight;
   while(el.childNodes.length>300) el.removeChild(el.firstChild);
 }
-function modal({title,body,okText='确认',cancelText='取消',onOk,hideCancel=false}){
+function modal({title,body,okText='确认',cancelText='取消',onOk,onCancel,hideCancel=false}){
   $('modalTitle').textContent=title; $('modalBody').innerHTML=body;
   $('modalOk').textContent=okText; $('modalCancel').style.display=hideCancel?'none':'';
   $('modalMask').classList.add('show');
   const close=()=>$('modalMask').classList.remove('show');
   $('modalOk').onclick=()=>{ if(onOk&&onOk()===false)return; close(); };
-  $('modalCancel').onclick=close;
+  $('modalCancel').onclick=()=>{ if(onCancel&&onCancel()===false)return; close(); };
 }
 $('modalMask').addEventListener('click',e=>{ if(e.target.id==='modalMask') $('modalMask').classList.remove('show'); });
 
@@ -621,9 +627,104 @@ $('chartStage').addEventListener('pointermove',e=>{
 $('chartStage').addEventListener('pointerup',()=>{
   if(!drag)return; const l=drag.line; drag=null; hideDragTip();
   updateEstimate();
+  // 已选中持仓：拖止损/止盈线 = 真实改单（写后端）；入场线对已成交仓位不可改。
+  if(S.activeOrderId!=null){
+    if(l.kind==='entry'){
+      log('已成交仓位的入场价不可拖动修改；可拖止损/止盈，或平仓后重新下单。','warn');
+      const t=S.trades.find(x=>x.order_id===S.activeOrderId);
+      if(t) syncFormFromRecord(t);
+      buildLines();
+      return;
+    }
+    if(['sl','tp1','tp2'].includes(l.kind)){ commitDragAmend(l); return; }
+  }
   if(S.oneClick){ log(`一键改价 ${l.label}→${fmtPrice(l.price)}（本地模拟，未发送交易所）`,'warn'); return; }
   confirmOrder('改价确认（本地模拟）',true);
 });
+/* 拖拽止损/止盈后调用后端改单；取消或失败时把表单还原为服务端现值。 */
+function commitDragAmend(l){
+  const field={sl:'sl',tp1:'tp1',tp2:'tp2'}[l.kind];
+  const price=roundTick(l.price);
+  const rec0=S.trades.find(x=>x.order_id===S.activeOrderId);
+  const revert=()=>{ if(rec0){ syncFormFromRecord(rec0); buildLines(); } };
+  const run=async()=>{
+    try{
+      const d=await api(`/api/trades/${S.activeOrderId}/amend`,{method:'POST',body:JSON.stringify({[field]:price})});
+      log(`订单 #${S.activeOrderId} ${l.label}已更新为 ${fmtPrice(price)}`,'ok');
+      if(d.record) syncFormFromRecord(d.record);
+      await loadTrades(); loadRisk();
+    }catch(e){
+      log('改单失败：'+e.message,'err');
+      $('orderMsg').innerHTML=`<span style="color:var(--red)">${e.message}</span>`;
+      revert();
+    }
+  };
+  if(S.oneClick){ run(); return; }
+  modal({title:`确认修改 ${l.label}`,
+    body:`<div class="confirm-grid">
+      <div class="k">订单</div><div>#${S.activeOrderId}</div>
+      <div class="k">${l.label}</div><div>${fmtPrice(price)}</div>
+      <div class="k">说明</div><div>仅修改本地模拟持仓的止损/止盈；入场价与数量不变。</div></div>`,
+    okText:'确认改单', onOk:run, onCancel:revert});
+}
+/* 把一笔未平仓订单载入下单表单并设为"改单目标"。 */
+function syncFormFromRecord(t){
+  $('price').value=t.entry;
+  $('sl').value=t.sl>0?t.sl:'';
+  $('tp1').value=t.tp1>0?t.tp1:'';
+  $('tp2').value=t.tp2>0?t.tp2:'';
+  $('qty').value=t.qty;
+  S.side=t.side;
+  const seg=document.querySelector(`.seg button[data-side="${t.side==='long'?'long':'short'}"]`);
+  if(seg) seg.click();
+}
+function selectOrder(id){
+  const t=S.trades.find(x=>x.order_id===id);
+  if(!t||t.closed_time) return;
+  S.activeOrderId=id;
+  syncFormFromRecord(t);
+  buildLines(); updateActiveBar();
+  document.querySelector('.rtabs button[data-rt="order"]').click();
+  log(`已选中订单 #${id}：可直接拖动图上止损/止盈线改单，或点「平仓」。`,'ok');
+}
+function updateActiveBar(){
+  const bar=$('activeOrderBar');
+  if(S.activeOrderId==null){ bar.style.display='none'; return; }
+  const t=S.trades.find(x=>x.order_id===S.activeOrderId);
+  bar.style.display='flex';
+  $('activeOrderText').textContent=`正在改单 #${S.activeOrderId}${t?` · ${t.side==='long'?'多':'空'} @${fmtPrice(t.entry)}`:''}（仅止损/止盈可拖改，入场价不可改）`;
+}
+function clearActive(){ S.activeOrderId=null; updateActiveBar(); }
+/* 手动平仓（本地模拟）：出场价留空时取实时模拟最新价。 */
+function closeOrder(id){
+  const t=S.trades.find(x=>x.order_id===id);
+  if(!t) return;
+  modal({title:`平仓订单 #${id}`,
+    body:`<div class="confirm-grid">
+      <div class="k">方向/数量</div><div>${t.side==='long'?'多':'空'} ${fmtNum(t.qty,4)}</div>
+      <div class="k">入场</div><div>${fmtPrice(t.entry)}</div>
+      <div class="k">止损</div><div>${fmtPrice(t.sl)}</div></div>
+      <label style="display:block;margin-top:10px">出场价（留空则取实时模拟最新价）</label>
+      <input id="closeExit" type="number" step="any" placeholder="留空使用最新价">`,
+    okText:'确认平仓',
+    onOk:()=>{
+      const raw=$('closeExit').value.trim();
+      const body={};
+      if(raw) body.exit_price=parseFloat(raw);
+      (async()=>{
+        try{
+          const d=await api(`/api/trades/${id}/close`,{method:'POST',body:JSON.stringify(body)});
+          const r=d.record||{};
+          log(`订单 #${id} 已平仓 @${fmtPrice(r.exit_price)}，净R ${r.net_r==null?'—':fmtR(r.net_r)}`,'ok');
+          if(S.activeOrderId===id){ S.activeOrderId=null; updateActiveBar(); }
+          await loadTrades(); loadRisk(); loadLive();
+        }catch(e){
+          log('平仓失败：'+e.message,'err');
+          $('orderMsg').innerHTML=`<span style="color:var(--red)">${e.message}</span>`;
+        }
+      })();
+    }});
+}
 function showDragTip(cx,cy){ const tip=$('dragTip'); tip.style.display='block';
   const qty=parseFloat($('qty').value)||0; const price=drag.line.price; const fee=qty*price*S.feeRate;
   const entry=parseFloat($('price').value)||price; const sl=parseFloat($('sl').value);
@@ -711,6 +812,7 @@ async function submitOrder(){
       log(`模拟订单已记录 #${d.record?.order_id} ${S.symbol} ${S.side} @${fmtPrice(body.entry)}`,'ok');
       (d.warnings||[]).forEach(w=>log('规则提示：'+w,'warn'));
       $('orderMsg').innerHTML='<span style="color:var(--green)">已记录到本地交易日志</span>';
+      if(d.record&&d.record.order_id!=null){ S.activeOrderId=d.record.order_id; updateActiveBar(); }
       loadTrades();
     }
   }catch(e){ log('下单失败：'+e.message,'err'); $('orderMsg').innerHTML=`<span style="color:var(--red)">${e.message}</span>`; }
@@ -722,6 +824,12 @@ $('submitBtn').addEventListener('click',()=>{
 });
 $('oneClick').addEventListener('change',e=>{ S.oneClick=e.target.checked;
   log(S.oneClick?'已开启一键下单（仍为本地模拟，不会真实发单）':'已关闭一键下单，改价/下单需确认'); });
+$('clearActiveBtn').addEventListener('click',()=>{ clearActive(); log('已退出改单模式，表单恢复为新单草稿。'); });
+document.querySelectorAll('#sideSeg button').forEach(b=>b.addEventListener('click',()=>{
+  S.side=b.dataset.side;
+  document.querySelectorAll('#sideSeg button').forEach(x=>x.classList.toggle('active',x===b));
+  buildLines();
+}));
 
 /* ---------- 行情加载 ---------- */
 async function loadBars(){
@@ -764,7 +872,7 @@ function renderWatch(filter=''){
 $('watchSearch').addEventListener('input',e=>renderWatch(e.target.value));
 $('exSel').addEventListener('change',e=>{S.exchange=e.target.value;switchSymbol();});
 $('symInput').addEventListener('change',e=>{S.symbol=e.target.value.trim().toUpperCase();switchSymbol();});
-function switchSymbol(){ loadDrawings(); renderWatch($('watchSearch').value); loadBars(); }
+function switchSymbol(){ clearActive(); loadDrawings(); renderWatch($('watchSearch').value); loadBars(); }
 document.querySelectorAll('#intervalGrp button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#intervalGrp button').forEach(x=>x.classList.remove('active'));
   b.classList.add('active'); S.interval=b.dataset.iv; loadBars();
@@ -879,8 +987,22 @@ function renderPositions(){
 async function loadTrades(){
   try{ const d=await api('/api/trades'); S.trades=d.trades||[];
     const open=S.trades.filter(t=>!t.closed_time);
-    $('openOrders').innerHTML=open.length?`<table><thead><tr><th>#</th><th>方向</th><th>入场</th><th>数量</th></tr></thead><tbody>`+
-      open.slice().reverse().map(t=>`<tr><td>${t.order_id}</td><td class="${t.side==='long'?'pos':'neg'}">${t.side==='long'?'多':'空'}</td><td>${fmtPrice(t.entry)}</td><td>${fmtNum(t.qty,4)}</td></tr>`).join('')+
+    // 若当前选中的订单已被平仓（如实时引擎/手动平仓），退出改单态。
+    if(S.activeOrderId!=null && !open.some(t=>t.order_id===S.activeOrderId)){
+      S.activeOrderId=null;
+    }
+    updateActiveBar();
+    $('openOrders').innerHTML=open.length?`<table><thead><tr><th>#</th><th>方向</th><th>入场</th><th>SL/TP1</th><th>数量</th><th>操作</th></tr></thead><tbody>`+
+      open.slice().reverse().map(t=>`<tr style="cursor:pointer" onclick="selectOrder(${t.order_id})">
+        <td>${t.order_id}</td>
+        <td class="${t.side==='long'?'pos':'neg'}">${t.side==='long'?'多':'空'}</td>
+        <td>${fmtPrice(t.entry)}</td>
+        <td>${fmtPrice(t.sl)} / ${fmtPrice(t.tp1)}</td>
+        <td>${fmtNum(t.qty,4)}</td>
+        <td onclick="event.stopPropagation()" style="white-space:nowrap">
+          <button class="small" onclick="selectOrder(${t.order_id})">改单</button>
+          <button class="small" style="color:#ff8a8a;border-color:#5a2b2b" onclick="closeOrder(${t.order_id})">平仓</button>
+        </td></tr>`).join('')+
       '</tbody></table>':'<div class="empty">无未平仓本地订单。</div>';
     $('fillsBody').innerHTML=S.trades.slice().reverse().slice(0,50).map(t=>`<tr>
       <td>${t.order_id}</td><td>${esc(t.symbol)}</td>

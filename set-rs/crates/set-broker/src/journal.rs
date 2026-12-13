@@ -70,6 +70,25 @@ impl TradeRecord {
     }
 }
 
+/// 改单失败原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AmendError {
+    /// 找不到该订单。
+    NotFound,
+    /// 订单已平仓，不能再改止损/止盈。
+    AlreadyClosed,
+    /// 价格为负。
+    InvalidPrice,
+}
+
+/// 手动平仓失败原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseError {
+    NotFound,
+    AlreadyClosed,
+    InvalidPrice,
+}
+
 /// 日志汇总。
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct JournalSummary {
@@ -141,6 +160,93 @@ impl TradeJournal {
             return true;
         }
         false
+    }
+
+    /// 修改一笔未平仓交易的止损/止盈价（仅更新传入的字段；传 `0.0` 表示清除该价位）。
+    ///
+    /// 不允许改入场价与数量：已成交仓位的入场价是既成事实，改动会扭曲风险与盈亏口径；
+    /// 如需调整入场/数量，应先平仓再重新下单。
+    pub fn amend_levels(
+        &mut self,
+        order_id: u64,
+        sl: Option<f64>,
+        tp1: Option<f64>,
+        tp2: Option<f64>,
+    ) -> Result<&TradeRecord, AmendError> {
+        let r = self
+            .records
+            .iter_mut()
+            .find(|r| r.order_id == order_id)
+            .ok_or(AmendError::NotFound)?;
+        if r.is_closed() {
+            return Err(AmendError::AlreadyClosed);
+        }
+        if let Some(v) = sl {
+            if v < 0.0 {
+                return Err(AmendError::InvalidPrice);
+            }
+            r.sl = v;
+        }
+        if let Some(v) = tp1 {
+            if v < 0.0 {
+                return Err(AmendError::InvalidPrice);
+            }
+            r.tp1 = v;
+        }
+        if let Some(v) = tp2 {
+            if v < 0.0 {
+                return Err(AmendError::InvalidPrice);
+            }
+            r.tp2 = v;
+        }
+        Ok(r)
+    }
+
+    /// 手动市价平仓：按出场价与初始风险（`|entry-sl|`）计算净 R。
+    ///
+    /// 未设止损（sl=0）时无法还原每单位风险，`net_r` 记为 `None`（仍记录出场价与结果）。
+    /// 这里不额外扣手续费（手动单未记录费率）；与实时引擎的成本口径差异在界面注明。
+    pub fn close_manual(
+        &mut self,
+        order_id: u64,
+        exit_price: f64,
+        time: i64,
+        outcome: impl Into<String>,
+    ) -> Result<&TradeRecord, CloseError> {
+        if !(exit_price > 0.0) {
+            return Err(CloseError::InvalidPrice);
+        }
+        let net_r = {
+            let r = self
+                .records
+                .iter()
+                .find(|r| r.order_id == order_id)
+                .ok_or(CloseError::NotFound)?;
+            if r.is_closed() {
+                return Err(CloseError::AlreadyClosed);
+            }
+            // sl<=0 表示未设止损，无法还原每单位风险，净 R 留空。
+            if r.sl <= 0.0 {
+                None
+            } else {
+                let risk = (r.entry - r.sl).abs();
+                if risk <= 0.0 {
+                    None
+                } else {
+                    Some(r.side.sign() * (exit_price - r.entry) / risk)
+                }
+            }
+        };
+        let r = self
+            .records
+            .iter_mut()
+            .find(|r| r.order_id == order_id)
+            .unwrap();
+        r.exit_price = Some(exit_price);
+        r.closed_time = Some(time);
+        r.outcome = Some(outcome.into());
+        r.net_r = net_r;
+        Ok(r)
     }
 
     /// 计算已平仓交易的绩效：平均盈亏、盈亏比、最大回撤与权益曲线。
@@ -288,6 +394,69 @@ mod tests {
         assert_eq!(r.exit_price, Some(105.));
         assert_eq!(r.outcome.as_deref(), Some("止盈"));
         assert_eq!(r.net_r, Some(1.0));
+    }
+
+    #[test]
+    fn amend_open_levels_and_reject_closed() {
+        let mut j = TradeJournal::new();
+        j.open(rec(1));
+        // 只改 SL/TP1，TP2 保持；0 表示清除。
+        let r = j.amend_levels(1, Some(96.), Some(106.), None).unwrap();
+        assert_eq!(r.sl, 96.);
+        assert_eq!(r.tp1, 106.);
+        assert_eq!(r.tp2, 110.);
+        // 清除 TP2。
+        j.amend_levels(1, None, None, Some(0.)).unwrap();
+        assert_eq!(j.records()[0].tp2, 0.);
+        // 负价非法。
+        assert_eq!(
+            j.amend_levels(1, Some(-1.), None, None).unwrap_err(),
+            AmendError::InvalidPrice
+        );
+        // 找不到。
+        assert_eq!(
+            j.amend_levels(99, None, None, None).unwrap_err(),
+            AmendError::NotFound
+        );
+        // 已平仓不能改。
+        j.close(1, 105., 2000, "止盈", 1.0);
+        assert_eq!(
+            j.amend_levels(1, Some(97.), None, None).unwrap_err(),
+            AmendError::AlreadyClosed
+        );
+    }
+
+    #[test]
+    fn manual_close_computes_r_and_handles_no_stop() {
+        let mut j = TradeJournal::new();
+        j.open(rec(1)); // long entry=100 sl=95 risk=5
+        let r = j.close_manual(1, 110., 2000, "手动平仓").unwrap();
+        assert_eq!(r.exit_price, Some(110.));
+        // (110-100)/5 = +2R
+        assert_eq!(r.net_r, Some(2.0));
+        assert_eq!(r.outcome.as_deref(), Some("手动平仓"));
+        // 重复平仓拒绝。
+        assert_eq!(
+            j.close_manual(1, 111., 2001, "x").unwrap_err(),
+            CloseError::AlreadyClosed
+        );
+        // 无止损：net_r=None，但仍可平仓。
+        let mut j2 = TradeJournal::new();
+        let mut no_sl = rec(2);
+        no_sl.sl = 0.;
+        j2.open(no_sl);
+        let r2 = j2.close_manual(2, 101., 2000, "手动平仓").unwrap();
+        assert_eq!(r2.net_r, None);
+        // 非法价格。
+        assert_eq!(
+            j2.close_manual(2, 0., 2000, "x").unwrap_err(),
+            CloseError::InvalidPrice
+        );
+        // 找不到。
+        assert_eq!(
+            j2.close_manual(99, 101., 2000, "x").unwrap_err(),
+            CloseError::NotFound
+        );
     }
 
     #[test]

@@ -198,9 +198,45 @@ def main():
         })
         assert code == 200, "恢复风控失败"
         ok_order = dict(order, client_order_id=f"smoke-resume-{int(time.time()*1000)}")
-        code, _ = req("POST", "/api/orders/manual", ok_order)
+        code, raw = req("POST", "/api/orders/manual", ok_order)
         assert code == 200, f"解除风控后应可下单，实际 {code}"
+        oid2 = json.loads(raw)["record"]["order_id"]
         print("[ok] 解除熔断/限额后恢复下单")
+
+        # ---- 改单：拖拽止损/止盈的后端落点 ----
+        code, raw = req("POST", f"/api/trades/{oid}/amend",
+                        {"sl": 59500.0, "tp1": 62000.0})
+        assert code == 200, f"改单失败 code={code} {raw[:200]}"
+        rec = json.loads(raw)["record"]
+        assert rec["sl"] == 59500.0 and rec["tp1"] == 62000.0, "改单未生效"
+        print("[ok] 改止损/止盈生效（amend）")
+
+        code, _ = req("POST", f"/api/trades/{oid}/amend", {"sl": -1.0})
+        assert code == 400, f"负价改单应 400，实际 {code}"
+        code, _ = req("POST", "/api/trades/999999/amend", {"sl": 1.0})
+        assert code == 404, f"不存在订单改单应 404，实际 {code}"
+        print("[ok] 改单非法价格/不存在订单返回 400/404")
+
+        # ---- 手动平仓：净R 与重复平仓 ----
+        code, raw = req("POST", f"/api/trades/{oid}/close", {"exit_price": 61000.0})
+        assert code == 200, f"平仓失败 code={code} {raw[:200]}"
+        closed = json.loads(raw)["record"]
+        # sl 已改为 59500，风险=500；(61000-60000)/500 = +2R
+        assert closed["net_r"] is not None and abs(closed["net_r"] - 2.0) < 1e-9, \
+            f"平仓净R异常: {closed.get('net_r')}"
+        assert closed["closed_time"] is not None, "平仓时间未写入"
+        print("[ok] 手动平仓并按初始风险计算净R（+2R）")
+
+        code, _ = req("POST", f"/api/trades/{oid}/close", {"exit_price": 61100.0})
+        assert code == 409, f"重复平仓应 409，实际 {code}"
+        code, _ = req("POST", "/api/trades/999999/close", {"exit_price": 1.0})
+        assert code == 404, f"不存在订单平仓应 404，实际 {code}"
+        # 无出场价且实时模拟未运行 -> 400
+        code, _ = req("POST", f"/api/trades/{oid2}/close", {})
+        assert code == 400, f"缺出场价且无最新价应 400，实际 {code}"
+        # 显式价格平掉第二笔，避免残留
+        req("POST", f"/api/trades/{oid2}/close", {"exit_price": 60000.0})
+        print("[ok] 重复平仓 409 / 不存在 404 / 缺价 400")
 
     except AssertionError as e:
         failures.append(str(e))

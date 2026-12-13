@@ -22,8 +22,8 @@ use serde_json::{json, Value};
 use set_exchange::{ExchangeId, MarketData, MarketSource, Symbol};
 
 use set_broker::{
-    LiveConfirm, OrderKind, RiskError, RiskLimits, RiskManager, RulePolicy, Side, TradeJournal,
-    TradeRecord, TradingMode,
+    AmendError, CloseError, LiveConfirm, OrderKind, RiskError, RiskLimits, RiskManager, RulePolicy,
+    Side, TradeJournal, TradeRecord, TradingMode,
 };
 use set_data::{BarSource, CsvBarSource};
 use set_decision::{
@@ -1082,6 +1082,89 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
     }))
 }
 
+#[derive(Deserialize, Default)]
+struct AmendTradeReq {
+    /// 止损价；None 表示不修改，Some(0.0) 表示清除。
+    sl: Option<f64>,
+    tp1: Option<f64>,
+    tp2: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+struct CloseTradeReq {
+    /// 出场价；缺省时尝试取实时模拟最新价，仍无则报错。
+    exit_price: Option<f64>,
+    outcome: Option<String>,
+}
+
+/// 修改未平仓模拟订单的止损/止盈（拖拽改单的后端落点）。
+async fn amend_trade(
+    State(st): State<AppState>,
+    Path(id): Path<u64>,
+    Json(req): Json<AmendTradeReq>,
+) -> ApiResult {
+    let mut journal = st.journal.lock().unwrap();
+    match journal.amend_levels(id, req.sl, req.tp1, req.tp2) {
+        Ok(rec) => {
+            let rec = rec.clone();
+            drop(journal);
+            st.save_journal();
+            ok(json!({ "ok": true, "record": rec }))
+        }
+        Err(e) => Err(match e {
+            AmendError::NotFound => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "未找到该订单" })),
+            ),
+            AmendError::AlreadyClosed => (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "该订单已平仓，不能修改止损/止盈" })),
+            ),
+            AmendError::InvalidPrice => bad("止损/止盈价不能为负"),
+        }),
+    }
+}
+
+/// 手动平仓（本地模拟）：按出场价结算净 R；无止损时净 R 为空。
+async fn close_trade(
+    State(st): State<AppState>,
+    Path(id): Path<u64>,
+    Json(req): Json<CloseTradeReq>,
+) -> ApiResult {
+    let exit = match req.exit_price {
+        Some(p) if p > 0.0 => p,
+        _ => st.live.status().last_price.unwrap_or(0.0),
+    };
+    if !(exit > 0.0) {
+        return Err(bad("请提供 exit_price，或先启动实时模拟以取最新价"));
+    }
+    let outcome = req.outcome.unwrap_or_else(|| "手动平仓".to_string());
+    let mut journal = st.journal.lock().unwrap();
+    match journal.close_manual(id, exit, now_secs(), outcome) {
+        Ok(rec) => {
+            let rec = rec.clone();
+            drop(journal);
+            st.save_journal();
+            ok(json!({
+                "ok": true,
+                "record": rec,
+                "note": "已按出场价手动平仓；净R按初始止损风险还原，手动单未扣手续费。",
+            }))
+        }
+        Err(e) => Err(match e {
+            CloseError::NotFound => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "未找到该订单" })),
+            ),
+            CloseError::AlreadyClosed => (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "该订单已平仓" })),
+            ),
+            CloseError::InvalidPrice => bad("出场价必须为正数"),
+        }),
+    }
+}
+
 fn rand_suffix() -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -1118,6 +1201,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ai/history", get(ai_history))
         .route("/api/ai/history/clear", post(ai_history_clear))
         .route("/api/orders/manual", post(manual_order))
+        .route("/api/trades/{id}/amend", post(amend_trade))
+        .route("/api/trades/{id}/close", post(close_trade))
         .with_state(state)
 }
 
