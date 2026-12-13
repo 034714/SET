@@ -375,11 +375,53 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   本机明文存储，后续可接系统密钥环加密（见 `docs/AI_CONFIG.md`）。
 - 测试：新增 2 个持久化往返单测（共 113 通过）；冒烟脚本新增配置保存/脱敏/历史/
   参数校验/清空用例，全部通过；浏览器实测 AI 标签页与历史渲染。
-- 提交：`481ad26`（本地，未 push；推送目标仍待确认上游或个人 fork）。
+- 提交：`91436d3`（amend 后；本地，未 push；推送目标仍待确认上游或个人 fork）。
+
+### AI 结果一键填单 + CI 触发修复/发布工作流（2026-12-14，分支 feature/chart-advanced-ui）
+
+- AI 分析返回 `entry/sl/tp1/tp2/side` 时，结果区出现「填入下单表单」按钮；
+  点击后写入价格/止损/两档止盈、按多空切换分段并跳到下单页，同时派发
+  `input` 事件刷新名义价值/手续费/止损风险/盈亏比。**不会自动提交**，数量仍需
+  用户确认（本地模拟盘）。浏览器实测：0.1 张、价 2500.5、SL 2450、TP1 2580、
+  TP2 2650 → 名义 250.05 USDT、手续费 0.2501、风险 5.05、盈亏比 1.57。
+  截图：`docs/screenshots/terminal-ai-fill-order.png`。
+- 代码风格：仅对本轮改动的 `set-web` 执行 `cargo fmt`（lib.rs/live.rs 空白
+  规范化）；全工作区另有约 73 个历史文件未格式化，为避免巨型评审 diff 暂不
+  全量重排，也未把 `cargo fmt --check` 设为硬门禁（记为技术债）。
+- CI：`ci.yml`/`tauri.yml` 触发分支补 `feature/**`（此前当前分支不触发）；
+  新增非阻塞 `clippy` job（`continue-on-error`，仅报告 warning）。
+- 新增 `.github/workflows/release.yml`：推送 `v*` 标签时在 Windows/Linux 构建
+  `set-cli`，Windows 打包为 `SET.exe` 的 zip、Linux 打包 tar.gz，并用内置
+  `GITHUB_TOKEN` 创建 GitHub Release（无需在仓库配置任何密钥）。
+- 验证：`cargo test --workspace` 113 通过；`scripts/smoke.py` 全过；
+  `node --check` 终端脚本通过；三个 workflow YAML 解析通过。
 
 ## 6. 提交与 CI
 
-- 分支：`feat/rust-full-rewrite`（本地与远端同名）。
-- 推送：`git push origin feat/rust-full-rewrite`（使用具备 `repo`+`workflow`
-  权限的 token；不要把 token 写进 remote 或日志）。
-- 触发：push 到 `main`/`feat/**`、PR、手动 `workflow_dispatch`。
+- 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。
+- 远端现状（2026-12-14 fetch 核实）：`origin` = `https://github.com/034714/SET.git`；
+  `origin/main` = `cdb2834`（旧 Python 版，无 `set-rs/`、无 `.github/workflows/`）；
+  `origin/feat/rust-full-rewrite` = `dacaa91`（此前已推送的 Rust 进度，领先 main
+  28 个提交）。本地 `feature/chart-advanced-ui` 相对该远端分支**领先 4 个提交、
+  0 落后、可快进**（`3541ab1` 图表终端、`b74e05f` 文档、`91436d3` AI 持久化、
+  `4036c30` 填单/CI）；相对 `main` 共领先 32 个提交。远端暂无 `feature/**`。
+- 推送二选一（均为非强制、不改 `main`；凭据运行时注入，不写入 remote/文件/
+  日志/提交信息）：
+
+  ```bash
+  # 方案 A（推荐，延续既有远端分支，快进）：把本地 HEAD 推到 feat/rust-full-rewrite
+  git -c credential.helper='!f(){ echo username=x-access-token; echo "password=$GITHUB_TOKEN"; };f' \
+    push origin HEAD:feat/rust-full-rewrite
+
+  # 方案 B（保留独立功能分支并开 PR）：
+  git -c credential.helper='!f(){ echo username=x-access-token; echo "password=$GITHUB_TOKEN"; };f' \
+    push -u origin feature/chart-advanced-ui
+  ```
+
+  或先 `gh auth login` 再执行上述 `git push`。若对 `034714/SET` 无写权限，
+  则推到个人 fork 并提供 PR 链接。**不要直接 push/合并到 `main`**（默认分支
+  仍是旧 Python，且 Rust 重写体量很大，应先走 PR 评审）。
+- 触发：push 到 `main`/`feat/**`/`feature/**`、PR、手动 `workflow_dispatch`；
+  标签 `v*` 触发 Release 构建发布。
+- 安全：对话中曾明文出现的 GitHub token 建议在项目结束后撤销并轮换；
+  不要把 token 写进 remote URL、提交信息或仓库文件。

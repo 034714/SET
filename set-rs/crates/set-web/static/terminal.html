@@ -903,14 +903,18 @@ $('aiAnalyzeBtn').addEventListener('click',async()=>{
     const d=await api('/api/ai/analyze',{method:'POST',body:JSON.stringify({
       symbol:S.symbol,interval:S.interval,lookback:100,bars:S.bars})});
     const x=d.decision||{};
+    S.lastAi=x;
     const row=(k,v)=>v==null?'':`<div class="kv"><span class="k">${k}</span><span class="v">${fmtPrice(v)}</span></div>`;
+    const canFill = x.entry!=null;
     $('aiResult').style.display='block';
     $('aiResult').innerHTML=`
       <div class="kv"><span class="k">模型</span><span class="v">${esc(d.model||'')} · ${d.bars_used}根 · ${d.cards_used}张经验卡</span></div>
       <div class="kv"><span class="k">动作/方向</span><span class="v"><b>${esc(x.action||'—')}</b> ${esc(x.side||'')}</span></div>
       ${row('入场',x.entry)}${row('止损',x.sl)}${row('TP1',x.tp1)}${row('TP2',x.tp2)}
       <div style="margin-top:8px;font-size:12px;line-height:1.5;color:var(--txt)">${esc(x.reason||'')}</div>
+      ${canFill?`<button class="primary" id="aiFillBtn" style="width:100%;margin-top:10px;padding:9px">填入下单表单（数量需自行确认）</button>`:''}
       <div class="mini" style="margin-top:8px">仅为 AI 建议，不会自动下单；决策已存入记录。</div>`;
+    const fb=$('aiFillBtn'); if(fb) fb.addEventListener('click',fillOrderFromAi);
     log('AI 分析完成并已记录：'+(x.action||'—'),'ok');
     loadAiHistory();
   }catch(e){
@@ -918,6 +922,20 @@ $('aiAnalyzeBtn').addEventListener('click',async()=>{
     $('aiResult').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
   }finally{ btn.disabled=false; btn.textContent='用当前图表 K 线分析'; }
 });
+/* 把最近一次 AI 价位填入下单表单（不自动提交，数量由用户确认）。 */
+function fillOrderFromAi(){
+  const x=S.lastAi; if(!x||x.entry==null){ log('没有可填入的 AI 入场价','warn'); return; }
+  $('price').value=x.entry;
+  if(x.sl!=null) $('sl').value=x.sl;
+  if(x.tp1!=null) $('tp1').value=x.tp1;
+  if(x.tp2!=null) $('tp2').value=x.tp2;
+  ['price','sl','tp1','tp2'].forEach(id=>$(id).dispatchEvent(new Event('input',{bubbles:true})));
+  const side=(x.side||'').toLowerCase().includes('short')?'short':'long';
+  const seg=document.querySelector(`.seg button[data-side="${side}"]`);
+  if(seg) seg.click();
+  document.querySelector('.rtabs button[data-rt="order"]').click();
+  log('已填入 AI 建议价位，请核对数量/方向后再提交（仍为本地模拟）','ok');
+}
 async function loadAiHistory(){
   try{
     const d=await api('/api/ai/history?limit=50');

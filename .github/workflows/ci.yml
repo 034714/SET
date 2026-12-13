@@ -2,7 +2,7 @@ name: Rust CI & Windows Build
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [main, "feat/**", "feature/**"]
   pull_request:
   workflow_dispatch:
 
@@ -28,6 +28,24 @@ jobs:
       - name: Run tests
         working-directory: set-rs
         run: cargo test --workspace --verbose
+
+  clippy:
+    name: Clippy (advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: set-rs
+      - name: Run clippy (warnings only, non-blocking)
+        working-directory: set-rs
+        run: cargo clippy --workspace --all-targets
 
   build-windows:
     name: Build Windows exe

@@ -4,7 +4,7 @@ name: Tauri Desktop (Windows)
 # 因此本工作流失败不会影响主 CI（Rust 测试 / 浏览器版 exe）。
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [main, "feat/**", "feature/**"]
     paths:
       - "set-rs/crates/set-desktop/**"
       - "set-rs/crates/set-web/**"

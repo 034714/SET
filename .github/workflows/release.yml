@@ -1,0 +1,85 @@
+name: Release binaries
+
+# 仅在推送 v* 标签时发布。使用 GitHub 内置 GITHUB_TOKEN，无需在仓库中配置任何密钥。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Windows exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: set-rs
+      - name: Build release
+        working-directory: set-rs
+        run: cargo build --release -p set-cli
+      - name: Stage package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item set-rs/target/release/set-cli.exe dist/SET.exe
+          Copy-Item set-rs/README.md dist/README.txt
+          Compress-Archive -Path dist/* -DestinationPath SET-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SET-windows-x86_64
+          path: SET-windows-x86_64.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: set-rs
+      - name: Build release
+        working-directory: set-rs
+        run: cargo build --release -p set-cli
+      - name: Stage package
+        run: |
+          mkdir -p dist
+          cp set-rs/target/release/set-cli dist/set
+          cp set-rs/README.md dist/README.md
+          tar -czf SET-linux-x86_64.tar.gz -C dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SET-linux-x86_64
+          path: SET-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/SET-windows-x86_64/SET-windows-x86_64.zip
+            artifacts/SET-linux-x86_64/SET-linux-x86_64.tar.gz

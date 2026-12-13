@@ -87,7 +87,10 @@ fn ok(v: Value) -> ApiResult {
     Ok(Json(v))
 }
 fn bad(msg: impl Into<String>) -> (StatusCode, Json<Value>) {
-    (StatusCode::BAD_REQUEST, Json(json!({ "error": msg.into() })))
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": msg.into() })),
+    )
 }
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -242,7 +245,11 @@ impl AppState {
         }
         let _ = std::fs::create_dir_all(&self.data_dir);
         let path = self.data_dir.join("ai_decisions.jsonl");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
             use std::io::Write;
             if let Ok(line) = serde_json::to_string(&rec) {
                 let _ = writeln!(f, "{line}");
@@ -328,20 +335,17 @@ async fn market_klines(Query(q): Query<KlinesQ>) -> ApiResult {
     let interval = q.interval.as_deref().unwrap_or("15m");
     let limit = q.limit.unwrap_or(300).clamp(10, 1000);
 
-    let exchange = ExchangeId::from_str(ex_s)
-        .ok_or_else(|| bad(format!("不支持的交易所: {ex_s}")))?;
+    let exchange =
+        ExchangeId::from_str(ex_s).ok_or_else(|| bad(format!("不支持的交易所: {ex_s}")))?;
     let symbol = Symbol::parse(sym_s).map_err(|e| bad(e.to_string()))?;
     let source = MarketSource::from_id(exchange).map_err(|e| bad(e.to_string()))?;
 
-    let bars = source
-        .klines(&symbol, interval, limit)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": e.to_string(), "source": "live" })),
-            )
-        })?;
+    let bars = source.klines(&symbol, interval, limit).await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": e.to_string(), "source": "live" })),
+        )
+    })?;
 
     ok(json!({
         "exchange": exchange.as_str(),
@@ -500,15 +504,15 @@ struct BacktestReq {
     slow: Option<usize>,
 }
 
-async fn run_backtest(
-    State(st): State<AppState>,
-    Json(req): Json<BacktestReq>,
-) -> ApiResult {
+async fn run_backtest(State(st): State<AppState>, Json(req): Json<BacktestReq>) -> ApiResult {
     let bars = CsvBarSource::new(&req.path)
         .load()
         .map_err(|e| bad(format!("读取 CSV 失败: {e}")))?;
     if bars.len() < 25 {
-        return Err(bad(format!("K 线不足（当前 {} 根，至少约 25 根）", bars.len())));
+        return Err(bad(format!(
+            "K 线不足（当前 {} 根，至少约 25 根）",
+            bars.len()
+        )));
     }
 
     let cfg = EngineConfig {
@@ -521,7 +525,13 @@ async fn run_backtest(
 
     // 并入持久化交易日志（重新分配订单号，避免与既有记录冲突）。
     let mut journal = st.journal.lock().unwrap();
-    let mut next_id = journal.records().iter().map(|r| r.order_id).max().unwrap_or(0) + 1;
+    let mut next_id = journal
+        .records()
+        .iter()
+        .map(|r| r.order_id)
+        .max()
+        .unwrap_or(0)
+        + 1;
     for mut rec in result.records.clone() {
         rec.order_id = next_id;
         next_id += 1;
@@ -552,10 +562,7 @@ async fn run_backtest(
 
 // ---------- 实时模拟盘（公共行情轮询，仅纸面成交） ----------
 
-async fn live_start(
-    State(st): State<AppState>,
-    Json(req): Json<LiveStartReq>,
-) -> ApiResult {
+async fn live_start(State(st): State<AppState>, Json(req): Json<LiveStartReq>) -> ApiResult {
     match st.live.start(st.clone(), req) {
         Ok(status) => ok(json!({ "ok": true, "status": status })),
         Err(e) => Err(bad(e)),
@@ -592,15 +599,15 @@ fn format_bars(bars: &[set_core::model::Bar]) -> String {
     s
 }
 
-async fn ai_decide(
-    State(st): State<AppState>,
-    Json(req): Json<AiDecideReq>,
-) -> ApiResult {
+async fn ai_decide(State(st): State<AppState>, Json(req): Json<AiDecideReq>) -> ApiResult {
     let bars = CsvBarSource::new(&req.path)
         .load()
         .map_err(|e| bad(format!("读取 CSV 失败: {e}")))?;
     if bars.len() < 25 {
-        return Err(bad(format!("K 线不足（当前 {} 根，至少约 25 根）", bars.len())));
+        return Err(bad(format!(
+            "K 线不足（当前 {} 根，至少约 25 根）",
+            bars.len()
+        )));
     }
 
     let lookback = req.lookback.unwrap_or(60).clamp(10, 500);
@@ -630,10 +637,7 @@ struct AnalyzeReq {
 }
 
 /// 图表终端直接提交当前 K 线进行 AI 分析（不落 CSV）。
-async fn ai_analyze(
-    State(st): State<AppState>,
-    Json(req): Json<AnalyzeReq>,
-) -> ApiResult {
+async fn ai_analyze(State(st): State<AppState>, Json(req): Json<AnalyzeReq>) -> ApiResult {
     let bars: Vec<set_core::model::Bar> = req
         .bars
         .into_iter()
@@ -647,7 +651,10 @@ async fn ai_analyze(
         })
         .collect();
     if bars.len() < 25 {
-        return Err(bad(format!("K 线不足（当前 {} 根，至少约 25 根）", bars.len())));
+        return Err(bad(format!(
+            "K 线不足（当前 {} 根，至少约 25 根）",
+            bars.len()
+        )));
     }
     let lookback = req.lookback.unwrap_or(100).clamp(10, 500);
     let recent: Vec<_> = bars[bars.len().saturating_sub(lookback)..].to_vec();
@@ -681,8 +688,12 @@ async fn run_ai_analysis(
         .await
         .map_err(|e| bad(format!("AI 调用失败: {e}")))?;
 
-    let decision = parse_ai_decision(&completion.content)
-        .map_err(|e| bad(format!("AI 返回无法解析: {e}；原始内容: {}", completion.content.chars().take(300).collect::<String>())))?;
+    let decision = parse_ai_decision(&completion.content).map_err(|e| {
+        bad(format!(
+            "AI 返回无法解析: {e}；原始内容: {}",
+            completion.content.chars().take(300).collect::<String>()
+        ))
+    })?;
 
     st.append_ai_decision(AiDecisionRecord {
         ts: now_secs(),
@@ -748,10 +759,7 @@ async fn ai_config_get(State(st): State<AppState>) -> ApiResult {
 }
 
 /// 保存 AI 配置到本机数据目录。
-async fn ai_config_save(
-    State(st): State<AppState>,
-    Json(req): Json<AiConfigReq>,
-) -> ApiResult {
+async fn ai_config_save(State(st): State<AppState>, Json(req): Json<AiConfigReq>) -> ApiResult {
     let mut cfg = st.ai_config.lock().unwrap().clone();
     if let Some(v) = req.base_url {
         let v = v.trim().to_string();
@@ -807,10 +815,7 @@ async fn ai_history_clear(State(st): State<AppState>) -> ApiResult {
 
 // ---------- 手动下单（仅记录模拟交易） ----------
 
-async fn manual_order(
-    State(st): State<AppState>,
-    Json(req): Json<ManualOrderReq>,
-) -> ApiResult {
+async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq>) -> ApiResult {
     if req.symbol.trim().is_empty() {
         return Err(bad("交易对不能为空"));
     }
@@ -819,7 +824,13 @@ async fn manual_order(
         "short" | "sell" | "空" => Side::Short,
         _ => return Err(bad("方向必须是 long/short")),
     };
-    let kind = match req.kind.as_deref().unwrap_or("limit").to_ascii_lowercase().as_str() {
+    let kind = match req
+        .kind
+        .as_deref()
+        .unwrap_or("limit")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "market" => OrderKind::Market,
         "stop" => OrderKind::Stop,
         _ => OrderKind::Limit,
@@ -881,7 +892,13 @@ async fn manual_order(
     }
 
     let mut journal = st.journal.lock().unwrap();
-    let next_id = journal.records().iter().map(|r| r.order_id).max().unwrap_or(0) + 1;
+    let next_id = journal
+        .records()
+        .iter()
+        .map(|r| r.order_id)
+        .max()
+        .unwrap_or(0)
+        + 1;
     let record = TradeRecord::open(
         next_id,
         req.symbol.trim(),
@@ -974,9 +991,9 @@ pub async fn serve(data_dir: PathBuf, addr: &str) -> std::io::Result<()> {
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!("SET 控制台已启动: http://{addr}");
-    axum::serve(listener, app).await.map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
-    })
+    axum::serve(listener, app)
+        .await
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
 }
 
 /// 在随机本地端口启动控制台（供 Tauri 桌面壳使用），返回实际端口。
@@ -1001,11 +1018,7 @@ mod ai_persist_tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "set_ai_test_{}_{}",
-            tag,
-            std::process::id()
-        ));
+        let d = std::env::temp_dir().join(format!("set_ai_test_{}_{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

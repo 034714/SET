@@ -13,7 +13,7 @@ use set_broker::TradeRecord;
 use set_core::indicators::atr;
 use set_core::model::Bar;
 use set_decision::{parse_ai_decision, system_prompt, user_prompt, ChatMessage};
-use set_engine::{DecisionMapStrategy, EngineConfig, EmaStrategy, LiveEngine, LiveSnapshot};
+use set_engine::{DecisionMapStrategy, EmaStrategy, EngineConfig, LiveEngine, LiveSnapshot};
 use set_exchange::{ExchangeId, MarketData, MarketSource, Symbol};
 use tokio::task::JoinHandle;
 
@@ -121,16 +121,19 @@ impl LiveManager {
 
     pub fn start(&self, state: AppState, req: LiveStartReq) -> Result<LiveStatus, String> {
         let mut inner = self.inner.lock().unwrap();
-        if inner.as_ref().map(|r| r.status.lock().unwrap().running).unwrap_or(false) {
+        if inner
+            .as_ref()
+            .map(|r| r.status.lock().unwrap().running)
+            .unwrap_or(false)
+        {
             return Err("实时模拟已在运行".into());
         }
 
         let exchange = ExchangeId::from_str(&req.exchange)
             .ok_or_else(|| format!("不支持的交易所: {}", req.exchange))?;
-        let source = MarketSource::from_id(exchange)
-            .map_err(|e| format!("行情源初始化失败: {e}"))?;
-        let symbol = Symbol::parse(&req.symbol)
-            .map_err(|e| format!("交易对格式错误: {e}"))?;
+        let source =
+            MarketSource::from_id(exchange).map_err(|e| format!("行情源初始化失败: {e}"))?;
+        let symbol = Symbol::parse(&req.symbol).map_err(|e| format!("交易对格式错误: {e}"))?;
         let interval_secs = interval_seconds(&req.interval)
             .ok_or_else(|| format!("不支持的周期: {}", req.interval))?;
 
@@ -393,13 +396,7 @@ async fn run_loop(
         }
 
         let summary = engine.summary();
-        let recent: Vec<TradeRecord> = engine
-            .records()
-            .iter()
-            .rev()
-            .take(10)
-            .cloned()
-            .collect();
+        let recent: Vec<TradeRecord> = engine.records().iter().rev().take(10).cloned().collect();
         let mut st = status.lock().unwrap();
         st.last_bar_time = engine.last_bar_time();
         st.last_price = engine.last_close();
@@ -431,9 +428,13 @@ fn snapshot_path(
     interval: &str,
     mode: &str,
 ) -> PathBuf {
-    data_dir
-        .join("live")
-        .join(format!("live_{}_{}_{}_{}.json", exchange, symbol.compact(), interval, mode))
+    data_dir.join("live").join(format!(
+        "live_{}_{}_{}_{}.json",
+        exchange,
+        symbol.compact(),
+        interval,
+        mode
+    ))
 }
 
 /// 仅当快照参数与本次启动完全一致时才恢复，避免错配交易对/数量/周期。
@@ -473,7 +474,9 @@ fn save_snapshot(path: &Path, engine: &LiveEngine, mode: &str) {
     };
     let tmp = path.with_file_name(format!(
         "{}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("live.json")
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("live.json")
     ));
     if std::fs::write(&tmp, json).is_ok() {
         let _ = std::fs::rename(&tmp, path);
@@ -503,14 +506,17 @@ async fn ai_live_decide(
     let model = client.config().model.clone();
     let completion = client
         .chat(
-            vec![ChatMessage::system(system_prompt()), ChatMessage::user(prompt)],
+            vec![
+                ChatMessage::system(system_prompt()),
+                ChatMessage::user(prompt),
+            ],
             true,
         )
         .await
         .map_err(|e| format!("LLM 调用失败: {e}"))?;
 
-    let decision = parse_ai_decision(&completion.content)
-        .map_err(|e| format!("AI 返回无法解析: {e}"))?;
+    let decision =
+        parse_ai_decision(&completion.content).map_err(|e| format!("AI 返回无法解析: {e}"))?;
 
     state.append_ai_decision(crate::AiDecisionRecord {
         ts: now_secs(),
@@ -536,7 +542,10 @@ async fn ai_live_decide(
     let highs: Vec<f64> = recent.iter().map(|b| b.high).collect();
     let lows: Vec<f64> = recent.iter().map(|b| b.low).collect();
     let closes: Vec<f64> = recent.iter().map(|b| b.close).collect();
-    let atr_last = atr(&highs, &lows, &closes, 14).last().copied().unwrap_or(0.0);
+    let atr_last = atr(&highs, &lows, &closes, 14)
+        .last()
+        .copied()
+        .unwrap_or(0.0);
 
     let sig = DecisionMapStrategy::signal_from_decision(&decision, atr_last)
         .ok_or_else(|| "AI 决策方向无法识别".to_string())?;
