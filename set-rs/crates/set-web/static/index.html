@@ -176,6 +176,14 @@
             <option value="ai">AI 决策（需 AI_API_KEY）</option>
           </select>
         </div>
+        <div style="width:110px">
+          <label>AI 冷却(秒)</label>
+          <input id="lvAiCooldown" type="number" min="0" step="1" value="0" title="两次 AI 调用最小间隔，0=不额外限频">
+        </div>
+        <div style="width:110px">
+          <label>AI 最大次数</label>
+          <input id="lvAiMax" type="number" min="0" step="1" value="0" title="本会话 AI 调用上限，0=不限">
+        </div>
         <button class="primary" id="lvStartBtn" onclick="liveStart()">启动模拟</button>
         <button id="lvStopBtn" onclick="liveStop()" disabled>停止</button>
       </div>
@@ -555,6 +563,7 @@ function renderLive(s){
     ['最新价', s.last_price!=null?Number(s.last_price).toFixed(2):'—'],
     ['持仓', s.position_open?'持仓中':'空仓'],
     ['信号', s.signals??0],
+    ...(s.strategy==='ai' ? [['AI 调用', s.ai_calls??0]] : []),
     ['已平仓', s.closed??0],
     ['累计净 R', fmtR(s.total_net_r)],
     ['最近K线', s.last_bar_time?fmtTime(s.last_bar_time):'—']
@@ -597,7 +606,9 @@ async function liveStart(){
     symbol:$('lvSymbol').value.trim(),
     interval:$('lvInterval').value,
     qty:parseFloat($('lvQty').value)||0.1,
-    strategy:$('lvStrategy').value
+    strategy:$('lvStrategy').value,
+    ai_cooldown_secs:parseInt($('lvAiCooldown').value)||0,
+    ai_max_calls:parseInt($('lvAiMax').value)||0
   };
   if(!body.symbol){ toast('请填写交易对',true); return; }
   $('lvMsg').textContent='正在连接行情源并预热…';

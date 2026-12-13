@@ -38,6 +38,12 @@ pub struct LiveStartReq {
     /// 信号源：`ema`（默认）或 `ai`（需配置 AI_API_KEY，失败自动回退 EMA）。
     #[serde(default = "default_strategy")]
     pub strategy: String,
+    /// AI 两次调用之间的最小间隔（秒），0 表示不额外限频（仍只在新收盘 K 线且空仓时调用）。
+    #[serde(default)]
+    pub ai_cooldown_secs: u64,
+    /// AI 最大调用次数，0 表示不限。
+    #[serde(default)]
+    pub ai_max_calls: usize,
 }
 
 fn default_strategy() -> String {
@@ -72,6 +78,8 @@ pub struct LiveStatus {
     pub error: Option<String>,
     pub last_signal_reason: Option<String>,
     pub ai_note: Option<String>,
+    pub ai_calls: usize,
+    pub ai_last_at: Option<i64>,
     pub recent_records: Vec<TradeRecord>,
 }
 
@@ -158,6 +166,8 @@ impl LiveManager {
             req.interval.clone(),
             interval_secs,
             ai_mode,
+            req.ai_cooldown_secs,
+            req.ai_max_calls,
             engine,
             status.clone(),
             stop.clone(),
@@ -210,6 +220,8 @@ async fn run_loop(
     interval: String,
     interval_secs: i64,
     ai_mode: bool,
+    ai_cooldown_secs: u64,
+    ai_max_calls: usize,
     mut engine: LiveEngine,
     status: Arc<Mutex<LiveStatus>>,
     stop: Arc<AtomicBool>,
@@ -217,6 +229,8 @@ async fn run_loop(
     let mut last_time: i64 = 0;
     let mut persisted_records = 0usize;
     let mut persisted_cards = 0usize;
+    let mut ai_calls = 0usize;
+    let mut ai_last_at: Option<i64> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(10));
 
     while !stop.load(Ordering::Relaxed) {
@@ -263,18 +277,37 @@ async fn run_loop(
                     engine.generate_signal();
                 }
             }
-            // AI 模式：仅在本批有新收盘 K 线、且当前可开仓时调用一次 LLM。
+            // AI 模式：仅在本批有新收盘 K 线、空仓且无挂单（can_accept_signal）时调用。
             if ai_mode && processed > 0 && engine.can_accept_signal() {
-                match ai_live_decide(&state, &symbol, &interval, &mut engine).await {
-                    Ok(Some(note)) => {
-                        status.lock().unwrap().ai_note = Some(note);
+                let now = now_secs();
+                let mut skip_reason: Option<String> = None;
+                if ai_max_calls > 0 && ai_calls >= ai_max_calls {
+                    skip_reason = Some(format!("AI 已达最大调用次数 {ai_max_calls}，本根改用 EMA"));
+                } else if let Some(last) = ai_last_at {
+                    if ai_cooldown_secs > 0 && now - last < ai_cooldown_secs as i64 {
+                        let wait = ai_cooldown_secs as i64 - (now - last);
+                        skip_reason = Some(format!("AI 冷却中，还需 {wait}s，本根改用 EMA"));
                     }
-                    Ok(None) => {}
-                    Err(e) => {
-                        // AI 不可用/解析失败时回退 EMA，保证会话不中断。
-                        engine.generate_signal();
-                        status.lock().unwrap().ai_note =
-                            Some(format!("AI 不可用，已回退 EMA：{e}"));
+                }
+
+                if let Some(reason) = skip_reason {
+                    // 限频时不调用 LLM，直接用 EMA 兜底，保持逐根推进。
+                    engine.generate_signal();
+                    status.lock().unwrap().ai_note = Some(reason);
+                } else {
+                    ai_calls += 1;
+                    ai_last_at = Some(now);
+                    match ai_live_decide(&state, &symbol, &interval, &mut engine).await {
+                        Ok(Some(note)) => {
+                            status.lock().unwrap().ai_note = Some(note);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            // AI 不可用/解析失败时回退 EMA，保证会话不中断。
+                            engine.generate_signal();
+                            status.lock().unwrap().ai_note =
+                                Some(format!("AI 不可用，已回退 EMA：{e}"));
+                        }
                     }
                 }
             }
@@ -328,6 +361,8 @@ async fn run_loop(
         st.total_net_r = summary.total_net_r;
         st.recent_records = recent;
         st.last_signal_reason = engine.last_signal_reason().map(str::to_string);
+        st.ai_calls = ai_calls;
+        st.ai_last_at = ai_last_at;
         st.error = None;
         st.updated_at = now;
     }
