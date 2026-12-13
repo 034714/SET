@@ -258,6 +258,17 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - 限制：长时间停机超过最近 200 根窗口时，窗口内成交/止损无法回放，持仓以快照为准
   （后续可接历史 K 线补回放）。
 
+### 交易所私有接口（HMAC 签名，仅现货读取/下单/撤单）
+
+- 新增 `set-exchange/src/crypto.rs`：基于 `sha2` crate 的 SHA-256 与 RFC 2104 HMAC-SHA256、
+  小写 hex；含 NIST/RFC 4231 向量与 openssl 交叉验证。
+- 新增 `set-exchange/src/private.rs`：`PrivateConfig`（环境变量读取密钥、recvWindow、
+  `allow_trading` 默认 false）、`PrivateTrading` trait、`BinancePrivate` 实现
+  `account_balances` / `place_limit_order` / `cancel_order`，统一错误映射（401/403→Auth）。
+- 安全边界：**不提供提币/杠杆/合约**；下单与撤单需显式 `with_trading()` 且经上层风控与
+  二次确认；不被实时模拟自动调用；密钥不写日志。Bybit/OKX 私有签名待按同 trait 补齐。
+- 沙箱无外网，未做真实联网调用；签名/参数编码/开关拦截均有单测。
+
 ## 6. 提交与 CI
 
 - 分支：`feat/rust-full-rewrite`（本地与远端同名）。

@@ -2885,6 +2885,9 @@ dependencies = [
 [[package]]
 name = "set-core"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "set-data"
@@ -2938,6 +2941,7 @@ dependencies = [
  "serde",
  "serde_json",
  "set-core",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
 ]

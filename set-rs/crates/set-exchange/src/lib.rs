@@ -11,9 +11,11 @@
 
 pub mod binance;
 pub mod bybit;
+pub mod crypto;
 pub mod http;
 pub mod market;
 pub mod okx;
+pub mod private;
 pub mod source;
 pub mod types;
 
@@ -21,5 +23,6 @@ pub use binance::BinanceSpot;
 pub use bybit::BybitSpot;
 pub use market::MarketData;
 pub use okx::OkxSpot;
+pub use private::{Balance, BinancePrivate, OrderReceipt, PrivateConfig, PrivateTrading};
 pub use source::MarketSource;
 pub use types::{ExchangeError, ExchangeId, Symbol};
