@@ -1,7 +1,6 @@
 """一局引擎：抽行情、画区间、逐根推进、挂单/撤单/成交、算 R。
 
 AI 决策通过 Decider 接口注入，引擎不关心 AI 怎么来的。
-按参考价判触发，成交后按双边成交额估算费用，不模拟报价队列。
 """
 from __future__ import annotations
 import random
@@ -282,7 +281,7 @@ def _which_first(pos: Position, bar_time: int, sl_price: float, tp_price: float)
 
 def pick_start(df: pd.DataFrame, rng: random.Random, train_only=True) -> int:
     """随机挑一个开局点（warmup 之后还要留够推进空间）。
-    开局时间固定在 [SAMPLE_START, SAMPLE_END) 窗内（用户设定：2026）。"""
+    开局时间限定在配置的左闭右开采样窗口内。"""
     lo = C.WARMUP_BARS + C.ATR_PERIOD + 1
     hi = len(df) - C.MAX_BARS - 2
     s_lo = getattr(C, "SAMPLE_START", None)
