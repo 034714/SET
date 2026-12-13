@@ -62,6 +62,14 @@ class ExecutionReviewTests(unittest.TestCase):
         self.assertAlmostEqual(ep.gross_R, .1)
         self.assertAlmostEqual(ep.steps[1]['extra']['counterfactual']['action_R'], .4)
         self.assertAlmostEqual(ep.steps[3]['extra']['counterfactual']['delta_R'], -.3)
+        self.assertEqual(ep.steps[3]['extra']['counterfactual']['changes'], {'sl': [95, 96]})
+        self.assertEqual(ep.steps[3]['extra']['reaction']['next_close_change'], 4)
+
+    def test_delay_one_bar_misses_fill(self):
+        ep = replay([place()], [(99, 101, 98, 99), (99, 99, 93, 94)])
+        cf = ep.steps[1]['extra']['counterfactual']
+        self.assertEqual(cf['delayed_R'], 0)
+        self.assertEqual(cf['timing_delta_R'], -1)
 
     def test_cancel_does_not_use_decision_bar_or_later_actions(self):
         ep = replay([place(), E.BarDecision('cancel')],

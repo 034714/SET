@@ -404,13 +404,29 @@ class EpisodeRunner:
             bars = self._bars[offset:]
             if not bars:
                 continue
+            # 行情反应相对决策收盘价，不等于实际持仓浮盈。只看下一次决策前的行情。
+            origin = step['bar'][3]
+            step['extra']['reaction'] = {
+                'next_close_change': float(bars[0]['close']) - origin,
+                'next_high_change': float(bars[0]['high']) - origin,
+                'next_low_change': float(bars[0]['low']) - origin,
+                'through': int(bars[-1]['time']) + C.BASE_TF_SEC,
+            }
             hold = self._passive_R(before, bars)
-            # 最后一次有效动作之后，实际成交路径就是被动路径（无需重复查 tick）。
+            # 最后一次有效动作后未再干预，直接复用实际净值，避免重复读取同根 tick。
             action = (self.ep.net_R or 0.0) if i == len(self._reviews) - 1 else self._passive_R(after, bars)
             step['extra']['counterfactual'] = {
                 'action_R': action, 'hold_R': hold, 'delta_R': action - hold, 'bars': len(bars)}
+            if after.pending and not before.pending and len(bars) > 1:
+                delayed = self._passive_R(after, bars[1:])
+                step['extra']['counterfactual'].update(delayed_R=delayed, timing_delta_R=action - delayed)
+            if before.position and after.position:
+                step['extra']['counterfactual']['changes'] = {
+                    field: [getattr(before.position, field), getattr(after.position, field)]
+                    for field in ('sl', 'tp1', 'tp2') if getattr(before.position, field) != getattr(after.position, field)}
 
     def _passive_R(self, st, bars):
+        st = deepcopy(st)  # 分支间不能共享半仓和风险状态
         pos, order = st.position, st.pending
         if not (pos or order):
             return 0.0
@@ -450,13 +466,15 @@ class EpisodeRunner:
                               "count": self.rezone_count, "t": bar_time})
 
     # ---------- 喂一根已收盘 K 线 ----------
-    def feed(self, df: pd.DataFrame, j: int, *, execution_bar=None) -> bool:
+    def feed(self, df: pd.DataFrame, j: int, *, execution_bar=None, passive=False) -> bool:
         if self.done:
             return True
         # 跳过中：只数根数，数满就重新判
         if self.skip_left > 0:
             self.skip_left -= 1
-            if self.skip_left == 0:
+            if self.skip_left == 0 and passive:
+                self.skip_left = 1  # 恢复在线后再重新规划
+            elif self.skip_left == 0:
                 warmup = df.iloc[j + 1 - C.WARMUP_BARS:j + 1].reset_index(drop=True)
                 self.plan = self.decider.plan(warmup)
                 self._after_plan(df, j)
@@ -470,7 +488,8 @@ class EpisodeRunner:
         if self.ep is None:         # 激活后的第一根：建局，画区间
             self._make_ep(j, bar_time, float(bar["atr"]))
             self.ep.steps.append(self._zone_event(bar_time))
-        self._process(df, j, bar, bar_time)
+        if not passive or self.state.position or self.state.pending:
+            self._process(df, j, bar, bar_time, passive=passive)
         if not self.done:
             self.step += 1
             if self.step >= C.MAX_BARS:
@@ -481,7 +500,7 @@ class EpisodeRunner:
                     self._finish("未成交超时")
         return self.done
 
-    def _process(self, df, j, bar, bar_time):
+    def _process(self, df, j, bar, bar_time, *, passive=False):
         st = self.state
         plan = self.plan
         if not self.engaged:
@@ -535,6 +554,11 @@ class EpisodeRunner:
                 fill["position"] = asdict(st.position)
             return
 
+        if passive:
+            # 停机时只执行已有指令，不用事后行情伪造当时的 AI 决策。
+            self.ep.steps.append(_snap(j, bar, st, BarDecision('hold', reason='离线补算，仅执行原订单'),
+                                       extra={'offline': True}))
+            return
         # 逐根决策（基于到当前根为止的上下文）
         ctx = df.iloc[max(0, j - C.CONTEXT_BARS + 1):j + 1].reset_index(drop=True)
         dec = self.decider.decide(ctx, st)

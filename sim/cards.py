@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 import json
+import math
+import os
 from copy import deepcopy
 import threading
 from pathlib import Path
@@ -171,21 +173,42 @@ def _after_text(steps: list, idx: int, j: int, ep: dict) -> str:
 
 # ---------- 抽卡 ----------
 
+def action_credit(card):
+    """动作收益增量。未知与零分开，旧卡不从整局结果推断动作贡献。"""
+    cf = card.get('counterfactual') or {}
+    value = cf.get('delta_R')
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return round(value, 8)
+    return None
+
+
+def selection_score(card):
+    score = action_credit(card)
+    if score is not None or card.get('fmt', 2) >= 3:
+        return score
+    # V2 仅按整局结果补足案例数量，提示词明确标为未归因。
+    return (card.get('result') or {}).get('R')
+
+
+def _credit_label(card):
+    score = action_credit(card)
+    if score is None:
+        return f"旧例·整局{card['result']['R']}R，动作贡献未知"
+    return f"动作{'改善' if score > 0 else '恶化' if score < 0 else '中性'} ΔR={score:+g}"
+
 def extract_cards_from_episode(ep_dict: dict, df: pd.DataFrame) -> list[dict]:
-    """从一局记录抽卡：下单/撤单/改单那一步做成卡，挂上这局最终 R。
-    结果由程序给(来自 ep 的最终 R)，不由 AI 说。hold 不做卡。
-    理由保留完整(AI 当时写的)，不精简。"""
+    """整局结果、决策后的行情和动作的反事实贡献分开保存。"""
     cards = []
     cycle = ep_dict.get("cycle", "震荡区间")
     result_R = ep_dict.get("result_R")
     outcome = ep_dict.get("outcome", "")
-    if result_R is None:
-        return cards  # 没成交的局不产卡
-
     steps = ep_dict["steps"]
+    if not any((s.get('decision') or {}).get('action') in ('place_stop','place_limit','modify','cancel') for s in steps):
+        return []
     end_index = max((s['bar_index'] for s in steps if s.get('bar_index') is not None), default=0)
     end_time = int(df.iloc[end_index]['time']) + C.BASE_TF_SEC
-    result = {"outcome": outcome, "R": round(result_R, 4)}
+    end_time = max(end_time, max(((s.get('extra') or {}).get('reaction', {}).get('through', 0) for s in steps), default=0))
+    result = {"outcome": outcome, "R": round(result_R, 4) if result_R is not None else None}
     for name in ('gross_R', 'cost_R', 'net_R'):
         if ep_dict.get(name) is not None:
             result[name] = round(ep_dict[name], 4)
@@ -206,6 +229,9 @@ def extract_cards_from_episode(ep_dict: dict, df: pd.DataFrame) -> list[dict]:
         extra = s.get('extra') or {}
         if extra.get('applied') is False:
             continue
+        credit = action_credit(extra)
+        if credit is None and result_R is None:
+            continue
         j = s["bar_index"]
         win = df.iloc[max(0, j - hist_n + 1):j + 1]
         # 周期强制归到五类之一；AI 自由发挥的名字退回这局的周期
@@ -220,7 +246,9 @@ def extract_cards_from_episode(ep_dict: dict, df: pd.DataFrame) -> list[dict]:
         cards.append({
             "card_id": f"{ep_dict['episode_id']}_b{j}",
             "cycle": step_cycle,
-            "fmt": 3,
+            "fmt": 4,
+            "reaction": deepcopy(extra.get('reaction')),
+            "credit_R": credit,
             "market_context": deepcopy(dec.get('market_context') or {}),
             "flow_effect": dec.get('flow_effect') or '',
             "counterfactual": deepcopy(extra.get('counterfactual')),
@@ -261,9 +289,13 @@ def _load(path: Path) -> list[dict]:
 
 def _write(path: Path, cards: list[dict]):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as fh:
+    tmp = path.with_suffix('.jsonl.tmp')
+    with tmp.open("w", encoding="utf-8") as fh:
         for c in cards:
             fh.write(json.dumps(c, ensure_ascii=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
 
 
 def _append(path: Path, cards: list[dict]):
@@ -286,16 +318,33 @@ def save_cards(cards: list[dict]):
         by_cycle.setdefault(c["cycle"], []).append(c)
     with _cards_lock:
         for cycle, cs in by_cycle.items():
-            _append(_card_file(cycle), cs)
+            # 崩溃可能发生在写卡之后、清理局存档之前。按动作 ID 幂等重试。
+            existing = load_cards(cycle)
+            seen = {c['card_id'] for c in existing}
+            seen.update(c['card_id'] for c in _load(_archive_file(cycle)))
+            added = []
+            for card in cs:
+                if card['card_id'] not in seen:
+                    seen.add(card['card_id'])
+                    added.append(card)
+            if not added:
+                continue
+            _write(_card_file(cycle), existing + added)
             maybe_compress(cycle)
 
 
 # ---------- 压缩（思路 B：让 AI 选）----------
 
 def _split_win_loss(cards: list[dict]):
-    wins = [c for c in cards if c["result"]["R"] > C.CARD_WIN_R]
-    losses = [c for c in cards if c["result"]["R"] < C.CARD_LOSS_R]
-    neutral = [c for c in cards if c not in wins and c not in losses]
+    wins, losses, neutral = [], [], []
+    for c in cards:
+        score = selection_score(c)
+        if score is not None and score > C.CARD_WIN_R:
+            wins.append(c)
+        elif score is not None and score < C.CARD_LOSS_R:
+            losses.append(c)
+        else:
+            neutral.append(c)
     return wins, losses, neutral
 
 
@@ -305,9 +354,9 @@ def maybe_compress(cycle: str):
     wins, losses, neutral = _split_win_loss(cards)
     changed = False
     if len(wins) >= C.COMPRESS_TRIGGER:
-        wins = _compress_side(cycle, wins, "盈利"); changed = True
+        wins = _compress_side(cycle, wins, "正向"); changed = True
     if len(losses) >= C.COMPRESS_TRIGGER:
-        losses = _compress_side(cycle, losses, "亏损"); changed = True
+        losses = _compress_side(cycle, losses, "负向"); changed = True
     if changed:
         _write(_card_file(cycle), wins + losses + neutral)
 
@@ -324,7 +373,7 @@ def _compress_side(cycle: str, side_cards: list[dict], side_name: str) -> list[d
         # 数量容错：不足则按 |R| 补齐，多了则截断，不再整单丢弃
         if len(kept) < keep_n:
             rest = sorted([c for c in side_cards if c["card_id"] not in keep_ids],
-                          key=lambda c: abs(c["result"]["R"]), reverse=True)
+                          key=lambda c: abs(selection_score(c)), reverse=True)
             kept += rest[:keep_n - len(kept)]
             how = "ai+补齐"
         elif len(kept) > keep_n:
@@ -348,7 +397,7 @@ def _ask_ai_keep(side_cards: list[dict], keep_n: int, side_name: str) -> list[st
     for n, c in enumerate(side_cards, 1):
         d = c["decision"]
         lines.append(
-            f"#{n} R={c['result']['R']} 周期={c['cycle']}\n"
+            f"#{n} {_credit_label(c)} 周期={c['cycle']}\n"
             f"  理由: {c['reason'][:120]}\n"
             f"  决策: {d['action']} {d['side']} 入场{d['entry']} 止损{d['sl']} tp1={d['tp1']} tp2={d['tp2']}"
         )
@@ -377,7 +426,7 @@ def _ask_ai_keep(side_cards: list[dict], keep_n: int, side_name: str) -> list[st
 
 def _fallback_keep(side_cards: list[dict], keep_n: int):
     """AI 失败时的兜底：按 |R| 排序，留最极端的若干 + 中间均匀取。"""
-    s = sorted(side_cards, key=lambda c: abs(c["result"]["R"]), reverse=True)
+    s = sorted(side_cards, key=lambda c: (action_credit(c) is not None, abs(selection_score(c))), reverse=True)
     if len(s) <= keep_n:
         return s, [], "fallback(全留)"
     # 留 |R| 最大的若干，再从剩下里均匀取补足
@@ -429,8 +478,8 @@ def pick_cards(cycle: str, around_time: int | None = None, market_context: dict 
         pool.append(c)
     if query:
         pool.sort(key=lambda c: similarity(query, features(c.get('market_context'))), reverse=True)
-    wins = [c for c in pool if c["result"]["R"] > C.CARD_WIN_R]
-    losses = [c for c in pool if c["result"]["R"] < C.CARD_LOSS_R]
+    pool.sort(key=lambda c: action_credit(c) is not None, reverse=True)
+    wins, losses, _ = _split_win_loss(pool)
     return wins[:C.CARDS_PER_SIDE] + losses[:C.CARDS_PER_SIDE]
 
 
@@ -448,8 +497,7 @@ def pick_cards_text(cycle: str, around_time: int | None = None, market_context: 
     for i, c in enumerate(chosen, 1):
         d = c["decision"]
         res = c["result"]
-        tag = "赢" if res["R"] > 0 else "亏"
-        parts = [f"[例{i} {tag} R={res['R']} 周期={c['cycle']}]"]
+        parts = [f"[例{i} {_credit_label(c)} 周期={c['cycle']}]"]
         env = features(c.get('market_context'))
         if env:
             parts.append('当时环境: ' + ' '.join(f'{k}={round(v, 4) if isinstance(v, float) else v}' for k, v in env.items()))
@@ -457,7 +505,17 @@ def pick_cards_text(cycle: str, around_time: int | None = None, market_context: 
             parts.append('订单流影响: ' + c['flow_effect'])
         cf = c.get('counterfactual') or {}
         if cf.get('delta_R') is not None:
-            parts.append(f"动作相对不动的模拟净差={cf['delta_R']}R（之后均被动持有，非整局收益）")
+            parts.append(f"动作相对不动的模拟净差={cf['delta_R']:.6g}R（之后均不干预，非整局收益）")
+            if 'action_R' in cf and 'hold_R' in cf:
+                parts.append(f"后续{cf.get('bars', '?')}根：执行{cf['action_R']:.5g}R，不动{cf['hold_R']:.5g}R")
+            if 'timing_delta_R' in cf:
+                parts.append(f"同价挂单推迟一根为{cf['delayed_R']:.5g}R，立即挂单相对延迟{cf['timing_delta_R']:+.5g}R")
+            if cf.get('changes'):
+                parts.append('本次调整（合计贡献）：' + '，'.join(f'{k} {old}→{new}' for k, (old, new) in cf['changes'].items()))
+        reaction = c.get('reaction')
+        if reaction:
+            parts.append('下一根相对决策收盘价：' + '，'.join(
+                f"{label}{reaction[key]:+.6g}" for label, key in [('高','next_high_change'), ('低','next_low_change'), ('收','next_close_change')]))
         if c.get("zone_text"):
             parts.append(f"当时支撑阻力: {c['zone_text']}")
         if c.get("zone_reason"):
@@ -476,7 +534,8 @@ def pick_cards_text(cycle: str, around_time: int | None = None, market_context: 
         # 只在开仓卡(place_stop/place_limit)上显示，modify/cancel 卡不重复。
         if c.get("after") and d.get("action") in ("place_stop", "place_limit"):
             parts.append(f"之后发生: {c['after']}")
-        parts.append(f"整局结果（不代表每步贡献）: {res['outcome']} R={res['R']}")
+        total = f"{res['R']}R" if res['R'] is not None else '无成交收益'
+        parts.append(f"整局结果（不代表每步贡献）: {res['outcome']} {total}")
         lines.append("\n".join(parts))
     return "\n\n".join(lines)
 

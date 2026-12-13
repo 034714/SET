@@ -125,8 +125,8 @@ def cards_need(cycles=None) -> dict:
     need = {}
     for cyc in cycles:
         cs = cards.load_cards(cyc)
-        w = sum(1 for c in cs if c["result"]["R"] > 0)
-        l = sum(1 for c in cs if c["result"]["R"] < 0)
+        positive, negative, _ = cards._split_win_loss(cs)
+        w, l = len(positive), len(negative)
         need[cyc] = {"win_need": max(0, C.CARDS_PER_SIDE - w),
                      "loss_need": max(0, C.CARDS_PER_SIDE - l),
                      "win": w, "loss": l}

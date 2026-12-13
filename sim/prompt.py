@@ -194,7 +194,7 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
         parts.append(f"【硬性要求】若下单，TP1 距入场至少 {min_tp1_pts:.2f} 点"
                      f"（当前 ATR≈{atr:.2f}，={C.MIN_TP1_ATR:g} 个 ATR）。不够会被打回重挑。")
     if cards_text:
-        parts.append("【过去的例子，有赢有亏，只说明当时发生了什么，不保证现在也一样】\n" + cards_text)
+        parts.append("【历史案例：按动作相对不动的模拟净差评估，不把整局盈亏归给单步。旧例贡献未知；各步净差不可相加，也不保证重现。】\n" + cards_text)
     m15_close = int(ctx["time"].iloc[-1]) + C.BASE_TF_SEC
     h1 = h1_text(m15_close)
     if h1:

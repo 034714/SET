@@ -35,9 +35,32 @@ def test_extract_and_render(monkeypatch):
     assert entry['market_context'] == CTX and entry['flow_effect'] == '等待确认'
     assert entry['result']['net_R'] == 1.9 and entry['result']['cost_R'] == .1
     assert modify['counterfactual']['delta_R'] == -.3 and not modify['market_context']
+    assert K._split_win_loss(cards) == ([entry], [modify], [])
+    assert entry['credit_R'] == 1.5 and modify['credit_R'] == -.3
     monkeypatch.setattr(K, 'load_cards', lambda _: cards)
     text = K.make_provider()(CYCLE, None, CTX)
     assert '等待确认' in text and 'above_vah' in text and '-0.3R' in text
+    assert '动作恶化' in text and '动作改善' in text
+
+
+def test_cancel_without_actual_fill_and_legacy_fallback(monkeypatch):
+    monkeypatch.setattr(K.D, 'h1_closed_before', lambda *args: pd.DataFrame())
+    df = pd.DataFrame({'time': [1000, 1900], 'open': 3, 'high': 4, 'low': 2, 'close': 3})
+    ep = {'episode_id': 'cancel', 'cycle': CYCLE, 'result_R': None, 'steps': [
+        {'bar_index': 0, 'decision': {'action': 'cancel'}, 'extra': {'applied': True,
+         'counterfactual': {'action_R': 0, 'hold_R': -1, 'delta_R': 1, 'bars': 1},
+         'reaction': {'through': 2800, 'next_high_change': 1, 'next_low_change': -1, 'next_close_change': 0}}}]}
+    card, = K.extract_cards_from_episode(ep, df)
+    assert card['result']['R'] is None and card['credit_R'] == 1
+    assert card['meta']['end_time'] == 2800
+    old = dict(card, fmt=2, result={'R': 5, 'outcome': '止盈'}, counterfactual=None)
+    neutral = dict(old, fmt=4, counterfactual={'delta_R': 0})
+    unknown = dict(old, fmt=4)
+    monkeypatch.setattr(K, 'load_cards', lambda _: [old, neutral, unknown, card])
+    assert K.pick_cards(CYCLE, 2800) == []
+    assert K.pick_cards(CYCLE, 2801) == [card, old]
+    text = K.pick_cards_text(CYCLE, 2801)
+    assert '动作贡献未知' in text and '无成交收益' in text and '下一根' in text
 
 
 def test_ranking_legacy_and_time_guards(monkeypatch):

@@ -12,7 +12,7 @@ def _result_r(card: dict) -> float | None:
     result = card.get("result")
     if not isinstance(result, dict):
         return None
-    value = result.get("R")
+    value = cards.selection_score(card)
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value) else None
 
 
@@ -29,7 +29,9 @@ def _preview(card: dict) -> dict:
         "action": _text(decision.get("action"), 40) if isinstance(decision, dict) else "",
         "side": _text(decision.get("side"), 12) if isinstance(decision, dict) else "",
         "outcome": _text(result.get("outcome"), 100) if isinstance(result, dict) else "",
-        "r": _result_r(card),
+        "r": result.get('R') if isinstance(result, dict) else None,
+        "credit_R": cards.action_credit(card),
+        "reaction": card.get('reaction'),
         **{key: _text(card.get(key)) for key in ("reason", "zone_text", "zone_reason", "after")},
     }
 

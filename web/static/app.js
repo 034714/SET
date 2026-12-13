@@ -483,6 +483,7 @@
     }
     const a = s.ai;
     if (a.paused) setAi({ main: "AI 已暂停", sub: "点击继续", cls: "paused" });
+    else if (a.recovering) setAi({ main: "恢复模拟局", sub: `剩 ${a.recovering} 根 · 只执行原订单`, cls: "busy" });
     else if (a.busy) setAi({ main: "AI 思考中", sub: a.task, cls: "busy" });
     else {
       const sub = { waiting: "等价格碰区间", skipping: `铁丝网 · 跳过剩 ${a.skip_left} 根`,
@@ -529,7 +530,7 @@
   function renderDecision(s) {
     const ph = PHASE[s.ai.phase] || PHASE.planning;
     let h = `<div class="card"><div class="card-h"><span class="card-t">STAGE · 阶段</span>
-      <span class="muted small mono">${esc(s.episode.id || "")}</span></div>
+      <span class="muted small mono">${s.episode.restored ? '已恢复 · ' : ''}${esc(s.episode.id || "")}</span></div>
       <div class="phase"><div class="phase-ico">${ph[0]}</div><div>
       <div class="phase-main">${ph[1]}${s.ai.phase === "skipping" ? ` · 剩 ${s.ai.skip_left} 根` : ""}</div>
       <div class="phase-sub">${ph[2]}</div></div></div></div>`;
@@ -795,7 +796,7 @@
         const data = await response.json();
         if (id !== requestId || !summary.isConnected) return;
         summary.innerHTML = `<table><caption>各市场周期经验卡库存</caption><thead><tr>
-          <th scope="col">市场周期</th><th scope="col">总数</th><th scope="col">盈利</th><th scope="col">亏损</th><th scope="col">其他</th>
+          <th scope="col">市场周期</th><th scope="col">总数</th><th scope="col">正向</th><th scope="col">负向</th><th scope="col">其他</th>
           </tr></thead><tbody>${data.cycles.map(row => `<tr>
           <th scope="row">${esc(row.cycle)}</th><td>${esc(row.total)}</td><td>${esc(row.wins)}</td><td>${esc(row.losses)}</td><td>${esc(row.other)}</td></tr>`).join("")}</tbody></table>`;
       } catch {
@@ -925,7 +926,7 @@
             <div class="stepper"><button data-f="cards_per_side" data-d="-5">−</button>
             <b id="vCards">${CFG.cards_per_side}</b><span>张</span>
             <button data-f="cards_per_side" data-d="5">+</button></div></div>
-          <div class="set-hint">每次决策给 AI 看多少张盈利卡 + 多少张亏损卡。</div>
+          <div class="set-hint">每次决策的正向、负向案例各自上限。新卡按动作相对不动的模拟净差分类，旧版 V2 仅按整局盈亏补充。</div>
         </div>
       </div>
 

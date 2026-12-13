@@ -48,7 +48,7 @@ def run_one(episode_id: str | None = None, seed: int | None = None,
 
     # 抽卡入库：只有训练期且有结果的局才写卡（save_cards 内会按需触发压缩）
     n_cards = 0
-    if write_cards and train_only and ep.result_R is not None:
+    if write_cards and train_only:
         ep_dict = store.load_episode(episode_id)
         new_cards = CARDS.extract_cards_from_episode(ep_dict, df)
         CARDS.save_cards(new_cards)

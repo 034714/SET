@@ -31,6 +31,7 @@ from . import binance_spot as SPOT
 from . import heat as HEAT
 from . import mt5_feed as MT5
 from . import tradingview_feed as TV
+from . import live_checkpoint as checkpoint
 
 ROOT = C.ROOT
 LIVE_EP_DIR = ROOT / "episodes_live"
@@ -38,7 +39,7 @@ LIVE_CARDS_DIR = ROOT / "knowledge" / "cards_live"
 BOOT_M15 = 600
 BOOT_H1 = 300
 POLL_SEC = 1.5
-MAX_CATCHUP = 8          # 暂停后恢复时，积压超过这么多根就放弃当前局重新开局
+MAX_CATCHUP = 8          # 较长积压仅补算已有订单，不追发过期信号
 
 
 SETTINGS_FILE = Path(__file__).resolve().parent / ".live_settings.json"   # 设置页的值存盘（已 gitignore）
@@ -175,6 +176,11 @@ class LiveEngine:
         self._decision_requested = False
         self._order_window = None
         self._last_action_time = None
+        self._checkpoint_path = LIVE_EP_DIR / '.active.json.gz' if settings_path == SETTINGS_FILE else (
+            settings_path.with_suffix('.active.json.gz') if settings_path else None)
+        self._offline_end = -1
+        self._restored_id = None
+        self._save_failed = False
         self._poll_wakeup = threading.Event()
         LIVE_EP_DIR.mkdir(parents=True, exist_ok=True)
         LIVE_CARDS_DIR.mkdir(parents=True, exist_ok=True)
@@ -211,11 +217,29 @@ class LiveEngine:
             if self.heat.symbol != self.symbol:
                 self.heat.set_symbol(self.symbol, price)
         with self.lock:
+            if self._checkpoint_path and self._checkpoint_path.exists():
+                try:
+                    m = checkpoint.restore(self, self._checkpoint_path, m)
+                    self._restored_id = self.runner.episode_id
+                except Exception as exc:
+                    self.runner = self.ai = None
+                    raise RuntimeError(f'恢复原模拟局失败，暂停开新局：{exc}') from exc
             self.m15, self.h1 = m, h
             self.forming, self.forming_h1 = fm, fh
             self.price = price
             self.error = ""
             self.connectivity_failed = False
+
+    def _save_active(self):
+        path = getattr(self, '_checkpoint_path', None)
+        if not path:
+            return
+        self._save_failed = True
+        if self.runner is None:
+            path.unlink(missing_ok=True)
+        else:
+            checkpoint.write(path, checkpoint.snapshot(self))
+        self._save_failed = False
 
     def _h1_provider(self, m15_close_time: int, n: int | None):
         h = self.h1
@@ -397,6 +421,9 @@ class LiveEngine:
             fresh = m[m["time"] > last_t]
         updated = previous
         if len(fresh):
+            if self.source in ('binance', 'binance_spot') and any(
+                    int(t) != last_t + i * self.tf_sec for i, t in enumerate(fresh.time, 1)):
+                raise RuntimeError('行情存在缺口，保留当前模拟局并等待补齐')
             base = previous.drop(columns=['atr', 'ema20', 'close_time'], errors='ignore')
             updated = F.add_indicators(pd.concat([base, fresh], ignore_index=True), self.interval)
         refresh_high = len(fresh) > 0 or h1_tick <= 0
@@ -460,6 +487,9 @@ class LiveEngine:
     def _worker_step(self):
         if self.m15 is None or self.switch_req:
             return 1
+        if getattr(self, '_save_failed', False):
+            with self.lock:
+                self._save_active()
         if self.paused:
             self._decision_requested = False
             return 1
@@ -469,9 +499,8 @@ class LiveEngine:
             self._new_episode()
             return 0
         with self.lock:
-            if len(self.queue) > MAX_CATCHUP:      # 暂停太久：放弃当前局
-                self._abandon("暂停后积压太多，放弃本局")
-                return 0
+            if len(self.queue) > MAX_CATCHUP:
+                self._offline_end = self.queue[-1]
             j = self.queue[0] if self.queue else None
             df = self.m15
         if j is None:
@@ -484,7 +513,8 @@ class LiveEngine:
         previous_order = self.runner.state.pending
         with self.lock:
             execution_bar = self._observe_after_order(df.iloc[j]) if self._order_window else None
-        self.runner.feed(df, j, execution_bar=execution_bar)
+        passive = j <= getattr(self, '_offline_end', -1)
+        self.runner.feed(df, j, execution_bar=execution_bar, passive=passive)
         with self.lock:
             self._order_window = None
             ep = self.runner.ep
@@ -492,8 +522,10 @@ class LiveEngine:
                 self._last_action_time = int(df['time'].iloc[j])
             if self.queue and self.queue[0] == j:
                 self.queue.popleft()
+            self._save_active()
         self._set_busy(False)
-        self._notify_order(previous_order)
+        if not passive:
+            self._notify_order(previous_order)
         return 0
 
     def _notify_order(self, previous_order):
@@ -529,6 +561,7 @@ class LiveEngine:
                     # 当前未收盘线可能早在挂单前就触价，不能整根用于成交判断。
                     self._order_window = {'time': stamp + self.tf_sec, 'baseline': dict(self.forming or {}),
                                           'bar': None}
+                self._save_active()
             self._notify_order(previous_order)
         finally:
             self._set_busy(False)
@@ -575,6 +608,8 @@ class LiveEngine:
         with self.lock:
             self.queue = collections.deque(j for j in self.queue if j > last_idx)
             self._plan_retry_index = None
+            self._offline_end = -1
+            self._save_active()
 
     def _begin_episode(self, df, last_idx: int):
         self._set_busy(True, "开局判周期")
@@ -610,9 +645,14 @@ class LiveEngine:
 
     def _abandon(self, why: str):
         r = self.runner
-        if r is not None and r.ep is not None and not r.done:
-            r._finish(why)
+        if r is not None and r.ep is not None:
+            if not r.done:
+                r._finish(why)
+            self._save_active()
             self._finalize(r)
+        elif r is not None:
+            self.runner = None
+            self._save_active()
         self.runner = None
         self._plan_retry_index = None
         self.queue.clear()
@@ -802,22 +842,25 @@ class LiveEngine:
         except Exception:
             pass
         path = LIVE_EP_DIR / f"{ep.episode_id}.json"
-        path.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
-        if ep.result_R is not None:
+        checkpoint.write(path, d)
+        if ep.result_R is not None or any((s.get('extra') or {}).get('counterfactual') for s in ep.steps):
             try:
                 new_cards = CARDS.extract_cards_from_episode(d, df)
                 for c in new_cards:
                     c["symbol"] = self.symbol
                 # 实盘卡和回测卡写进同一个卡库 knowledge/cards/（不再分 cards_live）
                 CARDS.save_cards(new_cards)
-            except Exception:
-                traceback.print_exc()
+            except Exception as exc:
+                raise RuntimeError(f'经验卡写入失败，保留原局重试：{exc}') from exc
+        if ep.result_R is not None and ep.episode_id not in self.pending_labels:
             self.pending_labels.append(ep.episode_id)
             self._save_pending()      # 新结束的局立刻记盘，万一重启也不丢（B 修复）
         with self.lock:
+            self.history = [h for h in self.history if h['episode_id'] != ep.episode_id]
             self.history.append(self._summary(d))
             self.history = self.history[-30:]
-        self.runner = None
+            self.runner = None
+            self._save_active()
 
     def _check_labels(self):
         """局结束就算三重障碍标签。compute_labels 已改为用"已有的 K 线"算，
@@ -903,8 +946,8 @@ class LiveEngine:
                 steps = [_compact(s, r.episode_id) for s in r.skip_events]
             market = (f"{self.source}_live", self.symbol, self.interval)
             history = [h for h in self.history if h.get("market") == market]
-            last_dec = next((s for s in reversed(steps) if s["kind"] == "decision"), None)
-            if last_dec is None:
+            last_dec = next((s for s in reversed(steps) if s["kind"] == "decision" and not s.get('offline')), None)
+            if last_dec is None and r is None:
                 for h in reversed(history):
                     last_dec = next((s for s in reversed(h["steps"]) if s["kind"] == "decision"), None)
                     if last_dec:
@@ -927,13 +970,15 @@ class LiveEngine:
                 "min_tp1_atr": C.MIN_TP1_ATR,
                 "countdown": max(0, countdown) if countdown is not None else None,
                 "tf_sec": self.tf_sec,
-                "error": self.error,
+                "error": '模拟局存档未成功，暂停推进并重试，请检查磁盘。' if self._save_failed else self.error,
                 "connectivity_failed": self.connectivity_failed,
                 "ai": {"paused": self.paused, "busy": self.ai_busy, "task": self.ai_task,
                        "phase": r.phase if r else "planning",
                        "skip_left": r.skip_left if r else 0,
-                       "queue": len(self.queue)},
+                        "queue": len(self.queue),
+                        "recovering": sum(j <= self._offline_end for j in self.queue)},
                 "episode": {"id": r.episode_id if r else None,
+                            "restored": bool(r and r.episode_id == self._restored_id),
                             "start_t": r.ep.real_time_start if r and r.ep else None},
                 "plan": None if plan is None else {
                     "cycle": plan.cycle, "upper": plan.upper, "lower": plan.lower,
@@ -1021,7 +1066,7 @@ def _compact(s: dict, eid: str) -> dict:
     d = s.get("decision", {})
     ex = s.get("extra", {}) or {}
     return {"kind": "decision", "action": d.get("action"), "side": d.get("side"),
-            "manual": ex.get('manual', False), "applied": ex.get('applied'),
+            "manual": ex.get('manual', False), "applied": ex.get('applied'), "offline": ex.get('offline', False),
             "entry": d.get("entry"), "sl": d.get("sl"), "tp1": d.get("tp1"), "tp2": d.get("tp2"),
             "cycle": d.get("cycle"), "reason": d.get("reason", ""), "t": s.get("t"), "ep": eid,
             "filled_at": ex.get("filled_at"), "exit": ex.get("exit"), "outcome": ex.get("outcome")}
