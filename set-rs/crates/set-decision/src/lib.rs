@@ -7,5 +7,10 @@
 //! 决策动作解析（place_stop/place_limit/filled 等）。
 
 pub mod labels;
+pub mod llm;
 
 pub use labels::{compute_labels, Labels, TbLabel, TradeParams};
+pub use llm::{
+    mask_secret, ChatCompletion, ChatMessage, ChatRequest, LlmClient, LlmConfig, LlmError,
+    ResponseFormat,
+};

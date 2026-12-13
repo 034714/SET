@@ -13,3 +13,4 @@ path = "src/main.rs"
 [dependencies]
 set-core = { path = "../set-core" }
 set-broker = { path = "../set-broker" }
+set-data = { path = "../set-data" }

@@ -760,6 +760,7 @@ version = "0.1.0"
 dependencies = [
  "set-broker",
  "set-core",
+ "set-data",
 ]
 
 [[package]]
@@ -779,8 +780,13 @@ dependencies = [
 name = "set-decision"
 version = "0.1.0"
 dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
  "set-broker",
  "set-core",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

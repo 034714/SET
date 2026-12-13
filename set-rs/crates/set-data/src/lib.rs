@@ -10,4 +10,4 @@
 
 pub mod source;
 
-pub use source::{CsvBarSource, DataError, MemoryBarSource};
+pub use source::{BarSource, CsvBarSource, DataError, MemoryBarSource};

@@ -8,3 +8,8 @@ description = "决策与复盘：客观标签、提示词、经验卡、LLM 客�
 [dependencies]
 set-core = { path = "../set-core" }
 set-broker = { path = "../set-broker" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
