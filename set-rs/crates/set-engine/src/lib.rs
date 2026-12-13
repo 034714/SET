@@ -16,9 +16,7 @@ use set_decision::{CardDecision, CardResult, ExperienceCard};
 mod live;
 mod strategy;
 pub use live::{LiveEngine, LiveSnapshot, LiveStep};
-pub use strategy::{
-    DecisionMapStrategy, EmaStrategy, ScriptedStrategy, Strategy, StrategySignal,
-};
+pub use strategy::{DecisionMapStrategy, EmaStrategy, ScriptedStrategy, Strategy, StrategySignal};
 
 /// 回测引擎参数。
 #[derive(Debug, Clone)]
@@ -86,7 +84,11 @@ fn close_and_card(
 fn card_from_record(r: &TradeRecord, cycle: &str, strategy: &str) -> ExperienceCard {
     let outcome = r.outcome.clone().unwrap_or_else(|| "平仓".to_string());
     let mut card = ExperienceCard::new(
-        format!("bt_{}_{}", r.order_id, r.closed_time.unwrap_or(r.opened_time)),
+        format!(
+            "bt_{}_{}",
+            r.order_id,
+            r.closed_time.unwrap_or(r.opened_time)
+        ),
         cycle,
         format!(
             "{strategy}：{outcome}；入场 {:.2}，止损 {:.2}，TP1 {:.2}，TP2 {:.2}",
@@ -169,17 +171,16 @@ impl BacktestRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use set_core::model::Bar;
+    use std::collections::HashMap;
 
     fn synthetic_bars() -> Vec<Bar> {
         // 先跌后涨再跌，制造若干交叉；价格在 100 附近。
         let mut bars = Vec::new();
         let mut price: f64 = 100.0;
         let seq = [
-            -1.0, -0.8, -0.6, -0.4, -0.2, 0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.0, 0.8,
-            0.5, 0.2, -0.1, -0.3, -0.5, -0.7, -0.9, -1.0, -0.8, -0.5, -0.2, 0.1,
-            0.4, 0.7, 1.0, 1.2, 1.1,
+            -1.0, -0.8, -0.6, -0.4, -0.2, 0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.0, 0.8, 0.5, 0.2, -0.1,
+            -0.3, -0.5, -0.7, -0.9, -1.0, -0.8, -0.5, -0.2, 0.1, 0.4, 0.7, 1.0, 1.2, 1.1,
         ];
         for (i, d) in seq.iter().enumerate() {
             let open = price;
@@ -242,8 +243,7 @@ mod tests {
             "脚本做多",
         );
         let strategy = ScriptedStrategy::new(0).at(5, sig);
-        let mut runner =
-            BacktestRunner::with_strategy(EngineConfig::default(), Box::new(strategy));
+        let mut runner = BacktestRunner::with_strategy(EngineConfig::default(), Box::new(strategy));
         let result = runner.run(&bars);
         assert_eq!(result.signals, 1);
         assert_eq!(result.closed, 1);
@@ -265,8 +265,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert(5, ai);
         let strategy = DecisionMapStrategy::with_decisions(0, 14, map);
-        let mut runner =
-            BacktestRunner::with_strategy(EngineConfig::default(), Box::new(strategy));
+        let mut runner = BacktestRunner::with_strategy(EngineConfig::default(), Box::new(strategy));
         let result = runner.run(&bars);
         assert_eq!(result.signals, 1);
         assert_eq!(result.closed, 1);

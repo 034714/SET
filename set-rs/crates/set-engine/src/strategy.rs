@@ -253,9 +253,7 @@ impl DecisionMapStrategy {
             return None;
         };
         let mut sig = StrategySignal::market(side, atr, d.reason.clone());
-        if let (Some(e), Some(sl), Some(t1), Some(t2)) =
-            (d.entry, d.sl, d.tp1, d.tp2)
-        {
+        if let (Some(e), Some(sl), Some(t1), Some(t2)) = (d.entry, d.sl, d.tp1, d.tp2) {
             sig.entry = Some(e);
             sig.sl = Some(sl);
             sig.tp1 = Some(t1);

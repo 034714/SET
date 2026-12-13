@@ -464,8 +464,18 @@ mod tests {
     }
 
     fn long_order(entry: f64, sl: f64, tp1: f64, tp2: f64) -> Order {
-        Order::new(1, "BTCUSDT", Side::Long, OrderKind::Stop, 1.0,
-                   Some(entry), Some(sl), Some(tp1), Some(tp2), 0)
+        Order::new(
+            1,
+            "BTCUSDT",
+            Side::Long,
+            OrderKind::Stop,
+            1.0,
+            Some(entry),
+            Some(sl),
+            Some(tp1),
+            Some(tp2),
+            0,
+        )
     }
 
     #[test]
@@ -509,8 +519,18 @@ mod tests {
     #[test]
     fn short_limit_fills_on_high_and_tp1_below() {
         let mut broker = PaperBroker::new(ExecutionCosts::default());
-        let order = Order::new(2, "BTCUSDT", Side::Short, OrderKind::Limit, 1.0,
-                               Some(100.0), Some(105.0), Some(95.0), Some(90.0), 0);
+        let order = Order::new(
+            2,
+            "BTCUSDT",
+            Side::Short,
+            OrderKind::Limit,
+            1.0,
+            Some(100.0),
+            Some(105.0),
+            Some(95.0),
+            Some(90.0),
+            0,
+        );
         broker.submit(order);
         broker.on_bar(&bar(1, 99.0, 100.5, 98.0, 100.0));
         assert!(broker.has_position());

@@ -152,13 +152,22 @@ mod tests {
 
     #[test]
     fn symbol_rejects_bad_format() {
-        assert!(matches!(Symbol::parse("BTCUSDT"), Err(ExchangeError::Invalid(_))));
-        assert!(matches!(Symbol::parse("BTC/"), Err(ExchangeError::Invalid(_))));
+        assert!(matches!(
+            Symbol::parse("BTCUSDT"),
+            Err(ExchangeError::Invalid(_))
+        ));
+        assert!(matches!(
+            Symbol::parse("BTC/"),
+            Err(ExchangeError::Invalid(_))
+        ));
     }
 
     #[test]
     fn exchange_id_roundtrip() {
-        assert_eq!(ExchangeId::from_str("binance_spot"), Some(ExchangeId::Binance));
+        assert_eq!(
+            ExchangeId::from_str("binance_spot"),
+            Some(ExchangeId::Binance)
+        );
         assert_eq!(ExchangeId::Bybit.as_str(), "bybit");
         assert_eq!(ExchangeId::from_str("nope"), None);
     }

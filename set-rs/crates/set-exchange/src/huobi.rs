@@ -92,10 +92,7 @@ impl MarketData for HuobiSpot {
     }
 
     async fn last_price(&self, symbol: &Symbol) -> Result<f64, ExchangeError> {
-        let path = format!(
-            "/market/detail/merged?symbol={}",
-            huobi_symbol(symbol)
-        );
+        let path = format!("/market/detail/merged?symbol={}", huobi_symbol(symbol));
         let v = get_json(&self.http, &self.base, &path).await?;
         let price = v
             .pointer("/tick/close")
@@ -180,7 +177,11 @@ impl HuobiPrivate {
 
     /// 从 base_url 提取 host（去掉 scheme 与路径）。
     fn host(&self) -> &str {
-        let s = self.cfg.base_url.trim_start_matches("https://").trim_start_matches("http://");
+        let s = self
+            .cfg
+            .base_url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://");
         s.split('/').next().unwrap_or(s)
     }
 
@@ -241,7 +242,14 @@ impl HuobiPrivate {
             .header("Access-Key", &self.cfg.api_key)
             .header("Signature-Version", "2")
             .header("Signature-Method", "HmacSHA256")
-            .header("Timestamp", params.iter().find(|(k, _)| k == "Timestamp").map(|(_, v)| v.as_str()).unwrap_or(""))
+            .header(
+                "Timestamp",
+                params
+                    .iter()
+                    .find(|(k, _)| k == "Timestamp")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or(""),
+            )
             .header("Signature", signature)
             .header("Content-Type", "application/json");
         if let Some(b) = body {
@@ -287,7 +295,10 @@ impl HuobiPrivate {
                             || a.get("type").is_none()
                     })
                     .and_then(|a| a.get("id"))
-                    .and_then(|id| id.as_i64().or_else(|| id.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|id| {
+                        id.as_i64()
+                            .or_else(|| id.as_str().and_then(|s| s.parse().ok()))
+                    })
                     .map(|n| n.to_string())
             })
             .ok_or_else(|| ExchangeError::Invalid("未找到现货账户 ID".into()))
@@ -376,7 +387,12 @@ impl PrivateTrading for HuobiPrivate {
         .to_string();
 
         let v = self
-            .signed(reqwest::Method::POST, "/v1/order/orders/place", &[], Some(body))
+            .signed(
+                reqwest::Method::POST,
+                "/v1/order/orders/place",
+                &[],
+                Some(body),
+            )
             .await?;
         let order_id = v
             .get("data")
@@ -400,8 +416,7 @@ impl PrivateTrading for HuobiPrivate {
             ));
         }
         let path = format!("/v1/order/orders/{order_id}/submitcancel");
-        self.signed(reqwest::Method::POST, &path, &[], None)
-            .await?;
+        self.signed(reqwest::Method::POST, &path, &[], None).await?;
         Ok(())
     }
 }
@@ -422,7 +437,10 @@ fn map_huobi_error(status: u16, text: &str) -> ExchangeError {
         .unwrap_or(status as i64);
     let msg = serde_json::from_str::<Value>(text)
         .ok()
-        .and_then(|v| v.get("err-msg").and_then(|m| m.as_str().map(str::to_string)))
+        .and_then(|v| {
+            v.get("err-msg")
+                .and_then(|m| m.as_str().map(str::to_string))
+        })
         .unwrap_or_else(|| text.chars().take(200).collect());
     ExchangeError::Api { code, msg }
 }
@@ -512,10 +530,7 @@ mod tests {
             ("AccessKey".to_string(), "k/1".to_string()),
         ];
         let q = HuobiPrivate::canonical_query(&params);
-        assert_eq!(
-            q,
-            "AccessKey=k%2F1&Timestamp=2024-01-01T00%3A00%3A00"
-        );
+        assert_eq!(q, "AccessKey=k%2F1&Timestamp=2024-01-01T00%3A00%3A00");
     }
 
     #[test]

@@ -36,28 +36,24 @@ fn main() {
     eprintln!("SET 桌面壳加载: {url}");
 
     // 单实例：再次启动时聚焦已有窗口，而不是新开一个进程/端口。
-    let builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(
-        |app, _argv, _cwd| {
+    let builder =
+        tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
-        },
-    ));
+        }));
 
     builder
         .setup(move |app| {
             let parsed: url::Url = url.parse().expect("合法的本地 URL");
-            let window = tauri::WebviewWindowBuilder::new(
-                app,
-                "main",
-                tauri::WebviewUrl::External(parsed),
-            )
-            .title("SET 控制台")
-            .inner_size(1280.0, 860.0)
-            .min_inner_size(960.0, 640.0)
-            .build()?;
+            let window =
+                tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::External(parsed))
+                    .title("SET 控制台")
+                    .inner_size(1280.0, 860.0)
+                    .min_inner_size(960.0, 640.0)
+                    .build()?;
 
             // 托盘可用时：点关闭按钮改为隐藏到托盘，由托盘菜单"退出"真正结束进程。
             if build_tray(app).is_ok() {

@@ -14,9 +14,7 @@ pub mod llm;
 pub use ai_decision::{
     parse_ai_decision, system_prompt, user_prompt, AiDecision, DecisionParseError,
 };
-pub use cards::{
-    CardDecision, CardResult, CardStore, ExperienceCard,
-};
+pub use cards::{CardDecision, CardResult, CardStore, ExperienceCard};
 pub use labels::{compute_labels, Labels, TbLabel, TradeParams};
 pub use llm::{
     mask_secret, ChatCompletion, ChatMessage, ChatRequest, LlmClient, LlmConfig, LlmError,

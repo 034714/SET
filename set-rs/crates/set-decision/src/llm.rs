@@ -33,8 +33,7 @@ impl LlmConfig {
     pub fn from_env() -> Self {
         let base_url = std::env::var("SET_LLM_BASE")
             .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
-        let model =
-            std::env::var("SET_LLM_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string());
+        let model = std::env::var("SET_LLM_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string());
         let api_key = std::env::var("AI_API_KEY")
             .or_else(|_| std::env::var("CC_KEY"))
             .unwrap_or_default();
@@ -195,7 +194,11 @@ impl LlmClient {
     }
 
     /// 发起一次聊天补全（带重试）。
-    pub async fn chat(&self, messages: Vec<ChatMessage>, json_mode: bool) -> Result<ChatCompletion, LlmError> {
+    pub async fn chat(
+        &self,
+        messages: Vec<ChatMessage>,
+        json_mode: bool,
+    ) -> Result<ChatCompletion, LlmError> {
         if self.cfg.api_key.is_empty() {
             return Err(LlmError::NoKey);
         }

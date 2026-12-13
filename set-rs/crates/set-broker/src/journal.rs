@@ -127,8 +127,14 @@ impl TradeJournal {
 
     pub fn summary(&self) -> JournalSummary {
         let closed: Vec<&TradeRecord> = self.records.iter().filter(|r| r.is_closed()).collect();
-        let wins = closed.iter().filter(|r| r.net_r.unwrap_or(0.0) > 0.0).count();
-        let losses = closed.iter().filter(|r| r.net_r.unwrap_or(0.0) < 0.0).count();
+        let wins = closed
+            .iter()
+            .filter(|r| r.net_r.unwrap_or(0.0) > 0.0)
+            .count();
+        let losses = closed
+            .iter()
+            .filter(|r| r.net_r.unwrap_or(0.0) < 0.0)
+            .count();
         let total_net_r: f64 = closed.iter().map(|r| r.net_r.unwrap_or(0.0)).sum();
         let n = closed.len();
         JournalSummary {

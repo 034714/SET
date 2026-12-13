@@ -127,7 +127,11 @@ impl RulePolicy {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuleAdjustment {
     /// 止损被移动以满足盈亏比区间。
-    SlMoved { from: f64, to: f64, reason: &'static str },
+    SlMoved {
+        from: f64,
+        to: f64,
+        reason: &'static str,
+    },
     /// TP2 被夹到不劣于 TP1。
     Tp2Clamped { from: f64, to: f64 },
 }
@@ -171,7 +175,10 @@ pub fn enforce_levels(
             _ => tp2,
         };
         if (fixed - tp2).abs() > f64::EPSILON {
-            adjustments.push(RuleAdjustment::Tp2Clamped { from: tp2, to: fixed });
+            adjustments.push(RuleAdjustment::Tp2Clamped {
+                from: tp2,
+                to: fixed,
+            });
             tp2 = fixed;
         }
     }
@@ -207,10 +214,18 @@ pub fn enforce_levels(
         }
     }
 
-    if policy.enforce_min_tp1_distance && !tp1_distance_ok(side, entry, tp1, atr, &StrategyConfig {
-        min_tp1_atr: policy.min_tp1_atr,
-        ..StrategyConfig::default()
-    }) {
+    if policy.enforce_min_tp1_distance
+        && !tp1_distance_ok(
+            side,
+            entry,
+            tp1,
+            atr,
+            &StrategyConfig {
+                min_tp1_atr: policy.min_tp1_atr,
+                ..StrategyConfig::default()
+            },
+        )
+    {
         return Err(LevelError::Tp1TooClose);
     }
 
@@ -289,7 +304,7 @@ mod tests {
     #[test]
     fn min_tp1_distance() {
         let c = cfg(); // min_tp1_atr = 3.0
-        // atr=1, 需要至少 3 点；tp1=103 恰好满足
+                       // atr=1, 需要至少 3 点；tp1=103 恰好满足
         assert!(tp1_distance_ok(Side::Long, 100.0, 103.0, 1.0, &c));
         assert!(!tp1_distance_ok(Side::Long, 100.0, 102.9, 1.0, &c));
     }
@@ -303,7 +318,13 @@ mod tests {
     fn enforce_rr_too_high_moves_sl() {
         // entry=100, tp1=103(reward3), sl=99(risk1, rr3) -> 拉远止损到 rr1.5
         let out = enforce_levels(
-            Side::Long, 100.0, 99.0, 103.0, 105.0, 0.1, &RulePolicy::default(),
+            Side::Long,
+            100.0,
+            99.0,
+            103.0,
+            105.0,
+            0.1,
+            &RulePolicy::default(),
         )
         .unwrap();
         assert!((out.sl - 98.0).abs() < 1e-9); // risk=2
@@ -315,7 +336,13 @@ mod tests {
     fn enforce_rr_too_low_moves_sl_closer() {
         // entry=100, tp1=102(reward2), sl=96(risk4, rr0.5) -> 拉近止损到 rr1.0
         let out = enforce_levels(
-            Side::Long, 100.0, 96.0, 102.0, 104.0, 0.1, &RulePolicy::default(),
+            Side::Long,
+            100.0,
+            96.0,
+            102.0,
+            104.0,
+            0.1,
+            &RulePolicy::default(),
         )
         .unwrap();
         assert!((out.sl - 98.0).abs() < 1e-9); // risk=2
@@ -325,21 +352,27 @@ mod tests {
     fn tp2_order_clamped() {
         // 多头 tp2<tp1 时夹到 tp1。
         let out = enforce_levels(
-            Side::Long, 100.0, 98.0, 103.0, 102.0, 1.0, &RulePolicy::default(),
+            Side::Long,
+            100.0,
+            98.0,
+            103.0,
+            102.0,
+            1.0,
+            &RulePolicy::default(),
         )
         .unwrap();
         assert_eq!(out.tp2, 103.0);
-        assert!(matches!(out.adjustments[0], RuleAdjustment::Tp2Clamped { .. }));
+        assert!(matches!(
+            out.adjustments[0],
+            RuleAdjustment::Tp2Clamped { .. }
+        ));
     }
 
     #[test]
     fn disabled_rules_leave_levels_untouched() {
         let p = RulePolicy::permissive();
         // 方向错误、rr 越界、tp2 倒挂，全部不报错也不修正。
-        let out = enforce_levels(
-            Side::Long, 100.0, 103.0, 97.0, 96.0, 1.0, &p,
-        )
-        .unwrap();
+        let out = enforce_levels(Side::Long, 100.0, 103.0, 97.0, 96.0, 1.0, &p).unwrap();
         assert_eq!(out.sl, 103.0);
         assert_eq!(out.tp1, 97.0);
         assert_eq!(out.tp2, 96.0);

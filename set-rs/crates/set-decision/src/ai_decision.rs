@@ -142,7 +142,12 @@ pub fn system_prompt() -> &'static str {
 ///
 /// - `recent_bars`：已格式化的最近 K 线（建议 JSON/CSV 文本）；
 /// - `cards`：检索到的相关经验卡（会被压缩成简短行）。
-pub fn user_prompt(symbol: &str, cycle: &str, recent_bars: &str, cards: &[ExperienceCard]) -> String {
+pub fn user_prompt(
+    symbol: &str,
+    cycle: &str,
+    recent_bars: &str,
+    cards: &[ExperienceCard],
+) -> String {
     let mut out = String::new();
     out.push_str(&format!("标的：{symbol}，周期：{cycle}\n"));
     out.push_str("最近 K 线（时间,开,高,低,收,量）：\n");

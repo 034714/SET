@@ -122,13 +122,14 @@ impl MarketData for BinanceSpot {
 /// 币安允许的 K 线周期（与 set-core 支持的周期取交集并补充常用项）。
 fn validate_interval(interval: &str) -> Result<(), ExchangeError> {
     const ALLOWED: &[&str] = &[
-        "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w",
-        "1M",
+        "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w", "1M",
     ];
     if ALLOWED.contains(&interval) {
         Ok(())
     } else {
-        Err(ExchangeError::Invalid(format!("不支持的 K 线周期: {interval}")))
+        Err(ExchangeError::Invalid(format!(
+            "不支持的 K 线周期: {interval}"
+        )))
     }
 }
 

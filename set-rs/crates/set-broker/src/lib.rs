@@ -20,12 +20,9 @@ pub mod types;
 pub use intent::{OrderIntent, OrderSource};
 pub use journal::{JournalSummary, TradeJournal, TradeRecord};
 pub use mode::{LiveConfirm, TradingMode};
-pub use paper::{
-    ExecutionCosts, ExitReason, ExitAdvance, ExitRecord, PaperBroker, Position,
-};
+pub use paper::{ExecutionCosts, ExitAdvance, ExitReason, ExitRecord, PaperBroker, Position};
 pub use risk::{RiskError, RiskLimits, RiskManager};
 pub use rules::{
-    enforce_levels, min_distance_ok, LevelError, RuleAdjustment, RulePolicy,
-    EnforcedLevels,
+    enforce_levels, min_distance_ok, EnforcedLevels, LevelError, RuleAdjustment, RulePolicy,
 };
 pub use types::{Account, Fill, Order, OrderKind, OrderStatus, Side};

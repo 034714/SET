@@ -8,8 +8,8 @@
 //!
 //! R = 方向符号 * (价格 - entry) / risk，risk = |entry - sl|。
 
-use set_core::model::Bar;
 use set_broker::Side;
+use set_core::model::Bar;
 
 /// 一笔成交的关键价位与所在根。
 #[derive(Debug, Clone, Copy)]
@@ -165,10 +165,7 @@ mod tests {
     #[test]
     fn long_tp_hit_and_mfe() {
         // fill_bar=0；第 1 根高点到 tp1=110，收盘 108。
-        let bars = vec![
-            b(0, 100., 101., 99., 100.),
-            b(1, 100., 110., 100., 108.),
-        ];
+        let bars = vec![b(0, 100., 101., 99., 100.), b(1, 100., 110., 100., 108.)];
         let p = long_params(100., 95., 110., 0);
         let lab = compute_labels(&bars, 1, &p).unwrap();
         assert_eq!(lab.tb_label, TbLabel::Tp);
@@ -193,10 +190,7 @@ mod tests {
     #[test]
     fn short_direction() {
         // 做空 entry=100, sl=105, tp1=90；第 1 根低点 90。
-        let bars = vec![
-            b(0, 100., 101., 99., 100.),
-            b(1, 100., 100., 90., 92.),
-        ];
+        let bars = vec![b(0, 100., 101., 99., 100.), b(1, 100., 100., 90., 92.)];
         let p = TradeParams {
             side: Side::Short,
             entry: 100.,

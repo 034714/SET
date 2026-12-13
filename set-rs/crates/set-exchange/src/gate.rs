@@ -144,8 +144,7 @@ impl PrivateConfig {
     pub fn gate_from_env() -> Option<Self> {
         let api_key = std::env::var("GATE_API_KEY").ok()?;
         let secret = std::env::var("GATE_API_SECRET").ok()?;
-        let base_url =
-            std::env::var("GATE_API_BASE").unwrap_or_else(|_| DEFAULT_BASE.to_string());
+        let base_url = std::env::var("GATE_API_BASE").unwrap_or_else(|_| DEFAULT_BASE.to_string());
         Some(Self {
             api_key,
             secret,
@@ -205,7 +204,11 @@ impl GatePrivate {
         let ts = Self::now_secs();
         let sign = self.sign(method.as_str(), &request_path, &body_hex, ts);
 
-        let url = format!("{}{}", self.cfg.base_url.trim_end_matches('/'), request_path);
+        let url = format!(
+            "{}{}",
+            self.cfg.base_url.trim_end_matches('/'),
+            request_path
+        );
         let mut req = self
             .http
             .request(method, &url)
@@ -357,7 +360,10 @@ fn map_gate_error(status: u16, text: &str) -> ExchangeError {
         .and_then(|v| v.get("label").and_then(|x| x.as_str().map(str::to_string)));
     let msg = serde_json::from_str::<Value>(text)
         .ok()
-        .and_then(|v| v.get("message").and_then(|x| x.as_str().map(str::to_string)))
+        .and_then(|v| {
+            v.get("message")
+                .and_then(|x| x.as_str().map(str::to_string))
+        })
         .unwrap_or_else(|| text.chars().take(200).collect());
     ExchangeError::Api {
         code: status as i64,

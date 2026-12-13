@@ -62,7 +62,11 @@ pub struct ExperienceCard {
 }
 
 impl ExperienceCard {
-    pub fn new(card_id: impl Into<String>, cycle: impl Into<String>, reason: impl Into<String>) -> Self {
+    pub fn new(
+        card_id: impl Into<String>,
+        cycle: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
         Self {
             card_id: card_id.into(),
             cycle: cycle.into(),
@@ -123,7 +127,11 @@ impl CardStore {
                         }
                         // 以文件所在周期兜底，防止旧数据 cycle 为空。
                         if card.cycle.is_empty() {
-                            card.cycle = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                            card.cycle = path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("")
+                                .to_string();
                         }
                         cards.push(card);
                     }
@@ -147,7 +155,10 @@ impl CardStore {
         let mut line = serde_json::to_string(card).unwrap_or_default();
         line.push('\n');
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
         f.write_all(line.as_bytes())
     }
 
@@ -238,7 +249,9 @@ impl CardStore {
     }
 
     fn rewrite_without<F: Fn(&ExperienceCard) -> bool>(&self, path: &Path, keep: F) -> bool {
-        let Some(cards) = read_all(path) else { return false };
+        let Some(cards) = read_all(path) else {
+            return false;
+        };
         let before = cards.len();
         let filtered: Vec<_> = cards.into_iter().filter(&keep).collect();
         if filtered.len() == before {
@@ -319,7 +332,13 @@ mod tests {
             .name()
             .unwrap_or("t")
             .chars()
-            .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let d = std::env::temp_dir().join(format!(
             "set_cards_{}_{}_{}",
@@ -335,7 +354,11 @@ mod tests {
     fn sample(id: &str, cycle: &str, r: f64) -> ExperienceCard {
         let mut c = ExperienceCard::new(id, cycle, "AI 理由");
         c.created_time = 1_700_000_000;
-        c.result = Some(CardResult { outcome: "止盈".into(), r: Some(r), net_r: Some(r) });
+        c.result = Some(CardResult {
+            outcome: "止盈".into(),
+            r: Some(r),
+            net_r: Some(r),
+        });
         c
     }
 
@@ -386,8 +409,11 @@ mod tests {
     #[test]
     fn old_jsonl_without_note_loads() {
         let dir = tmp_dir();
-        std::fs::write(dir.join("震荡区间.jsonl"),
-            r#"{"card_id":"old","cycle":"震荡区间","reason":"x","decision":null,"result":null}"#).unwrap();
+        std::fs::write(
+            dir.join("震荡区间.jsonl"),
+            r#"{"card_id":"old","cycle":"震荡区间","reason":"x","decision":null,"result":null}"#,
+        )
+        .unwrap();
         let store = CardStore::new(&dir);
         let c = store.get("old").unwrap();
         assert_eq!(c.note, "");

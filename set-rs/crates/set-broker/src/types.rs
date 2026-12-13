@@ -97,7 +97,10 @@ impl Order {
     }
 
     pub fn is_active(&self) -> bool {
-        matches!(self.status, OrderStatus::Pending | OrderStatus::PartiallyFilled)
+        matches!(
+            self.status,
+            OrderStatus::Pending | OrderStatus::PartiallyFilled
+        )
     }
 }
 

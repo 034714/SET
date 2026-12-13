@@ -60,7 +60,11 @@ fn open_url(url: &str) {
 
 #[cfg(not(windows))]
 fn open_url(url: &str) {
-    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
     let _ = std::process::Command::new(opener).arg(url).status();
 }
 
@@ -117,7 +121,10 @@ fn cmd_backtest(path: &str, args: &[String]) -> i32 {
     let result = BacktestRunner::new(cfg).run(&bars);
 
     println!("=== 回测结果（EMA 金叉/死叉基线，非 AI 决策）===");
-    println!("K 线: {}  信号: {}  平仓: {}", result.bars, result.signals, result.closed);
+    println!(
+        "K 线: {}  信号: {}  平仓: {}",
+        result.bars, result.signals, result.closed
+    );
     println!(
         "胜率: {:.1}%  累计净 R: {:.2}  平均: {:.2}R",
         result.win_rate * 100.0,
@@ -128,13 +135,20 @@ fn cmd_backtest(path: &str, args: &[String]) -> i32 {
             0.0
         }
     );
-    println!("生成经验卡: {} 张（Web 端回测会自动入库）", result.cards.len());
+    println!(
+        "生成经验卡: {} 张（Web 端回测会自动入库）",
+        result.cards.len()
+    );
     println!("--- 最近 10 笔 ---");
     for r in result.records.iter().rev().take(10) {
         println!(
             "#{:<3} {:<5} 入场 {:.2} SL {:.2} TP1 {:.2} TP2 {:.2} 结果 {:<6} 净R {:+.2}",
             r.order_id,
-            if r.side == set_broker::Side::Long { "多" } else { "空" },
+            if r.side == set_broker::Side::Long {
+                "多"
+            } else {
+                "空"
+            },
             r.entry,
             r.sl,
             r.tp1,
@@ -252,8 +266,18 @@ fn cmd_fetch(exchange: &str, symbol: &str, interval: &str, limit: u32) -> i32 {
         }
         match source.klines(&sym, interval, limit).await {
             Ok(bars) => {
-                println!("K 线 {interval} 共 {} 根（按时间升序，显示最后 5 根）:", bars.len());
-                for b in bars.iter().rev().take(5).collect::<Vec<_>>().into_iter().rev() {
+                println!(
+                    "K 线 {interval} 共 {} 根（按时间升序，显示最后 5 根）:",
+                    bars.len()
+                );
+                for b in bars
+                    .iter()
+                    .rev()
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                {
                     println!(
                         "  t={} O={:.2} H={:.2} L={:.2} C={:.2} V={:.2}",
                         b.time, b.open, b.high, b.low, b.close, b.volume
@@ -301,7 +325,10 @@ fn main() {
         let exchange = args.get(2).map(|s| s.as_str()).unwrap_or("binance");
         let symbol = args.get(3).map(|s| s.as_str()).unwrap_or("BTC/USDT");
         let interval = args.get(4).map(|s| s.as_str()).unwrap_or("15m");
-        let limit = args.get(5).and_then(|s| s.parse::<u32>().ok()).unwrap_or(20);
+        let limit = args
+            .get(5)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(20);
         std::process::exit(cmd_fetch(exchange, symbol, interval, limit));
     }
 
@@ -330,5 +357,7 @@ fn main() {
     let rm = RiskManager::new(RiskLimits::default());
     println!("risk: kill_switch={}", rm.is_killed());
 
-    println!("OK: core/broker/data/decision loaded (exchange client ready; GUI/backtest in progress)");
+    println!(
+        "OK: core/broker/data/decision loaded (exchange client ready; GUI/backtest in progress)"
+    );
 }

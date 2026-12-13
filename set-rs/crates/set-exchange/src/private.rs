@@ -138,7 +138,10 @@ impl BinancePrivate {
         mut params: Vec<(String, String)>,
     ) -> Result<Value, ExchangeError> {
         params.push(("timestamp".to_string(), Self::now_ms().to_string()));
-        params.push(("recvWindow".to_string(), self.cfg.recv_window_ms.to_string()));
+        params.push((
+            "recvWindow".to_string(),
+            self.cfg.recv_window_ms.to_string(),
+        ));
 
         let query = Self::build_query(&params);
         let signature = self.sign(&query);
@@ -234,10 +237,7 @@ impl PrivateTrading for BinancePrivate {
             .await?;
 
         Ok(OrderReceipt {
-            order_id: value
-                .get("orderId")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
+            order_id: value.get("orderId").and_then(|v| v.as_u64()).unwrap_or(0),
             symbol: value
                 .get("symbol")
                 .and_then(|v| v.as_str())
@@ -343,7 +343,10 @@ mod tests {
         assert_eq!(s1.len(), 64);
         assert!(s1.chars().all(|ch| ch.is_ascii_hexdigit()));
         // 与 crypto 模块直接计算一致。
-        assert_eq!(s1, hex_lower(hmac_sha256(b"secret", q.as_bytes()).as_slice()));
+        assert_eq!(
+            s1,
+            hex_lower(hmac_sha256(b"secret", q.as_bytes()).as_slice())
+        );
     }
 
     #[test]

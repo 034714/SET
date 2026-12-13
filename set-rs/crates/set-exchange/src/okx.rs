@@ -71,7 +71,9 @@ impl MarketData for OkxSpot {
         limit: u32,
     ) -> Result<Vec<Bar>, ExchangeError> {
         if limit == 0 || limit > 300 {
-            return Err(ExchangeError::Invalid("OKX candles limit 需在 1..=300".into()));
+            return Err(ExchangeError::Invalid(
+                "OKX candles limit 需在 1..=300".into(),
+            ));
         }
         let bar = map_bar(interval)?;
         let path = format!(

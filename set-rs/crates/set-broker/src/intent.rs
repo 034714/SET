@@ -136,8 +136,16 @@ mod tests {
     #[test]
     fn ai_intent_not_manual() {
         let intent = OrderIntent::new(
-            OrderSource::Ai, "BTCUSDT", Side::Short, OrderKind::Stop, 1.0,
-            Some(100.0), Some(103.0), Some(96.0), Some(92.0), 0,
+            OrderSource::Ai,
+            "BTCUSDT",
+            Side::Short,
+            OrderKind::Stop,
+            1.0,
+            Some(100.0),
+            Some(103.0),
+            Some(96.0),
+            Some(92.0),
+            0,
         );
         assert!(!intent.is_manual());
     }

@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 
 use set_broker::{
-    enforce_levels, ExitRecord, ExitReason, Order, OrderKind, PaperBroker, Side, TradeJournal,
+    enforce_levels, ExitReason, ExitRecord, Order, OrderKind, PaperBroker, Side, TradeJournal,
 };
 use set_core::model::Bar;
 use set_decision::ExperienceCard;
@@ -154,9 +154,7 @@ impl LiveEngine {
 
     /// 当前是否完全空仓且无挂单/待成交信号（可用于清理快照）。
     pub fn is_idle(&self) -> bool {
-        self.broker.position.is_none()
-            && self.broker.pending.is_empty()
-            && self.pending.is_none()
+        self.broker.position.is_none() && self.broker.pending.is_empty() && self.pending.is_none()
     }
 
     /// 已喂入的 K 线数。
@@ -454,9 +452,8 @@ mod tests {
         let mut bars = Vec::new();
         let mut price = 100.0;
         let seq = [
-            -1.0, -0.8, -0.6, -0.4, -0.2, 0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.0, 0.8,
-            0.5, 0.2, -0.1, -0.3, -0.5, -0.7, -0.9, -1.0, -0.8, -0.5, -0.2, 0.1,
-            0.4, 0.7, 1.0, 1.2, 1.1,
+            -1.0, -0.8, -0.6, -0.4, -0.2, 0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.0, 0.8, 0.5, 0.2, -0.1,
+            -0.3, -0.5, -0.7, -0.9, -1.0, -0.8, -0.5, -0.2, 0.1, 0.4, 0.7, 1.0, 1.2, 1.1,
         ];
         for (i, d) in seq.iter().enumerate() {
             let open: f64 = price;
@@ -562,10 +559,7 @@ mod tests {
         assert!(live.inject_signal(sig));
 
         let snap = live.snapshot("ai");
-        let mut restored = LiveEngine::restore(
-            snap,
-            Box::new(EmaStrategy::new(9, 21, 14)),
-        );
+        let mut restored = LiveEngine::restore(snap, Box::new(EmaStrategy::new(9, 21, 14)));
 
         assert_eq!(restored.bar_count(), live.bar_count());
         assert_eq!(restored.signals_count(), live.signals_count());

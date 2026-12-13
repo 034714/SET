@@ -22,8 +22,7 @@ pub struct BybitSpot {
 
 impl BybitSpot {
     pub fn new() -> Self {
-        let base =
-            std::env::var("BYBIT_API_BASE").unwrap_or_else(|_| DEFAULT_BASE.to_string());
+        let base = std::env::var("BYBIT_API_BASE").unwrap_or_else(|_| DEFAULT_BASE.to_string());
         Self::with_base(base)
     }
 

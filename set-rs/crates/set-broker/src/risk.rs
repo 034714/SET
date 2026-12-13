@@ -43,7 +43,11 @@ pub struct RiskManager {
 
 impl RiskManager {
     pub fn new(limits: RiskLimits) -> Self {
-        Self { limits, kill_switch: false, enabled: true }
+        Self {
+            limits,
+            kill_switch: false,
+            enabled: true,
+        }
     }
 
     /// 一键熔断：禁止所有新开仓/下单（撤单等风控动作由上层处理）。
@@ -73,11 +77,7 @@ impl RiskManager {
     }
 
     /// 下单前校验。`order_notional` 为该笔订单的名义价值。
-    pub fn approve(
-        &self,
-        order_notional: f64,
-        account: &Account,
-    ) -> Result<(), RiskError> {
+    pub fn approve(&self, order_notional: f64, account: &Account) -> Result<(), RiskError> {
         if self.kill_switch {
             return Err(RiskError::KillSwitchActive);
         }
