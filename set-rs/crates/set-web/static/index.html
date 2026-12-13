@@ -218,7 +218,7 @@
           <label>信号源</label>
           <select id="lvStrategy">
             <option value="ema">EMA 基线（无需 Key）</option>
-            <option value="ai">AI 决策（需 AI_API_KEY）</option>
+            <option value="ai">AI 决策（需在图表终端「AI」页配置模型）</option>
           </select>
         </div>
         <div style="width:110px">
@@ -614,7 +614,7 @@ let lastAiDecision=null;
 async function aiDecide(){
   const path=$('btPath').value.trim();
   if(!path){ toast('请填写 CSV 路径',true); return; }
-  $('aiResult').textContent='AI 分析中（需要已配置 AI_API_KEY）…';
+  $('aiResult').textContent='AI 分析中（需在图表终端「AI」页保存模型配置，或设置 AI_API_KEY）…';
   try{
     const d=await api('/api/ai/decide',{method:'POST',body:JSON.stringify({path, lookback:60})});
     lastAiDecision=d.decision;

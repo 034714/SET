@@ -27,7 +27,7 @@ use set_broker::{
 use set_data::{BarSource, CsvBarSource};
 use set_decision::{
     parse_ai_decision, system_prompt, user_prompt, CardStore, ChatMessage, ExperienceCard,
-    LlmClient,
+    LlmClient, LlmConfig,
 };
 use set_engine::{BacktestRunner, EngineConfig};
 
@@ -47,6 +47,38 @@ pub struct AppState {
     pub rules: Arc<Mutex<RulePolicy>>,
     pub data_dir: PathBuf,
     pub live: LiveManager,
+    /// 本地保存的 AI 模型配置（密钥仅存本机数据目录，不入库/不提交）。
+    pub ai_config: Arc<Mutex<AiConfig>>,
+    /// AI 决策历史（内存缓存 + ai_decisions.jsonl 追加持久化）。
+    pub ai_history: Arc<Mutex<Vec<AiDecisionRecord>>>,
+}
+
+/// 持久化的 AI 模型配置。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AiConfig {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub updated_at: i64,
+}
+
+/// 一条 AI 决策/分析记录。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AiDecisionRecord {
+    pub ts: i64,
+    /// manual（CSV/图表分析）或 live（实时会话）。
+    pub source: String,
+    pub symbol: String,
+    pub interval: String,
+    pub model: String,
+    pub action: String,
+    pub side: String,
+    pub entry: Option<f64>,
+    pub sl: Option<f64>,
+    pub tp1: Option<f64>,
+    pub tp2: Option<f64>,
+    pub reason: String,
+    pub raw_excerpt: String,
 }
 
 type ApiResult = Result<Json<Value>, (StatusCode, Json<Value>)>;
@@ -148,6 +180,24 @@ impl AppState {
             }
         }
 
+        let mut ai_config = AiConfig::default();
+        let ai_cfg_path = data_dir.join("ai_config.json");
+        if let Ok(text) = std::fs::read_to_string(&ai_cfg_path) {
+            if let Ok(c) = serde_json::from_str::<AiConfig>(&text) {
+                ai_config = c;
+            }
+        }
+
+        let mut ai_history = Vec::new();
+        let ai_hist_path = data_dir.join("ai_decisions.jsonl");
+        if let Ok(text) = std::fs::read_to_string(&ai_hist_path) {
+            for line in text.lines() {
+                if let Ok(r) = serde_json::from_str::<AiDecisionRecord>(line.trim()) {
+                    ai_history.push(r);
+                }
+            }
+        }
+
         Self {
             cards,
             journal: Arc::new(Mutex::new(journal)),
@@ -156,7 +206,54 @@ impl AppState {
             rules: Arc::new(Mutex::new(rules)),
             data_dir,
             live: LiveManager::new(),
+            ai_config: Arc::new(Mutex::new(ai_config)),
+            ai_history: Arc::new(Mutex::new(ai_history)),
         }
+    }
+
+    /// 构造 AI 客户端：优先使用本地保存的配置，否则回退环境变量。
+    pub fn ai_client(&self) -> LlmClient {
+        let cfg = self.ai_config.lock().unwrap().clone();
+        if !cfg.api_key.is_empty() && !cfg.base_url.is_empty() && !cfg.model.is_empty() {
+            return LlmClient::new(LlmConfig::new(cfg.base_url, cfg.model, cfg.api_key));
+        }
+        LlmClient::from_env()
+    }
+
+    fn save_ai_config(&self, cfg: &AiConfig) {
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let target = self.data_dir.join("ai_config.json");
+        let tmp = self.data_dir.join("ai_config.json.tmp");
+        if let Ok(text) = serde_json::to_string_pretty(cfg) {
+            let _ = std::fs::write(&tmp, text);
+            let _ = std::fs::remove_file(&target);
+            let _ = std::fs::rename(&tmp, &target);
+        }
+    }
+
+    /// 追加一条 AI 决策记录（内存 + jsonl 持久化），返回当前总条数。
+    pub fn append_ai_decision(&self, rec: AiDecisionRecord) -> usize {
+        let mut hist = self.ai_history.lock().unwrap();
+        hist.push(rec.clone());
+        // 仅保留最近 500 条，避免文件无限增长。
+        if hist.len() > 500 {
+            let drain = hist.len() - 500;
+            hist.drain(0..drain);
+        }
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let path = self.data_dir.join("ai_decisions.jsonl");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::io::Write;
+            if let Ok(line) = serde_json::to_string(&rec) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+        hist.len()
+    }
+
+    fn clear_ai_history(&self) {
+        self.ai_history.lock().unwrap().clear();
+        let _ = std::fs::remove_file(self.data_dir.join("ai_decisions.jsonl"));
     }
 
     fn save_rules(&self) {
@@ -511,11 +608,67 @@ async fn ai_decide(
     let symbol = req.symbol.unwrap_or_else(|| "BTCUSDT".to_string());
     let cycle = req.cycle.unwrap_or_else(|| "15m".to_string());
 
-    // 检索该周期未归档经验卡（最多 20 张，提示词内部再截断）。
-    let cards = st.cards.list(Some(&cycle), false);
-    let prompt = user_prompt(&symbol, &cycle, &format_bars(&recent), &cards);
+    run_ai_analysis(&st, &symbol, &cycle, &recent, "manual").await
+}
 
-    let client = LlmClient::from_env();
+#[derive(Deserialize)]
+struct AnalyzeBar {
+    time: i64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct AnalyzeReq {
+    symbol: Option<String>,
+    interval: Option<String>,
+    bars: Vec<AnalyzeBar>,
+    lookback: Option<usize>,
+}
+
+/// 图表终端直接提交当前 K 线进行 AI 分析（不落 CSV）。
+async fn ai_analyze(
+    State(st): State<AppState>,
+    Json(req): Json<AnalyzeReq>,
+) -> ApiResult {
+    let bars: Vec<set_core::model::Bar> = req
+        .bars
+        .into_iter()
+        .map(|b| set_core::model::Bar {
+            time: b.time,
+            open: b.open,
+            high: b.high,
+            low: b.low,
+            close: b.close,
+            volume: b.volume.unwrap_or(0.0),
+        })
+        .collect();
+    if bars.len() < 25 {
+        return Err(bad(format!("K 线不足（当前 {} 根，至少约 25 根）", bars.len())));
+    }
+    let lookback = req.lookback.unwrap_or(100).clamp(10, 500);
+    let recent: Vec<_> = bars[bars.len().saturating_sub(lookback)..].to_vec();
+    let symbol = req.symbol.unwrap_or_else(|| "BTCUSDT".to_string());
+    let cycle = req.interval.unwrap_or_else(|| "15m".to_string());
+    run_ai_analysis(&st, &symbol, &cycle, &recent, "chart").await
+}
+
+/// 调用模型、解析决策、写入历史并返回结果（CSV / 图表 / 实时共用）。
+async fn run_ai_analysis(
+    st: &AppState,
+    symbol: &str,
+    cycle: &str,
+    recent: &[set_core::model::Bar],
+    source: &str,
+) -> ApiResult {
+    // 检索该周期未归档经验卡（最多 20 张，提示词内部再截断）。
+    let cards = st.cards.list(Some(cycle), false);
+    let prompt = user_prompt(symbol, cycle, &format_bars(recent), &cards);
+
+    let client = st.ai_client();
     let model = client.config().model.clone();
     let completion = client
         .chat(
@@ -531,6 +684,22 @@ async fn ai_decide(
     let decision = parse_ai_decision(&completion.content)
         .map_err(|e| bad(format!("AI 返回无法解析: {e}；原始内容: {}", completion.content.chars().take(300).collect::<String>())))?;
 
+    st.append_ai_decision(AiDecisionRecord {
+        ts: now_secs(),
+        source: source.to_string(),
+        symbol: symbol.to_string(),
+        interval: cycle.to_string(),
+        model: model.clone(),
+        action: decision.action.clone(),
+        side: decision.side.clone(),
+        entry: decision.entry,
+        sl: decision.sl,
+        tp1: decision.tp1,
+        tp2: decision.tp2,
+        reason: decision.reason.clone(),
+        raw_excerpt: completion.content.chars().take(500).collect(),
+    });
+
     ok(json!({
         "ok": true,
         "model": model,
@@ -540,6 +709,100 @@ async fn ai_decide(
         "raw": completion.content,
         "note": "仅为 AI 分析与价位建议，不会自动下单；可在手动下单页核对后提交模拟单。",
     }))
+}
+
+#[derive(Deserialize, Default)]
+struct AiConfigReq {
+    base_url: Option<String>,
+    model: Option<String>,
+    /// 留空表示不修改已有密钥；填写则覆盖。
+    api_key: Option<String>,
+}
+
+/// 读取 AI 配置（密钥脱敏，不返回明文）。
+async fn ai_config_get(State(st): State<AppState>) -> ApiResult {
+    let cfg = st.ai_config.lock().unwrap().clone();
+    let env_key = std::env::var("AI_API_KEY")
+        .or_else(|_| std::env::var("CC_KEY"))
+        .unwrap_or_default();
+    let source = if !cfg.api_key.is_empty() {
+        "saved"
+    } else if !env_key.is_empty() {
+        "env"
+    } else {
+        "none"
+    };
+    let key = if !cfg.api_key.is_empty() {
+        cfg.api_key.clone()
+    } else {
+        env_key
+    };
+    ok(json!({
+        "base_url": if !cfg.base_url.is_empty() { cfg.base_url } else { "https://api.openai.com/v1".to_string() },
+        "model": if !cfg.model.is_empty() { cfg.model } else { "gpt-4o-mini".to_string() },
+        "has_key": !key.is_empty(),
+        "key_masked": set_decision::mask_secret(&key),
+        "source": source,
+        "updated_at": cfg.updated_at,
+    }))
+}
+
+/// 保存 AI 配置到本机数据目录。
+async fn ai_config_save(
+    State(st): State<AppState>,
+    Json(req): Json<AiConfigReq>,
+) -> ApiResult {
+    let mut cfg = st.ai_config.lock().unwrap().clone();
+    if let Some(v) = req.base_url {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            cfg.base_url = v;
+        }
+    }
+    if let Some(v) = req.model {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            cfg.model = v;
+        }
+    }
+    if let Some(k) = req.api_key {
+        let k = k.trim().to_string();
+        if !k.is_empty() {
+            cfg.api_key = k;
+        }
+    }
+    cfg.updated_at = now_secs();
+    st.save_ai_config(&cfg);
+    *st.ai_config.lock().unwrap() = cfg.clone();
+    ok(json!({
+        "ok": true,
+        "base_url": cfg.base_url,
+        "model": cfg.model,
+        "has_key": !cfg.api_key.is_empty(),
+        "key_masked": set_decision::mask_secret(&cfg.api_key),
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct AiHistoryQ {
+    limit: Option<usize>,
+}
+
+/// AI 决策历史（最新在前）。
+async fn ai_history(State(st): State<AppState>, Query(q): Query<AiHistoryQ>) -> ApiResult {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let hist = st.ai_history.lock().unwrap();
+    let mut items: Vec<_> = hist.iter().rev().take(limit).cloned().collect();
+    // 不回传完整原始返回，仅保留摘要，减少前端体积。
+    for r in &mut items {
+        r.raw_excerpt = r.raw_excerpt.chars().take(200).collect();
+    }
+    ok(json!({ "items": items, "total": hist.len() }))
+}
+
+async fn ai_history_clear(State(st): State<AppState>) -> ApiResult {
+    st.clear_ai_history();
+    ok(json!({ "ok": true }))
 }
 
 // ---------- 手动下单（仅记录模拟交易） ----------
@@ -681,6 +944,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/live/stop", post(live_stop))
         .route("/api/live/status", get(live_status))
         .route("/api/ai/decide", post(ai_decide))
+        .route("/api/ai/analyze", post(ai_analyze))
+        .route("/api/ai/config", get(ai_config_get).post(ai_config_save))
+        .route("/api/ai/history", get(ai_history))
+        .route("/api/ai/history/clear", post(ai_history_clear))
         .route("/api/orders/manual", post(manual_order))
         .with_state(state)
 }
@@ -727,4 +994,80 @@ pub async fn start_ephemeral(data_dir: PathBuf) -> std::io::Result<u16> {
         }
     });
     Ok(port)
+}
+
+#[cfg(test)]
+mod ai_persist_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "set_ai_test_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn ai_config_roundtrip_and_mask() {
+        let dir = temp_dir("cfg");
+        let st = AppState::load(dir.clone());
+        assert_eq!(st.ai_config.lock().unwrap().model, "");
+
+        let cfg = AiConfig {
+            base_url: "https://example.com/v1".into(),
+            model: "m-1".into(),
+            api_key: "sk-secret-1234".into(),
+            updated_at: 123,
+        };
+        st.save_ai_config(&cfg);
+        *st.ai_config.lock().unwrap() = cfg.clone();
+
+        let st2 = AppState::load(dir.clone());
+        let got = st2.ai_config.lock().unwrap();
+        assert_eq!(got.base_url, "https://example.com/v1");
+        assert_eq!(got.model, "m-1");
+        assert_eq!(got.api_key, "sk-secret-1234");
+        assert_eq!(set_decision::mask_secret(&got.api_key), "sk-****1234");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_history_append_reload_and_clear() {
+        let dir = temp_dir("hist");
+        let st = AppState::load(dir.clone());
+        let rec = AiDecisionRecord {
+            ts: 1,
+            source: "chart".into(),
+            symbol: "BTCUSDT".into(),
+            interval: "15m".into(),
+            model: "m".into(),
+            action: "long".into(),
+            side: "long".into(),
+            entry: Some(60000.0),
+            sl: Some(59000.0),
+            tp1: Some(61000.0),
+            tp2: None,
+            reason: "test".into(),
+            raw_excerpt: "raw".into(),
+        };
+        assert_eq!(st.append_ai_decision(rec.clone()), 1);
+        assert!(dir.join("ai_decisions.jsonl").exists());
+
+        let st2 = AppState::load(dir.clone());
+        {
+            let hist = st2.ai_history.lock().unwrap();
+            assert_eq!(hist.len(), 1);
+            assert_eq!(hist[0].symbol, "BTCUSDT");
+            assert_eq!(hist[0].entry, Some(60000.0));
+        }
+
+        st2.clear_ai_history();
+        assert_eq!(st2.ai_history.lock().unwrap().len(), 0);
+        assert!(!dir.join("ai_decisions.jsonl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

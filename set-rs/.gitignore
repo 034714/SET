@@ -11,6 +11,8 @@
 *.sqlite3
 settings.json
 model_cfg.json
+ai_config.json
+ai_decisions.jsonl
 
 # 密钥与环境变量（严禁提交）
 .env

@@ -243,6 +243,7 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
       <button data-rt="pos">持仓</button>
       <button data-rt="orders">委托</button>
       <button data-rt="fills">成交</button>
+      <button data-rt="ai">AI</button>
     </div>
     <div class="rbody">
       <!-- 下单 -->
@@ -299,6 +300,28 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
           <thead><tr><th>#</th><th>交易对</th><th>方向</th><th>入场</th><th>数量</th><th>状态</th><th>净R</th></tr></thead>
           <tbody id="fillsBody"></tbody>
         </table></div>
+      </div>
+      <!-- AI 模型与决策记录 -->
+      <div class="rpane" id="rp-ai">
+        <div class="sim-banner" style="margin-top:0">模型配置与每次 AI 决策保存在本机数据目录（<code>ai_config.json</code> / <code>ai_decisions.jsonl</code>），重启后自动复用；密钥仅存本地、不会随仓库提交。</div>
+        <label>接口地址 Base URL</label>
+        <input id="aiBase" type="text" placeholder="https://api.openai.com/v1">
+        <label>模型名 Model</label>
+        <input id="aiModel" type="text" placeholder="gpt-4o-mini">
+        <label>API Key（留空保存则不修改已有密钥）</label>
+        <input id="aiKey" type="password" autocomplete="off" placeholder="sk-...">
+        <div class="mini" id="aiCfgStatus" style="margin:6px 0 8px"></div>
+        <button class="primary" id="aiSaveBtn" style="width:100%;padding:9px">保存模型配置</button>
+        <button id="aiAnalyzeBtn" style="width:100%;margin-top:8px;padding:9px">用当前图表 K 线分析</button>
+        <div class="est" id="aiResult" style="display:none;margin-top:10px"></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin:14px 0 6px">
+          <strong style="font-size:13px">决策记录</strong>
+          <span style="display:flex;gap:6px">
+            <button class="small" id="aiRefresh">刷新</button>
+            <button class="small" id="aiClear">清空</button>
+          </span>
+        </div>
+        <div id="aiHistory" style="display:flex;flex-direction:column;gap:8px"></div>
       </div>
     </div>
   </aside>
@@ -851,11 +874,82 @@ function renderModeBanner(){
   $('modeBanner').innerHTML='当前为 <b>模拟盘/本地撮合</b>。真实交易所下单需：密钥本地加密存储、私有下单路由、二次确认与风控联调；默认禁止提币。';
 }
 
+/* ---------- AI 配置与决策记录 ---------- */
+function aiFmtTime(ts){ try{return new Date(ts*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});}catch(e){return '—';} }
+async function loadAiConfig(){
+  try{
+    const d=await api('/api/ai/config');
+    $('aiBase').value=d.base_url||''; $('aiModel').value=d.model||'';
+    const src={saved:'已保存到本机',env:'来自环境变量',none:'未配置密钥'}[d.source]||d.source;
+    $('aiCfgStatus').innerHTML = d.has_key
+      ? `<span style="color:var(--green)">● ${esc(src)}：${esc(d.key_masked||'')}</span>`
+      : `<span style="color:var(--amber)">● ${esc(src)}（在下方填写 API Key 后保存）</span>`;
+  }catch(e){ $('aiCfgStatus').innerHTML=`<span style="color:var(--red)">配置读取失败：${esc(e.message)}</span>`; }
+}
+$('aiSaveBtn').addEventListener('click',async()=>{
+  const body={base_url:$('aiBase').value.trim(),model:$('aiModel').value.trim()};
+  const k=$('aiKey').value.trim(); if(k) body.api_key=k;
+  try{
+    const d=await api('/api/ai/config',{method:'POST',body:JSON.stringify(body)});
+    $('aiKey').value='';
+    $('aiCfgStatus').innerHTML=`<span style="color:var(--green)">● 已保存：${esc(d.key_masked||'已更新')}</span>`;
+    log('AI 模型配置已保存到本机数据目录','ok');
+  }catch(e){ $('aiCfgStatus').innerHTML=`<span style="color:var(--red)">保存失败：${esc(e.message)}</span>`; }
+});
+$('aiAnalyzeBtn').addEventListener('click',async()=>{
+  if(!S.bars||S.bars.length<25){ $('aiResult').style.display='block'; $('aiResult').innerHTML='<span style="color:var(--red)">K 线不足，等待行情加载。</span>'; return; }
+  const btn=$('aiAnalyzeBtn'); btn.disabled=true; btn.textContent='AI 分析中…';
+  try{
+    const d=await api('/api/ai/analyze',{method:'POST',body:JSON.stringify({
+      symbol:S.symbol,interval:S.interval,lookback:100,bars:S.bars})});
+    const x=d.decision||{};
+    const row=(k,v)=>v==null?'':`<div class="kv"><span class="k">${k}</span><span class="v">${fmtPrice(v)}</span></div>`;
+    $('aiResult').style.display='block';
+    $('aiResult').innerHTML=`
+      <div class="kv"><span class="k">模型</span><span class="v">${esc(d.model||'')} · ${d.bars_used}根 · ${d.cards_used}张经验卡</span></div>
+      <div class="kv"><span class="k">动作/方向</span><span class="v"><b>${esc(x.action||'—')}</b> ${esc(x.side||'')}</span></div>
+      ${row('入场',x.entry)}${row('止损',x.sl)}${row('TP1',x.tp1)}${row('TP2',x.tp2)}
+      <div style="margin-top:8px;font-size:12px;line-height:1.5;color:var(--txt)">${esc(x.reason||'')}</div>
+      <div class="mini" style="margin-top:8px">仅为 AI 建议，不会自动下单；决策已存入记录。</div>`;
+    log('AI 分析完成并已记录：'+(x.action||'—'),'ok');
+    loadAiHistory();
+  }catch(e){
+    $('aiResult').style.display='block';
+    $('aiResult').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
+  }finally{ btn.disabled=false; btn.textContent='用当前图表 K 线分析'; }
+});
+async function loadAiHistory(){
+  try{
+    const d=await api('/api/ai/history?limit=50');
+    const box=$('aiHistory');
+    if(!d.items||!d.items.length){ box.innerHTML='<div class="empty">暂无 AI 决策记录。配置模型并分析后，这里会按时间倒序保存。</div>'; return; }
+    box.innerHTML=d.items.map(r=>{
+      const tag={manual:'CSV',chart:'图表',live:'实时'}[r.source]||r.source;
+      const price=(v)=>v==null?'—':fmtPrice(v);
+      return `<div style="border:1px solid var(--line);border-radius:9px;padding:8px 10px;background:var(--panel2)">
+        <div style="display:flex;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted)">
+          <span>${aiFmtTime(r.ts)} · <span class="tag">${tag}</span> ${esc(r.symbol)} ${esc(r.interval)}</span>
+          <span>${esc(r.model||'')}</span>
+        </div>
+        <div style="margin:5px 0;font-size:12.5px"><b>${esc(r.action||'—')}</b> ${esc(r.side||'')}
+          <span style="color:var(--muted)"> · 入${price(r.entry)} 损${price(r.sl)} TP1 ${price(r.tp1)}</span></div>
+        <div style="font-size:11.5px;color:var(--muted);line-height:1.45">${esc((r.reason||'').slice(0,160))}</div>
+      </div>`;
+    }).join('');
+  }catch(e){ $('aiHistory').innerHTML=`<div class="empty">记录读取失败：${esc(e.message)}</div>`; }
+}
+$('aiRefresh').addEventListener('click',loadAiHistory);
+$('aiClear').addEventListener('click',async()=>{
+  if(!confirm('确定清空本机 AI 决策历史？此操作不可恢复（不影响模型配置）。'))return;
+  try{ await api('/api/ai/history/clear',{method:'POST'}); loadAiHistory(); log('AI 决策历史已清空','warn'); }
+  catch(e){ alert('清空失败：'+e.message); }
+});
+
 /* ---------- 启动 ---------- */
 function init(){
   initChart(); renderWatch(); loadDrawings(); renderModeBanner();
   document.querySelectorAll('[data-ind]').forEach(b=>b.classList.toggle('active',S.ind[b.dataset.ind]));
-  loadBars(); loadLive(); loadTrades(); ping();
+  loadBars(); loadLive(); loadTrades(); ping(); loadAiConfig(); loadAiHistory();
   setInterval(ping,30000); setInterval(loadLive,5000); setInterval(loadTrades,8000);
   $('refreshBtn').onclick=()=>{loadBars();log('手动刷新行情');};
   $('notifyBtn').onclick=requestNotifyPermission;

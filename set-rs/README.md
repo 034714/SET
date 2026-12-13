@@ -31,11 +31,17 @@ SET.exe data inspect sample.csv
 模型观望/缺 Key/异常时自动回退 EMA，状态区会显示最近信号理由与 AI 提示。
 
 控制台「交易总览」可直接填写 CSV 路径运行回测，结果会并入交易日志并自动沉淀经验卡；
-也可点「AI 分析当前数据」调用 OpenAI 兼容模型（需 `AI_API_KEY`），返回完整价位，
+也可点「AI 分析当前数据」调用 OpenAI 兼容模型，返回完整价位，
 确认后可一键填入手动下单表单（仅模拟记录，不自动下单）。
 
+图表终端右侧「AI」页可保存模型 Base URL / 模型名 / API Key（写入本机 `ai_config.json`，
+密钥脱敏回显、不入库），并查看每次 AI 决策历史（`ai_decisions.jsonl`，最近 500 条）；
+配置保存后图表分析、CSV 分析与实时 AI 决策都会复用，详见 [`docs/AI_CONFIG.md`](docs/AI_CONFIG.md)。
+
 数据默认存于 `%APPDATA%\SET`（`cards/` 经验卡、`trades.jsonl` 交易日志、
-`settings.json` 模式与确认级别）；也可用 `--data-dir` 或环境变量 `SET_DATA_DIR` 指定。
+`settings.json` 模式与确认级别、`ai_config.json` / `ai_decisions.jsonl` AI 配置与记录）；
+也可用 `--data-dir` 或环境变量 `SET_DATA_DIR` 指定。前端资源已内嵌进单个 exe，
+无需 Node/Python 或额外配置文件。
 控制台提供：交易总览（胜率/累计 R/逐笔平仓）、经验卡增删改备注/归档/清空、
 手动下单记录、模式与实盘确认级别设置。
 

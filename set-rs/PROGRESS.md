@@ -3,11 +3,11 @@
 > 分支：`feat/rust-full-rewrite`。目标：把 Python 版 Self-Evolving Trader 迁移为
 > 多交易所、可模拟/实盘、带美观 GUI、可打包为 Windows 单 exe 的 Rust 实现。
 >
-> 本文档随迭代更新；最后更新：2026-12-13。
+> 本文档随迭代更新；最后更新：2026-12-14。
 
 ## 1. 当前状态（可编译、可测试、CI 绿）
 
-工作区 `set-rs/`，5 个 crate，**111 个单元测试全部通过**，release 构建通过；
+工作区 `set-rs/`，5 个 crate，**113 个单元测试全部通过**，release 构建通过；
 桌面端 `cargo check --features desktop` 通过（Tauri 2 单实例/托盘）。
 
 ### 规则与风控的可配置性
@@ -356,6 +356,26 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - 仍待办：真实账户/委托/成交私有路由与密钥加密；按交易所 tickSize/lotSize 精确精度；
   滑点模型；订单线拖拽的真实改单/撤单；Tauri 原生通知插件与托盘状态图标（需桌面环境验证）；
   开机自启/崩溃重启。
+
+### AI 模型配置与决策记录持久化、单 exe 数据目录审计（2026-12-14，分支 feature/chart-advanced-ui）
+
+- 模型配置：终端「AI」页可保存 OpenAI 兼容 `base_url`/`model`/`api_key` 到
+  数据目录 `ai_config.json`（原子写），读取仅回显脱敏密钥；未配置时回退
+  `SET_LLM_BASE`/`SET_LLM_MODEL`/`AI_API_KEY`/`CC_KEY`。
+- 决策历史：图表分析、CSV 分析、实时逐根 AI 决策成功后均追加到
+  `ai_decisions.jsonl`（内存最近 500 条 + 文件追加，重启重载），终端可查看/清空。
+- 新增接口：`GET/POST /api/ai/config`、`GET /api/ai/history`、
+  `POST /api/ai/history/clear`、`POST /api/ai/analyze`（直接提交当前图表 K 线）。
+- 实时会话 `live.rs` 改用 `AppState::ai_client()`，复用保存的模型并落历史。
+- 自包含审计：静态资源经 `rust-embed` 内嵌；所有运行期写入（cards/trades/rules/
+  settings/live 快照/AI 配置与历史）均位于数据目录（Windows `%APPDATA%\SET`、
+  Linux `~/.set`、`SET_DATA_DIR` 覆盖），无相对 cwd 的配置依赖；单 exe 无需
+  Node/Python/外部配置。
+- 安全：`ai_config.json`、`ai_decisions.jsonl` 已加入 `.gitignore`；当前密钥为
+  本机明文存储，后续可接系统密钥环加密（见 `docs/AI_CONFIG.md`）。
+- 测试：新增 2 个持久化往返单测（共 113 通过）；冒烟脚本新增配置保存/脱敏/历史/
+  参数校验/清空用例，全部通过；浏览器实测 AI 标签页与历史渲染。
+- 提交：`481ad26`（本地，未 push；推送目标仍待确认上游或个人 fork）。
 
 ## 6. 提交与 CI
 

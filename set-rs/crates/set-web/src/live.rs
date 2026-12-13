@@ -12,9 +12,7 @@ use serde::{Deserialize, Serialize};
 use set_broker::TradeRecord;
 use set_core::indicators::atr;
 use set_core::model::Bar;
-use set_decision::{
-    parse_ai_decision, system_prompt, user_prompt, ChatMessage, LlmClient,
-};
+use set_decision::{parse_ai_decision, system_prompt, user_prompt, ChatMessage};
 use set_engine::{DecisionMapStrategy, EngineConfig, EmaStrategy, LiveEngine, LiveSnapshot};
 use set_exchange::{ExchangeId, MarketData, MarketSource, Symbol};
 use tokio::task::JoinHandle;
@@ -501,7 +499,8 @@ async fn ai_live_decide(
     let cards = state.cards.list(Some(interval), false);
 
     let prompt = user_prompt(&symbol.ccxt(), interval, &format_bars(&recent), &cards);
-    let client = LlmClient::from_env();
+    let client = state.ai_client();
+    let model = client.config().model.clone();
     let completion = client
         .chat(
             vec![ChatMessage::system(system_prompt()), ChatMessage::user(prompt)],
@@ -512,6 +511,22 @@ async fn ai_live_decide(
 
     let decision = parse_ai_decision(&completion.content)
         .map_err(|e| format!("AI 返回无法解析: {e}"))?;
+
+    state.append_ai_decision(crate::AiDecisionRecord {
+        ts: now_secs(),
+        source: "live".to_string(),
+        symbol: symbol.ccxt(),
+        interval: interval.to_string(),
+        model,
+        action: decision.action.clone(),
+        side: decision.side.clone(),
+        entry: decision.entry,
+        sl: decision.sl,
+        tp1: decision.tp1,
+        tp2: decision.tp2,
+        reason: decision.reason.clone(),
+        raw_excerpt: completion.content.chars().take(500).collect(),
+    });
 
     if !decision.is_entry_action() {
         return Ok(Some("AI 选择观望（skip/modify/cancel）".to_string()));

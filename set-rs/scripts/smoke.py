@@ -109,6 +109,43 @@ def main():
             json.loads(raw)
             print(f"[ok] {path}")
 
+        # AI 配置持久化：初始无 key，保存后脱敏回显且不返回明文。
+        code, raw = req("GET", "/api/ai/config")
+        assert code == 200, f"ai/config code={code}"
+        cfg0 = json.loads(raw)
+        assert "api_key" not in cfg0, "配置接口不得返回明文密钥字段"
+        print("[ok] GET /api/ai/config（无明文密钥）")
+
+        code, raw = req("POST", "/api/ai/config", {
+            "base_url": "https://api.example.com/v1",
+            "model": "smoke-model",
+            "api_key": "sk-smoke-secret-1234",
+        })
+        assert code == 200, f"保存 AI 配置失败 code={code} {raw[:200]}"
+        saved = json.loads(raw)
+        assert saved.get("has_key") is True and "sk-smoke-secret" not in raw.decode(), "密钥未脱敏"
+        print("[ok] POST /api/ai/config 保存并脱敏")
+
+        code, raw = req("GET", "/api/ai/config")
+        cfg1 = json.loads(raw)
+        assert cfg1.get("source") == "saved" and cfg1.get("model") == "smoke-model", "配置未持久化"
+        print("[ok] AI 配置已落盘（source=saved）")
+
+        code, raw = req("GET", "/api/ai/history?limit=10")
+        assert code == 200 and isinstance(json.loads(raw).get("items"), list), "历史接口异常"
+        print("[ok] GET /api/ai/history")
+
+        code, _ = req("POST", "/api/ai/analyze", {
+            "symbol": "BTCUSDT", "interval": "15m",
+            "bars": [{"time": 1, "open": 1, "high": 1, "low": 1, "close": 1, "volume": 1}],
+        })
+        assert code == 400, f"K 线不足应返回 400，实际 {code}"
+        print("[ok] /api/ai/analyze K 线不足返回 400")
+
+        code, _ = req("POST", "/api/ai/history/clear")
+        assert code == 200, "清空历史失败"
+        print("[ok] POST /api/ai/history/clear")
+
         cid = f"smoke-{int(time.time()*1000)}"
         order = {
             "symbol": "BTCUSDT", "side": "long", "kind": "limit",
