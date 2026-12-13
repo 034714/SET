@@ -110,6 +110,9 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
     写入本地交易日志；明确标注当前不发送真实订单。
   - **设置**：回测/模拟/实盘模式 + 实盘确认级别（none/single/double），
     前端按级别执行 0/1/2 次确认；安全底线不关闭。
+  - **下单规则开关**：方向一致性、盈亏比区间、TP2 顺序、最小 ATR 点距可逐项
+    开关，盈亏比上下限与 ATR 倍数可调（`GET/PUT /api/rules`，持久化 `rules.json`）；
+    仅作用于 AI 单，手动单默认不自动修正。
 - 持久化：`cards/<周期>.jsonl`、`trades.jsonl`、`settings.json`（默认
   `%APPDATA%/SET`，可用 `--data-dir`/`SET_DATA_DIR` 覆盖），重启不丢。
 - 已在 Linux 本机用 curl 端到端验证：健康检查、卡片增/查/备注/删除、

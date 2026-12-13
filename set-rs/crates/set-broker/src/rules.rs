@@ -80,7 +80,8 @@ pub fn tp1_distance_ok(
 ///
 /// 关闭某一项后，对应约束不再报错/不再自动修正；这是给回测与自定义策略的
 /// 逃生口。注意：价格有限性、非零风险等基础合法性始终保留。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct RulePolicy {
     /// 校验多空方向（多头 tp1>entry、sl<entry；空头相反）。
     pub enforce_direction: bool,

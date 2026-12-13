@@ -178,7 +178,35 @@
         确认级别只控制弹窗次数；<b>熔断、日亏停机、密钥仅读取+交易权限、禁止提币、IP 白名单</b>等安全底线不会被关闭。
         实盘下单能力将在交易所私有接口与风控联调后开放。
       </p>
-      <div style="margin-top:14px"><button class="primary" onclick="saveMode()">保存设置</button></div>
+      <div style="margin-top:14px"><button class="primary" onclick="saveMode()">保存模式设置</button></div>
+    </div>
+
+    <div class="panel" style="max-width:640px">
+      <h2>AI 下单规则（可逐项关闭 / 调参）</h2>
+      <p class="hint">
+        这些规则作用于 <b>AI 生成的订单</b>；手动下单/改价默认不被自动修正。
+        关闭后对应约束不再报错或自动改价，仅保留价格为正、数量为正等基础合法性。
+      </p>
+      <label class="row" style="margin:8px 0;color:var(--txt)">
+        <input type="checkbox" id="rDirection" style="width:auto"> 方向一致性（多头 TP1&gt;入场、SL&lt;入场；空头相反）
+      </label>
+      <label class="row" style="margin:8px 0;color:var(--txt)">
+        <input type="checkbox" id="rRr" style="width:auto"> 盈亏比区间约束（越界时移动止损把 R 拉回区间）
+      </label>
+      <label class="row" style="margin:8px 0;color:var(--txt)">
+        <input type="checkbox" id="rTp2" style="width:auto"> TP2 不劣于 TP1（多头 TP2≥TP1，空头相反）
+      </label>
+      <label class="row" style="margin:8px 0;color:var(--txt)">
+        <input type="checkbox" id="rMinDist" style="width:auto"> TP1 最小 ATR 点距（仅拒绝，不自动改价）
+      </label>
+      <div class="grid2" style="margin-top:12px">
+        <div><label>盈亏比下限 rr_min</label><input id="rRrMin" type="number" step="0.1"></div>
+        <div><label>盈亏比上限 rr_max</label><input id="rRrMax" type="number" step="0.1"></div>
+      </div>
+      <div style="max-width:240px"><label>最小 TP1 距离（ATR 倍数）</label>
+        <input id="rMinAtr" type="number" step="0.1"></div>
+      <div style="margin-top:14px"><button class="primary" onclick="saveRules()">保存规则</button>
+        <button class="small" onclick="resetRules()">恢复默认</button></div>
     </div>
   </section>
 </main>
@@ -342,7 +370,40 @@ async function saveMode(){
   toast('设置已保存'); loadMode();
 }
 
-async function loadAll(){ await loadMode(); await loadTrades(); await loadCards(); }
+async function loadRules(){
+  const r = await api('/api/rules');
+  $('rDirection').checked = !!r.enforce_direction;
+  $('rRr').checked = !!r.enforce_rr;
+  $('rTp2').checked = !!r.enforce_tp2_order;
+  $('rMinDist').checked = !!r.enforce_min_tp1_distance;
+  $('rRrMin').value = r.rr_min ?? 1.0;
+  $('rRrMax').value = r.rr_max ?? 1.5;
+  $('rMinAtr').value = r.min_tp1_atr ?? 3.0;
+}
+async function saveRules(){
+  const body = {
+    enforce_direction: $('rDirection').checked,
+    enforce_rr: $('rRr').checked,
+    enforce_tp2_order: $('rTp2').checked,
+    enforce_min_tp1_distance: $('rMinDist').checked,
+    rr_min: parseFloat($('rRrMin').value),
+    rr_max: parseFloat($('rRrMax').value),
+    min_tp1_atr: parseFloat($('rMinAtr').value)
+  };
+  try{
+    await api('/api/rules',{method:'POST',body:JSON.stringify(body)});
+    toast('规则已保存');
+  }catch(e){ toast(e.message,true); }
+}
+async function resetRules(){
+  const d = await api('/api/rules',{method:'POST',body:JSON.stringify({
+    enforce_direction:true, enforce_rr:true, enforce_tp2_order:true,
+    enforce_min_tp1_distance:true, rr_min:1.0, rr_max:1.5, min_tp1_atr:3.0
+  })});
+  await loadRules(); toast('已恢复默认规则');
+}
+
+async function loadAll(){ await loadMode(); await loadRules(); await loadTrades(); await loadCards(); }
 loadAll();
 </script>
 </body>

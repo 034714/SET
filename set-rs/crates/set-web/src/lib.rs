@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use set_broker::{
-    LiveConfirm, OrderKind, Side, TradeJournal, TradeRecord, TradingMode,
+    LiveConfirm, OrderKind, RulePolicy, Side, TradeJournal, TradeRecord, TradingMode,
 };
 use set_decision::{CardStore, ExperienceCard};
 
@@ -33,6 +33,7 @@ pub struct AppState {
     pub journal: Arc<Mutex<TradeJournal>>,
     pub mode: Arc<Mutex<TradingMode>>,
     pub confirm: Arc<Mutex<LiveConfirm>>,
+    pub rules: Arc<Mutex<RulePolicy>>,
     pub data_dir: PathBuf,
 }
 
@@ -102,6 +103,14 @@ impl AppState {
             journal = TradeJournal::from_records(records);
         }
 
+        let mut rules = RulePolicy::default();
+        let rules_path = data_dir.join("rules.json");
+        if let Ok(text) = std::fs::read_to_string(&rules_path) {
+            if let Ok(r) = serde_json::from_str::<RulePolicy>(&text) {
+                rules = r;
+            }
+        }
+
         let mut mode = TradingMode::Paper;
         let mut confirm = LiveConfirm::default();
         let settings_path = data_dir.join("settings.json");
@@ -121,8 +130,18 @@ impl AppState {
             journal: Arc::new(Mutex::new(journal)),
             mode: Arc::new(Mutex::new(mode)),
             confirm: Arc::new(Mutex::new(confirm)),
+            rules: Arc::new(Mutex::new(rules)),
             data_dir,
         }
+    }
+
+    fn save_rules(&self) {
+        let rules = self.rules.lock().unwrap();
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let _ = std::fs::write(
+            self.data_dir.join("rules.json"),
+            serde_json::to_string_pretty(&*rules).unwrap_or_default(),
+        );
     }
 
     fn save_settings(&self) {
@@ -265,6 +284,25 @@ async fn set_mode(State(st): State<AppState>, Json(req): Json<ModeReq>) -> ApiRe
     }))
 }
 
+// ---------- 下单规则开关 ----------
+
+async fn get_rules(State(st): State<AppState>) -> ApiResult {
+    ok(serde_json::to_value(&*st.rules.lock().unwrap()).unwrap_or_else(|_| json!({})))
+}
+
+async fn set_rules(State(st): State<AppState>, Json(req): Json<RulePolicy>) -> ApiResult {
+    // 基础数值合法性：盈亏比上下限为正且下限<=上限。
+    if !(req.rr_min > 0.0) || !(req.rr_max > 0.0) || req.rr_min > req.rr_max {
+        return Err(bad("盈亏比区间需满足 0 < 下限 <= 上限"));
+    }
+    if !(req.min_tp1_atr >= 0.0) {
+        return Err(bad("最小 TP1 ATR 倍数不能为负"));
+    }
+    *st.rules.lock().unwrap() = req.clone();
+    st.save_rules();
+    ok(json!({ "ok": true, "rules": req }))
+}
+
 // ---------- 手动下单（仅记录模拟交易） ----------
 
 async fn manual_order(
@@ -358,6 +396,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/trades", get(list_trades))
         .route("/api/trades/summary", get(trades_summary))
         .route("/api/mode", get(get_mode).post(set_mode))
+        .route("/api/rules", get(get_rules).post(set_rules))
         .route("/api/orders/manual", post(manual_order))
         .with_state(state)
 }
