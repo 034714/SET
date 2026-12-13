@@ -7,7 +7,7 @@
 use crate::types::Side;
 
 /// 一笔完整交易（开仓到平仓）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TradeRecord {
     pub order_id: u64,
     pub symbol: String,
@@ -69,7 +69,7 @@ impl TradeRecord {
 }
 
 /// 日志汇总。
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct JournalSummary {
     pub total: usize,
     pub closed: usize,
@@ -90,6 +90,11 @@ pub struct TradeJournal {
 impl TradeJournal {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 从持久化的记录重建（启动时加载 trades.jsonl）。
+    pub fn from_records(records: Vec<TradeRecord>) -> Self {
+        Self { records }
     }
 
     pub fn open(&mut self, rec: TradeRecord) {

@@ -2,7 +2,26 @@
 
 本目录是 Self-Evolving Trader 的 **Rust 全量重写**工作区。Python 版（仓库根目录的 `sim/`、`web/`、`microstructure/`）保留为**行为基准与参考实现**，在 Rust 各模块通过一致性测试前不删除。
 
-> 状态：早期地基。当前仅 `set-core`（配置、周期、EMA/ATR、数据模型），**尚未接入行情、交易、AI 与界面**。本目录代码在无第三方依赖下编写；由于开发环境未安装 Rust 工具链，尚未在此编译，请以本地 `cargo test` 结果为准。
+> 状态：核心地基 + 模拟撮合/风控/规则/标签/LLM 客户端 + 本地 Web 控制台已完成，
+> 70 个单测通过；回测 Runner、交易所私有下单、原生 GUI 仍在迁移中。
+
+## 快速开始（Windows 单 exe）
+
+从 GitHub Actions 产物下载 `SET-windows-x86_64`（解压得到 `SET.exe`），双击运行，
+或在命令行执行：
+
+```powershell
+SET.exe serve                 # 启动控制台并自动打开浏览器（默认 127.0.0.1:8777）
+SET.exe serve --port 9000 --no-open
+SET.exe data inspect sample.csv
+```
+
+数据默认存于 `%APPDATA%\SET`（`cards/` 经验卡、`trades.jsonl` 交易日志、
+`settings.json` 模式与确认级别）；也可用 `--data-dir` 或环境变量 `SET_DATA_DIR` 指定。
+控制台提供：交易总览（胜率/累计 R/逐笔平仓）、经验卡增删改备注/归档/清空、
+手动下单记录、模式与实盘确认级别设置。
+
+> 当前手动下单仅写入本地模拟日志，**不会真实下单**；真实交易所私有接口接入后开放。
 
 ## 构建与测试（Windows）
 

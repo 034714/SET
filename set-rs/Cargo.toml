@@ -13,6 +13,7 @@ members = [
     "crates/set-data",
     "crates/set-exchange",
     "crates/set-decision",
+    "crates/set-web",
     "crates/set-cli",
 ]
 resolver = "2"
@@ -30,6 +31,8 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 csv = "1"
+axum = "0.8"
+rust-embed = "8"
 
 [profile.release]
 opt-level = 3

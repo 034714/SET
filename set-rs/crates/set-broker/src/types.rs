@@ -1,7 +1,8 @@
 //! 订单、成交与账户类型。
 
 /// 多空方向。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Side {
     Long,
     Short,
@@ -17,14 +18,26 @@ impl Side {
 }
 
 /// 订单类型。当前模拟引擎主要使用限价/止损（对应 Python 的 place_limit/place_stop）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OrderKind {
     Market,
     Limit,
     Stop,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl OrderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OrderKind::Market => "market",
+            OrderKind::Limit => "limit",
+            OrderKind::Stop => "stop",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OrderStatus {
     Pending,
     PartiallyFilled,

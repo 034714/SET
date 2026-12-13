@@ -41,6 +41,7 @@ pub struct CardResult {
 /// 旧 JSONL 没有时按默认值读取。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExperienceCard {
+    #[serde(default)]
     pub card_id: String,
     #[serde(default)]
     pub cycle: String,

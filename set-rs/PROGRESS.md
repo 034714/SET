@@ -98,6 +98,25 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 > 剩余仓位以原止损扛到 TP2（与 Python 一致）。手动改价入口与上述存储/日志的
 > GUI 绑定将在界面阶段完成；当前为可单测的后端能力。
 
+## 4.2 本地 Web 控制台（本轮新增，可直接体验）
+
+- 新 crate `set-web`（axum + rust-embed，静态页面内嵌，单 exe 无外部资源），
+  CLI 新增 `serve [--port] [--data-dir] [--no-open]`，启动后自动开浏览器。
+- 页面四个标签：
+  - **交易总览**：总交易/已平仓/持仓中/胜率/累计净 R/平均 R，逐笔展示方向、
+    入场、SL、TP1/TP2、数量、开平仓时间、结果与净 R。
+  - **经验卡**：按周期筛选、显示已归档、编辑备注、归档/恢复、删除、清空。
+  - **手动下单**：多空/订单类型/数量/入场/SL/TP1/TP2，方向性提示（不强制阻断），
+    写入本地交易日志；明确标注当前不发送真实订单。
+  - **设置**：回测/模拟/实盘模式 + 实盘确认级别（none/single/double），
+    前端按级别执行 0/1/2 次确认；安全底线不关闭。
+- 持久化：`cards/<周期>.jsonl`、`trades.jsonl`、`settings.json`（默认
+  `%APPDATA%/SET`，可用 `--data-dir`/`SET_DATA_DIR` 覆盖），重启不丢。
+- 已在 Linux 本机用 curl 端到端验证：健康检查、卡片增/查/备注/删除、
+  手动下单、汇总、模式切换、重启持久化、参数校验。
+- CI（`.github/workflows/ci.yml`）Windows 产物改为 `SET.exe` 并附带使用说明，
+  打包为 `SET-windows-x86_64`；release 单文件约 1.9 MB（strip + thin LTO）。
+
 ## 5. 已知差异与风险
 
 - 成交当根的精细区间推断（Python `_entry_bar_exit`）目前用统一保守 OHLC 规则，

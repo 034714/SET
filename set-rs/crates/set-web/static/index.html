@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SET 控制台</title>
+<style>
+  :root{
+    --bg:#0e1418; --panel:#161f26; --panel2:#1d2932; --line:#2a3944;
+    --txt:#e6eef3; --muted:#8aa0ad; --teal:#2dd4bf; --amber:#f5b544;
+    --red:#f06a6a; --green:#4ade80; --blue:#5eb6ff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);
+    font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;font-size:14px}
+  header{display:flex;align-items:center;gap:14px;padding:14px 22px;border-bottom:1px solid var(--line);
+    background:linear-gradient(180deg,#132029,#0e1418);position:sticky;top:0;z-index:5}
+  header h1{font-size:17px;margin:0;letter-spacing:.5px}
+  header .sub{color:var(--muted);font-size:12px}
+  .badge{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--line)}
+  .b-paper{color:var(--blue);border-color:#2c4a63;background:#152635}
+  .b-live{color:var(--red);border-color:#5a2b2b;background:#2c1717}
+  .b-backtest{color:var(--muted);background:#1a232a}
+  .spacer{flex:1}
+  button{cursor:pointer;border:1px solid var(--line);background:var(--panel2);color:var(--txt);
+    padding:7px 14px;border-radius:8px;font-size:13px;transition:.15s}
+  button:hover{border-color:var(--teal);color:var(--teal)}
+  button.primary{background:#0f3d38;border-color:#1c6b62;color:#a7f3ea}
+  button.primary:hover{background:#14504a}
+  button.danger:hover{border-color:var(--red);color:var(--red)}
+  button.small{padding:3px 9px;font-size:12px}
+  nav{display:flex;gap:6px;padding:12px 22px 0}
+  nav button{border-radius:8px 8px 0 0;border-bottom:none;background:transparent;color:var(--muted)}
+  nav button.active{background:var(--panel);color:var(--teal);border-color:var(--line)}
+  main{padding:18px 22px 60px;max-width:1180px;margin:0 auto}
+  .tab{display:none}
+  .tab.active{display:block}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px}
+  .stat{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+  .stat .k{color:var(--muted);font-size:12px}
+  .stat .v{font-size:24px;font-weight:700;margin-top:4px}
+  .pos{color:var(--green)} .neg{color:var(--red)}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+  .panel h2{margin:0 0 12px;font-size:15px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+  th{color:var(--muted);font-weight:600;font-size:12px}
+  tr:hover td{background:#142029}
+  .muted{color:var(--muted)}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}
+  input,select,textarea{width:100%;background:var(--bg);border:1px solid var(--line);color:var(--txt);
+    border-radius:8px;padding:9px 10px;font-size:13px;font-family:inherit}
+  textarea{min-height:64px;resize:vertical}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .card-item{border:1px solid var(--line);border-radius:10px;padding:13px 14px;margin-bottom:12px;background:var(--panel2)}
+  .card-item.archived{opacity:.55}
+  .card-head{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
+  .card-id{font-family:ui-monospace,monospace;font-size:12px;color:var(--muted)}
+  .tag{font-size:11px;padding:2px 8px;border-radius:999px;background:#22313b;color:var(--muted)}
+  .reason{margin:6px 0;line-height:1.55}
+  .levels{font-size:12px;color:var(--muted);display:flex;gap:14px;flex-wrap:wrap;margin:6px 0}
+  .note-box{margin-top:8px}
+  .actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+  .warn{background:#33270f;border:1px solid #5a4416;color:var(--amber);padding:9px 12px;border-radius:8px;margin:10px 0;font-size:13px}
+  .hint{color:var(--muted);font-size:12px;line-height:1.6}
+  .empty{color:var(--muted);text-align:center;padding:34px 0}
+  .toast{position:fixed;right:22px;bottom:22px;background:#14352f;border:1px solid #1c6b62;color:#a7f3ea;
+    padding:11px 16px;border-radius:10px;opacity:0;transform:translateY(8px);transition:.25s;z-index:50}
+  .toast.show{opacity:1;transform:none}
+  .toast.err{background:#3a1c1c;border-color:#7a2e2e;color:#fca5a5}
+  @media(max-width:760px){.grid2{grid-template-columns:1fr}main{padding:14px}}
+</style>
+</head>
+<body>
+<header>
+  <h1>SET 控制台</h1>
+  <span class="sub">Self-Evolving Trader · 本地模拟/记录</span>
+  <span class="spacer"></span>
+  <span id="modeBadge" class="badge b-paper">模拟盘</span>
+  <span id="confirmBadge" class="badge">确认：单次</span>
+  <button class="small" onclick="loadAll()">刷新</button>
+</header>
+
+<nav>
+  <button class="active" data-tab="trades" onclick="switchTab('trades')">交易总览</button>
+  <button data-tab="cards" onclick="switchTab('cards')">经验卡</button>
+  <button data-tab="manual" onclick="switchTab('manual')">手动下单</button>
+  <button data-tab="settings" onclick="switchTab('settings')">设置</button>
+</nav>
+
+<main>
+  <!-- 交易总览 -->
+  <section id="tab-trades" class="tab active">
+    <div class="cards" id="summaryCards"></div>
+    <div class="panel">
+      <h2>交易记录（AI / 手动）</h2>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr>
+            <th>#</th><th>交易对</th><th>方向</th><th>入场</th><th>止损</th><th>TP1</th><th>TP2</th>
+            <th>数量</th><th>开仓时间</th><th>状态</th><th>平仓价/时间</th><th>结果</th><th>净 R</th>
+          </tr></thead>
+          <tbody id="tradesBody"></tbody>
+        </table>
+      </div>
+      <div id="tradesEmpty" class="empty">暂无交易记录。AI 回测/模拟产生成交后会显示在这里；也可在「手动下单」记录一笔。</div>
+    </div>
+  </section>
+
+  <!-- 经验卡 -->
+  <section id="tab-cards" class="tab">
+    <div class="panel">
+      <div class="row" style="justify-content:space-between">
+        <h2 style="margin:0">经验卡（可备注 / 归档 / 删除 / 清空）</h2>
+        <div class="row">
+          <select id="cycleFilter" onchange="loadCards()" style="width:auto">
+            <option value="">全部周期</option>
+          </select>
+          <label class="row" style="margin:0;color:var(--muted)">
+            <input type="checkbox" id="showArchived" onchange="loadCards()" style="width:auto"> 显示已归档
+          </label>
+          <button class="small danger" onclick="clearCards()">清空当前周期</button>
+        </div>
+      </div>
+      <div id="cardsList" style="margin-top:14px"></div>
+    </div>
+  </section>
+
+  <!-- 手动下单 -->
+  <section id="tab-manual" class="tab">
+    <div class="panel">
+      <h2>手动下单 / 改价记录</h2>
+      <p class="hint">这里用于记录你手动设定的入场、止损与两档止盈。人工单默认不被 AI 规则自动修正；
+      当前仅写入本地模拟交易日志，<b>不会向交易所发送真实订单</b>（私有交易接口接入后开放）。</p>
+      <div class="grid2">
+        <div>
+          <label>交易对</label><input id="mSymbol" value="BTCUSDT">
+          <label>方向</label>
+          <select id="mSide"><option value="long">做多 Long</option><option value="short">做空 Short</option></select>
+          <label>订单类型</label>
+          <select id="mKind"><option value="limit">限价 Limit</option><option value="stop">止损 Stop</option><option value="market">市价 Market</option></select>
+          <label>数量</label><input id="mQty" type="number" step="any" value="0.1">
+          <label>入场价</label><input id="mEntry" type="number" step="any" placeholder="例如 60000">
+        </div>
+        <div>
+          <label>止损 SL</label><input id="mSl" type="number" step="any">
+          <label>止盈 1 TP1（平半仓）</label><input id="mTp1" type="number" step="any">
+          <label>止盈 2 TP2（剩余仓位）</label><input id="mTp2" type="number" step="any">
+          <div class="hint" style="margin-top:14px">
+            止盈机制：TP1 触发时平掉一半仓位，剩余仓位保留原止损并继续看向 TP2；
+            若 TP2 与 TP1 相同则同价收尾。
+          </div>
+        </div>
+      </div>
+      <div id="manualWarn"></div>
+      <div style="margin-top:14px"><button class="primary" onclick="submitManual()">记录这笔交易</button></div>
+    </div>
+  </section>
+
+  <!-- 设置 -->
+  <section id="tab-settings" class="tab">
+    <div class="panel" style="max-width:640px">
+      <h2>交易模式与实盘确认</h2>
+      <label>当前模式</label>
+      <select id="setMode">
+        <option value="backtest">回测 Backtest（不接行情/不下单）</option>
+        <option value="paper">模拟盘 Paper（本地撮合，默认）</option>
+        <option value="live">实盘 Live（需交易所私有接口，当前未开放下单）</option>
+      </select>
+      <label>切换到实盘的确认强度</label>
+      <select id="setConfirm">
+        <option value="none">不弹确认（仅手动切换；不推荐）</option>
+        <option value="single" selected>单次确认（默认）</option>
+        <option value="double">两次确认（最保守）</option>
+      </select>
+      <p class="hint">
+        确认级别只控制弹窗次数；<b>熔断、日亏停机、密钥仅读取+交易权限、禁止提币、IP 白名单</b>等安全底线不会被关闭。
+        实盘下单能力将在交易所私有接口与风控联调后开放。
+      </p>
+      <div style="margin-top:14px"><button class="primary" onclick="saveMode()">保存设置</button></div>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+function toast(msg, isErr){ const t=$('toast'); t.textContent=msg; t.className='toast show'+(isErr?' err':'');
+  setTimeout(()=>t.className='toast',2600); }
+function fmtTime(sec){ if(!sec) return '—'; const d=new Date(sec*1000);
+  return d.toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}); }
+function fmtR(v){ if(v===null||v===undefined) return '—'; return (v>0?'+':'')+Number(v).toFixed(2)+'R'; }
+function esc(s){ return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+function switchTab(name){
+  document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));
+  document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active',t.id==='tab-'+name));
+  if(name==='cards') loadCards();
+  if(name==='trades') loadTrades();
+}
+
+async function api(path, opts){
+  const r = await fetch(path, Object.assign({headers:{'Content-Type':'application/json'}}, opts));
+  const data = await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(data.error||('HTTP '+r.status));
+  return data;
+}
+
+async function loadMode(){
+  const d = await api('/api/mode');
+  const map={backtest:['回测','b-backtest'],paper:['模拟盘','b-paper'],live:['实盘','b-live']};
+  const [txt,cls]=map[d.mode]||['—',''];
+  const b=$('modeBadge'); b.textContent=txt; b.className='badge '+cls;
+  const cmap={none:'无确认',single:'单次确认',double:'两次确认'};
+  $('confirmBadge').textContent='确认：'+(cmap[d.confirm]||d.confirm);
+  $('setMode').value=d.mode; $('setConfirm').value=d.confirm;
+}
+
+async function loadTrades(){
+  const [list,sum] = await Promise.all([api('/api/trades'), api('/api/trades/summary')]);
+  const body=$('tradesBody'); body.innerHTML='';
+  $('tradesEmpty').style.display = list.trades.length ? 'none':'block';
+  list.trades.slice().reverse().forEach(t=>{
+    const closed=t.closed_time;
+    const tr=document.createElement('tr');
+    tr.innerHTML=`<td>${t.order_id}</td><td>${esc(t.symbol)}</td>
+      <td style="color:${t.side==='long'?'var(--green)':'var(--red)'}">${t.side==='long'?'多':'空'}</td>
+      <td>${t.entry??'—'}</td><td>${t.sl||'—'}</td><td>${t.tp1||'—'}</td><td>${t.tp2||'—'}</td>
+      <td>${t.qty}</td><td>${fmtTime(t.opened_time)}</td>
+      <td>${closed?'<span class="muted">已平仓</span>':'<span style="color:var(--amber)">持仓中</span>'}</td>
+      <td>${t.exit_price??'—'}<br><span class="muted">${fmtTime(t.closed_time)}</span></td>
+      <td>${esc(t.outcome||'—')}</td>
+      <td class="${t.net_r>0?'pos':(t.net_r<0?'neg':'')}">${fmtR(t.net_r)}</td>`;
+    body.appendChild(tr);
+  });
+  const s=sum||{};
+  const stats=[
+    ['总交易',s.total??0],['已平仓',s.closed??0],['持仓中',s.open??0],
+    ['胜率',s.closed?((s.win_rate*100).toFixed(1)+'%'):'—'],
+    ['累计净 R',fmtR(s.total_net_r)],['平均 R',fmtR(s.avg_net_r)]
+  ];
+  $('summaryCards').innerHTML=stats.map(([k,v])=>
+    `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+}
+
+async function loadCards(){
+  const cycle=$('cycleFilter').value;
+  const archived=$('showArchived').checked;
+  const q=new URLSearchParams();
+  if(cycle) q.set('cycle',cycle);
+  q.set('archived',archived?'true':'false');
+  const d=await api('/api/cards?'+q.toString());
+  const list=d.cards||[];
+  // 周期下拉
+  const cycles=[...new Set(list.map(c=>c.cycle).filter(Boolean))];
+  const cur=$('cycleFilter').value;
+  $('cycleFilter').innerHTML='<option value="">全部周期</option>'+
+    cycles.map(c=>`<option value="${esc(c)}"${c===cur?' selected':''}>${esc(c)}</option>`).join('');
+  const box=$('cardsList');
+  if(!list.length){ box.innerHTML='<div class="empty">暂无经验卡。AI 完成一段行情复盘后会自动沉淀；也可在此手动记录。</div>'; return; }
+  box.innerHTML=list.map(c=>{
+    const dec=c.decision||{}, res=c.result||{};
+    const levels=[dec.entry?`入场 ${dec.entry}`:'',dec.sl?`止损 ${dec.sl}`:'',
+      dec.tp1?`TP1 ${dec.tp1}`:'',dec.tp2?`TP2 ${dec.tp2}`:''].filter(Boolean).join(' · ');
+    return `<div class="card-item ${c.archived?'archived':''}" data-id="${esc(c.card_id)}">
+      <div class="card-head">
+        <span class="tag">${esc(c.cycle||'未分类')}</span>
+        <span class="card-id">${esc(c.card_id)}</span>
+        ${c.archived?'<span class="tag">已归档</span>':''}
+        <span style="flex:1"></span>
+        <span class="muted">${fmtTime(c.created_time)}</span>
+      </div>
+      <div class="reason">${esc(c.reason||'（无理由）')}</div>
+      ${levels?`<div class="levels">${esc(levels)} ${res.outcome?`· 结果 ${esc(res.outcome)}`:''}
+        ${res.net_r!=null?`· <b class="${res.net_r>0?'pos':'neg'}">${fmtR(res.net_r)}</b>`:''}</div>`:''}
+      <div class="note-box">
+        <label>我的备注 / 记忆说明</label>
+        <textarea id="note-${esc(c.card_id)}" placeholder="记录你对这张卡的理解、修正或使用条件…">${esc(c.note||'')}</textarea>
+      </div>
+      <div class="actions">
+        <button class="small primary" onclick="saveNote('${esc(c.card_id)}')">保存备注</button>
+        <button class="small" onclick="toggleArchive('${esc(c.card_id)}',${!c.archived})">${c.archived?'恢复':'归档'}</button>
+        <button class="small danger" onclick="deleteCard('${esc(c.card_id)}')">删除</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function saveNote(id){
+  const note=$('note-'+id).value;
+  await api(`/api/cards/${encodeURIComponent(id)}/note`,{method:'POST',body:JSON.stringify({note})});
+  toast('备注已保存');
+}
+async function toggleArchive(id,archived){
+  await api(`/api/cards/${encodeURIComponent(id)}/archive`,{method:'POST',body:JSON.stringify({archived})});
+  loadCards();
+}
+async function deleteCard(id){
+  if(!confirm('确定删除这张经验卡？此操作不可恢复。')) return;
+  await api(`/api/cards/${encodeURIComponent(id)}`,{method:'DELETE'});
+  toast('已删除'); loadCards();
+}
+async function clearCards(){
+  const cycle=$('cycleFilter').value;
+  const msg=cycle?`确定清空周期「${cycle}」的全部经验卡？`:'确定清空全部经验卡？';
+  if(!confirm(msg)) return;
+  const d=await api('/api/cards/clear',{method:'POST',body:JSON.stringify({cycle:cycle||null})});
+  toast(`已清空 ${d.removed} 张`); loadCards();
+}
+
+async function submitManual(){
+  const body={
+    symbol:$('mSymbol').value.trim(), side:$('mSide').value, kind:$('mKind').value,
+    qty:parseFloat($('mQty').value), entry:parseFloat($('mEntry').value),
+    sl:parseFloat($('mSl').value)||null, tp1:parseFloat($('mTp1').value)||null,
+    tp2:parseFloat($('mTp2').value)||null
+  };
+  try{
+    const d=await api('/api/orders/manual',{method:'POST',body:JSON.stringify(body)});
+    $('manualWarn').innerHTML=(d.warnings&&d.warnings.length)
+      ? d.warnings.map(w=>`<div class="warn">${esc(w)}</div>`).join(''):'';
+    toast('已记录到交易日志');
+    loadTrades();
+  }catch(e){ toast(e.message,true); }
+}
+
+async function saveMode(){
+  const mode=$('setMode').value, confirm=$('setConfirm').value;
+  if(mode==='live'){
+    const level=confirm;
+    if(level==='double'){
+      if(!confirm('切换到实盘需要两次确认。\n\n第一次：确认你已了解真实资金风险。继续？')) return;
+      if(!confirm('第二次：确认仅使用“读取+交易”权限、已禁止提币并配置 IP 白名单。确认切换？')) return;
+    }else if(level==='single'){
+      if(!confirm('确认切换到实盘模式？当前私有下单接口尚未开放，此操作仅改变模式标记。')) return;
+    }
+    // none：不弹确认（用户显式选择）
+  }
+  await api('/api/mode',{method:'POST',body:JSON.stringify({mode,confirm})});
+  toast('设置已保存'); loadMode();
+}
+
+async function loadAll(){ await loadMode(); await loadTrades(); await loadCards(); }
+loadAll();
+</script>
+</body>
+</html>

@@ -44,11 +44,18 @@ jobs:
       - name: Build release
         working-directory: set-rs
         run: cargo build --release --workspace
+      - name: Stage Windows package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item set-rs/target/release/set-cli.exe dist/SET.exe
+          Copy-Item set-rs/README.md dist/使用说明.txt
+          if (Test-Path set-rs/.env.example) { Copy-Item set-rs/.env.example dist/.env.example }
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: set-windows-x86_64
-          path: set-rs/target/release/set-cli.exe
+          name: SET-windows-x86_64
+          path: dist/
           if-no-files-found: error
 
   build-linux:
@@ -66,9 +73,14 @@ jobs:
       - name: Build release
         working-directory: set-rs
         run: cargo build --release --workspace
+      - name: Stage Linux package
+        run: |
+          mkdir -p dist
+          cp set-rs/target/release/set-cli dist/set
+          cp set-rs/README.md dist/README.md
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
-          name: set-linux-x86_64
-          path: set-rs/target/release/set-cli
+          name: SET-linux-x86_64
+          path: dist/
           if-no-files-found: error

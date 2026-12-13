@@ -8,3 +8,4 @@ description = "订单/持仓/账户、风控与模拟撮合（对齐 Python sim 
 
 [dependencies]
 set-core = { path = "../set-core" }
+serde = { workspace = true }

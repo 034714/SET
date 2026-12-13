@@ -10,6 +10,8 @@
 //! - `set-cli live`：实盘（需显式开启与二次确认）
 //! - `set-cli gui`：启动原生界面（GUI 接入后）
 
+use std::path::PathBuf;
+
 use set_broker::{RiskLimits, RiskManager};
 use set_core::config::StrategyConfig;
 use set_data::{BarSource, CsvBarSource};
@@ -22,11 +24,93 @@ fn print_help() {
          \x20 set-cli                       运行自检\n\
          \x20 set-cli --version              显示版本\n\
          \x20 set-cli --help                 显示帮助\n\
+         \x20 set-cli serve [--port 8777] [--data-dir DIR] [--no-open]\n\
          \x20 set-cli data inspect <csv>    概览 CSV K 线数据\n\
          \n\
-         说明: 回测/模拟盘/实盘/GUI 子命令将在后续版本提供。",
+         serve 启动本地 Web 控制台（经验卡/交易日志/手动记录/模式设置）。\n\
+         说明: 回测/实盘下单/原生 GUI 将在后续版本提供。",
         ver = set_core::version()
     );
+}
+
+fn default_data_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("SET_DATA_DIR") {
+        return PathBuf::from(p);
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("SET");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".set");
+    }
+    PathBuf::from("set_data")
+}
+
+#[cfg(windows)]
+fn open_url(url: &str) {
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .status();
+}
+
+#[cfg(not(windows))]
+fn open_url(url: &str) {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(opener).arg(url).status();
+}
+
+fn open_browser(url: &str) {
+    let url = url.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        open_url(&url);
+    });
+}
+
+fn cmd_serve(args: &[String]) -> i32 {
+    let mut port = 8777u16;
+    let mut data_dir = default_data_dir();
+    let mut open = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" if i + 1 < args.len() => {
+                port = args[i + 1].parse().unwrap_or(8777);
+                i += 2;
+            }
+            "--data-dir" if i + 1 < args.len() => {
+                data_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--no-open" => {
+                open = false;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    let addr = format!("127.0.0.1:{port}");
+    println!("SET 数据目录: {}", data_dir.display());
+    if open {
+        open_browser(&format!("http://{addr}"));
+    }
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("启动运行时失败: {e}");
+            return 1;
+        }
+    };
+    match rt.block_on(set_web::serve(data_dir, &addr)) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("服务启动失败: {e}");
+            1
+        }
+    }
 }
 
 fn cmd_data_inspect(path: &str) -> i32 {
@@ -61,6 +145,11 @@ fn main() {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
         return;
+    }
+
+    // 子命令：serve（本地 Web 控制台）
+    if args.get(1).map(|s| s.as_str()) == Some("serve") {
+        std::process::exit(cmd_serve(&args[2..]));
     }
 
     // 子命令：data inspect <path>
