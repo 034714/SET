@@ -1,0 +1,15 @@
+{
+  "_comment": "Tauri 2 自动更新配置示例。启用步骤：1) cargo tauri signer generate -w ~/.tauri/set.key 生成密钥对；2) 把公钥填入 pubkey，把本文件 plugins.updater 合并进 tauri.conf.json；3) 在 Cargo.toml 增加 tauri-plugin-updater 并在 main.rs 注册；4) 发布时用私钥签名安装包并把 latest.json 与安装包放到 endpoints 指向的静态地址（GitHub Releases 等）。未配置前不要把 plugins.updater 写入正式 tauri.conf.json，否则更新检查会失败。",
+  "plugins": {
+    "updater": {
+      "pubkey": "REPLACE_WITH_MINISIGN_PUBLIC_KEY",
+      "endpoints": [
+        "https://example.com/set-updates/{{target}}/{{arch}}/{{current_version}}.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      },
+      "dangerousInsecureDownloads": false
+    }
+  }
+}

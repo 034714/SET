@@ -195,9 +195,18 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - 已验证（2026-12-13，run 49098438086）：windows-latest 上 `cargo check --features desktop`
   与 `cargo tauri build` 均成功，产物 `SET_0.1.0_x64-setup.exe`（NSIS，约 3.2MB）与
   `SET_0.1.0_x64_en-US.msi`（约 4.7MB），artifact 名 `SET-tauri-windows`。
-- 待真实 Windows 实测：WebView2 运行时、端口占用/防火墙、单实例、安装包签名与开机自启；
-  本云机无 webkit2gtk/GTK，无法本地编译 Tauri，桌面壳以 Windows CI 结果为准迭代。
-- 后续可选：系统托盘、开机自启、单实例锁、代码签名、自动更新。
+- 2026-12-13 新增（`set-desktop/src/main.rs`，均在 `desktop` feature 内）：
+  1. **单实例**：`tauri-plugin-single-instance`，第二次启动时聚焦并还原已有窗口，
+     不再重复拉起本地服务/端口；
+  2. **系统托盘**：`TrayIconBuilder` 菜单"显示窗口/退出 SET"，左键单击在显示/隐藏间切换；
+     点窗口关闭按钮改为隐藏到托盘（托盘构建失败时回退为默认关闭即退出）；
+  3. **自动更新骨架**：`tauri.conf.updater.example.json` 给出 updater 插件配置模板与
+     签名/发布步骤；因需要 minisign 密钥与静态更新源，未写入正式 `tauri.conf.json`、
+     未默认启用 `tauri-plugin-updater`，避免无密钥时更新检查报错。
+- 已在本机（Ubuntu 22.04，安装 webkit2gtk-4.1/gtk3 等依赖）`cargo check --features desktop`
+  通过（Tauri 2.13.1、single-instance 2.5.5）；托盘/单实例的实际窗口行为仍需 Windows/macOS 实测。
+- 待真实 Windows 实测：WebView2 运行时、端口占用/防火墙、托盘图标与关闭行为、单实例聚焦。
+- 后续可选：开机自启、代码签名（EV/OV）、配置真实更新源并启用 updater、更新下载进度 UI。
 
 ## 5.2 多交易所公共行情 + 实时模拟盘（2026-12-13）
 

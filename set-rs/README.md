@@ -6,8 +6,9 @@
 > + 回测自动沉淀经验卡 + 本地 Web 控制台 + 多交易所公共行情（币安/Bybit/OKX）
 > + 实时模拟盘轮询会话（AI 逐根决策、EMA 回退、限频、持仓/挂单跨重启快照）已完成，96 个单测通过；
 > + 币安现货私有接口（HMAC-SHA256 签名、余额/限价下单/撤单，默认只读、显式开启交易）已落地；
-> Tauri 2 桌面壳已搭骨架（`--features desktop`，Windows CI 打包 NSIS/MSI）；
-> Bybit/OKX 私有签名、Tauri 托盘/自动更新仍在完善中。
+> Tauri 2 桌面壳已接入单实例与系统托盘（关闭最小化到托盘、菜单退出），
+> 自动更新提供签名/更新源配置模板（`tauri.conf.updater.example.json`，需密钥后启用）；
+> Windows CI 打包 NSIS/MSI；Bybit/OKX 私有签名仍在完善中。
 
 ## 快速开始（Windows 单 exe）
 
