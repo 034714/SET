@@ -1046,7 +1046,7 @@
       : isMT5 ? "MT5 读取本机已登录的终端；取不到行情时不会回退到币安。"
       : "TradingView 使用匿名行情，需安装 tvDatafeed。部分品种可能延迟或不可用。";
     const symbolHint = isBinance ? `输入币安${isFutures ? "合约" : "现货"}代码（如 ${isFutures ? "XRPUSDT" : "XAUTUSDT"}）。`
-      : isMT5 ? "输入 MT5 终端中的完整名称（如 XAUUSDm）。"
+      : isMT5 ? "可填 XAUUSD 自动匹配经纪商后缀；多个匹配时请填完整名称，如 XAUUSD.E。"
       : "按 交易所:品种 输入，如 OANDA:XAUUSD 或 NASDAQ:AAPL。";
     const auxDisabled = isBinance ? "" : "disabled";
     const assistSwitch = (id, name, checked, available, restriction) => available

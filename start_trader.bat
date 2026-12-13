@@ -64,7 +64,14 @@ if errorlevel 1 (
   goto :fail
 )
 
+rem Prefer compatible local wheels. --check never installs anything.
 call :check_packages
+if errorlevel 1 if not defined CHECK_ONLY if exist "wheels\*.whl" (
+  echo [INFO] Checking local wheels for missing dependencies...
+  %PY% -m pip install --disable-pip-version-check --no-index --find-links="wheels" MetaTrader5
+  %PY% -m pip install --disable-pip-version-check --no-index --find-links="wheels" fastapi uvicorn pandas numpy pyarrow httpx
+  call :check_packages
+)
 if errorlevel 1 (
   if defined CHECK_ONLY goto :fail
   echo.
@@ -75,8 +82,7 @@ if errorlevel 1 (
   )
   echo.
   echo Installing packages, please wait...
-  %PY% -m pip install --disable-pip-version-check --upgrade pip
-  %PY% -m pip install --disable-pip-version-check fastapi "uvicorn[standard]" pandas numpy pyarrow httpx
+  %PY% -m pip install --disable-pip-version-check fastapi "uvicorn[standard]" pandas numpy pyarrow httpx MetaTrader5
   call :check_packages
   if errorlevel 1 (
     echo [ERROR] Installation did not complete. Nothing started.
@@ -176,6 +182,7 @@ set "MISSING="
 %PY% -c "import numpy" >nul 2>&1 || set "MISSING=%MISSING% numpy"
 %PY% -c "import pyarrow" >nul 2>&1 || set "MISSING=%MISSING% pyarrow"
 %PY% -c "import httpx" >nul 2>&1 || set "MISSING=%MISSING% httpx"
+%PY% -c "import MetaTrader5" >nul 2>&1 || set "MISSING=%MISSING% MetaTrader5"
 if defined MISSING (
   echo [WARN] Missing packages:%MISSING%
   exit /b 1

@@ -93,6 +93,7 @@ def load_settings(path: Path | None = SETTINGS_FILE) -> dict:
 
 
 DEFAULT_SOURCE = "binance_spot"
+DEFAULT_MARKET_SOURCE = "mt5"  # 只影响首次启动；币安现货相关分支仍用 DEFAULT_SOURCE。
 SOURCES = [(DEFAULT_SOURCE, "币安现货"), ("binance", "币安合约"), ("mt5", "MetaTrader 5 (MT5)"),
            ("tradingview", "TradingView")]
 _SOURCE_NAMES = dict(SOURCES)
@@ -113,6 +114,8 @@ def _normalize_symbol(symbol: str, source: str) -> str | None:
 
 
 def _presets(source: str) -> list[str]:
+    if source == 'mt5':
+        return MT5.presets()
     return getattr(_FEEDS[source], "PRESETS", C.PRESET_SYMBOLS)
 
 
@@ -121,10 +124,10 @@ def saved_market(path: Path | None = SETTINGS_FILE) -> tuple[str, str, str]:
     s = load_settings(path)
     source = s.get("source")
     has_source = isinstance(source, str) and source in _FEEDS
-    source = source if has_source else DEFAULT_SOURCE
+    source = source if has_source else DEFAULT_MARKET_SOURCE
     stored_symbol = s.get("symbol") if has_source else None
     sym = _normalize_symbol(stored_symbol, source) if isinstance(stored_symbol, str) else None
-    sym = sym or _presets(source)[0]
+    sym = sym or (MT5.PRESETS[0] if source == 'mt5' else _presets(source)[0])
     iv = s.get("interval", "15m")
     if not isinstance(iv, str) or iv not in C.TF_PAIR:
         iv = "15m"
@@ -141,6 +144,7 @@ class LiveEngine:
         if instance_id is not None and not re.fullmatch(r'm[1-9][0-9]*', instance_id):
             raise ValueError('无效监控编号')
         self.instance_id = instance_id or 'default'
+        self.on_mt5_resolved = None
         self._stop_event = threading.Event()
         self._threads = []
         self._capture_stream = None
@@ -259,6 +263,15 @@ class LiveEngine:
         return self._heat_feeds.get(self.source)
 
     def _bootstrap(self):
+        if self.source == 'mt5':
+            actual = MT5.resolve(self.symbol)
+            if self.on_mt5_resolved:
+                self.on_mt5_resolved(self, actual)
+            elif actual != self.symbol:
+                with self.lock:
+                    self.symbol = actual
+                    if not self._save_settings():
+                        raise RuntimeError('无法保存 MT5 实际品种名称')
         m, fm = self._feed.klines(self.symbol, self.interval, BOOT_M15)
         h, fh = self._feed.klines(self.symbol, self.high_interval, BOOT_H1)
         if len(m) < C.WARMUP_BARS or h.empty:
@@ -869,13 +882,19 @@ class LiveEngine:
         if not isinstance(iv, str) or iv not in C.TF_PAIR:
             return {"ok": False, "error": "不支持的周期"}
         if symbol is None:
-            symbol = current["symbol"] if target == current["source"] else _presets(target)[0]
+            symbol = current["symbol"] if target == current["source"] else (
+                MT5.PRESETS[0] if target == 'mt5' else _presets(target)[0])
         if not isinstance(symbol, str):
             return {"ok": False, "error": "无效的品种"}
         sym = _normalize_symbol(symbol, target)
         if sym is None:
             error = "请填写交易所:品种，例如 OANDA:XAUUSD" if target == "tradingview" else "无效的品种"
             return {"ok": False, "error": error}
+        if target == 'mt5':
+            try:
+                sym = MT5.cached_symbol(sym)
+            except ValueError as exc:
+                return {'ok': False, 'error': str(exc)}
         # MT5 与 TradingView 在行情线程连接；离线时仍能保存并切回。
         if target in _BINANCE_SOURCES and sym not in _presets(target) and (target, sym) != (self.source, self.symbol):
             try:

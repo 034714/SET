@@ -119,9 +119,26 @@ class MarketManager:
     def _make(self, mid, key, paused=False):
         source, symbol, interval = key
         e = live.LiveEngine(symbol, interval, source=source, settings_path=None, instance_id=mid)
+        e.on_mt5_resolved = self._resolved
         self._apply_shared(e)
         e.paused = paused
         return e
+
+    def _resolved(self, e, actual):
+        # 目录首次就绪后，通用名和完整名可能指向同一个组合。保留明确指定的那一路。
+        with self.lock, e.lock:
+            if self.engines.get(e.instance_id) is not e or e.switch_req:
+                raise RuntimeError('监控已移除或正在切换')
+            if actual == e.symbol:
+                return
+            if ('mt5', actual, e.interval) in self._occupied(exclude=e.instance_id):
+                raise RuntimeError(f'MT5 {actual} · {e.interval} 已在监控中，请移除重复监控')
+            previous, e.symbol = e.symbol, actual
+            try:
+                self._save()
+            except OSError:
+                e.symbol = previous
+                raise
 
     def _apply_shared(self, e):
         with e.lock:
@@ -208,6 +225,8 @@ class MarketManager:
                 for symbol in symbols:
                     for interval in intervals:
                         key = _key(source, symbol, interval)
+                        if source == 'mt5':
+                            key = (source, live.MT5.cached_symbol(key[1]), interval)
                         if key not in occupied:
                             additions.append(key)
                             occupied.add(key)
@@ -301,8 +320,10 @@ class MarketManager:
                     src, sym, iv = _target(e)
                     target = body.get('source', src)
                     if isinstance(target, str) and target in live._FEEDS and target != src:
-                        sym = live._presets(target)[0]
+                        sym = live.MT5.PRESETS[0] if target == 'mt5' else live._presets(target)[0]
                     key = _key(target, body.get('symbol', sym), body.get('interval', iv))
+                    if target == 'mt5':
+                        key = (target, live.MT5.cached_symbol(key[1]), iv)
                     if key in self._occupied(exclude=self.active):
                         raise ValueError('该数据源、品种和周期已在监控中')
                     body = {**body, **dict(zip(_FIELDS, key))}
