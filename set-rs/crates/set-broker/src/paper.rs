@@ -17,7 +17,7 @@ use set_core::model::Bar;
 use crate::types::{Fill, Order, OrderKind, OrderStatus, Side};
 
 /// 每笔成交的摩擦成本（基点 bps）。默认全 0，与 Python `ExecutionCosts` 一致。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExecutionCosts {
     pub spread_bps: f64,
     pub slippage_bps: f64,
@@ -61,7 +61,7 @@ impl ExecutionCosts {
 }
 
 /// 持仓。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Position {
     pub order_id: u64,
     pub symbol: String,
@@ -136,7 +136,7 @@ impl Position {
 }
 
 /// 出场原因。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExitReason {
     None,
     StopLoss,
@@ -158,7 +158,7 @@ impl ExitReason {
 }
 
 /// 一笔完整平仓事件（用于交易日志/复盘）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ExitRecord {
     pub order_id: u64,
     pub reason: ExitReason,
@@ -188,7 +188,7 @@ impl ExitAdvance {
 }
 
 /// 模拟券商：维护挂单、单一持仓与成交记录。
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct PaperBroker {
     pub costs: ExecutionCosts,
     pub pending: Vec<Order>,

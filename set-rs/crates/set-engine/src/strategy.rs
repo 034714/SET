@@ -14,7 +14,7 @@ use set_core::model::Bar;
 use set_decision::AiDecision;
 
 /// 一根 K 线收盘时产生的开仓信号。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StrategySignal {
     pub side: Side,
     /// 当根 ATR；显式价位缺失时用于推导止损/止盈，也用于规则校验。

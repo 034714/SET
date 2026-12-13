@@ -3,6 +3,7 @@
 //! 只读行情、只做纸面模拟，不产生任何真实下单。会话状态与最近成交通过
 //! [`LiveManager`] 暴露给 Web；平仓记录并入交易日志、经验卡写入 CardStore。
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +15,7 @@ use set_core::model::Bar;
 use set_decision::{
     parse_ai_decision, system_prompt, user_prompt, ChatMessage, LlmClient,
 };
-use set_engine::{DecisionMapStrategy, EngineConfig, EmaStrategy, LiveEngine};
+use set_engine::{DecisionMapStrategy, EngineConfig, EmaStrategy, LiveEngine, LiveSnapshot};
 use set_exchange::{ExchangeId, MarketData, MarketSource, Symbol};
 use tokio::task::JoinHandle;
 
@@ -146,14 +147,30 @@ impl LiveManager {
             strategy_name,
             ..EngineConfig::default()
         };
-        let engine = LiveEngine::new(cfg, Box::new(EmaStrategy::new(req.fast, req.slow, 14)));
+        let mode = if ai_mode { "ai" } else { "ema" };
+        let snapshot_path = snapshot_path(
+            &state.data_dir,
+            exchange.as_str(),
+            &symbol,
+            &req.interval,
+            mode,
+        );
+
+        // 同参数会话存在快照时恢复持仓/挂单/日志，否则全新启动。
+        let engine = match load_snapshot(&snapshot_path, &req, mode, &symbol) {
+            Some(snap) => {
+                eprintln!("[live] 恢复实时会话快照: {}", snapshot_path.display());
+                LiveEngine::restore(snap, Box::new(EmaStrategy::new(req.fast, req.slow, 14)))
+            }
+            None => LiveEngine::new(cfg, Box::new(EmaStrategy::new(req.fast, req.slow, 14))),
+        };
 
         let status = Arc::new(Mutex::new(LiveStatus {
             running: true,
             exchange: exchange.as_str().to_string(),
             symbol: symbol.ccxt(),
             interval: req.interval.clone(),
-            strategy: if ai_mode { "ai".into() } else { "ema".into() },
+            strategy: mode.to_string(),
             updated_at: now_secs(),
             ..Default::default()
         }));
@@ -171,6 +188,8 @@ impl LiveManager {
             engine,
             status.clone(),
             stop.clone(),
+            snapshot_path,
+            mode.to_string(),
         ));
 
         *inner = Some(Running {
@@ -225,10 +244,13 @@ async fn run_loop(
     mut engine: LiveEngine,
     status: Arc<Mutex<LiveStatus>>,
     stop: Arc<AtomicBool>,
+    snapshot_path: PathBuf,
+    mode: String,
 ) {
-    let mut last_time: i64 = 0;
-    let mut persisted_records = 0usize;
-    let mut persisted_cards = 0usize;
+    // 恢复场景：从快照的最后 K 线时间继续，且不重复追加已持久化的记录/卡片。
+    let mut last_time: i64 = engine.last_bar_time().unwrap_or(0);
+    let mut persisted_records = engine.records().len();
+    let mut persisted_cards = engine.cards().len();
     let mut ai_calls = 0usize;
     let mut ai_last_at: Option<i64> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(10));
@@ -367,9 +389,69 @@ async fn run_loop(
         st.updated_at = now;
     }
 
+    // 每轮落盘快照（原子写），重启后可恢复持仓/挂单/日志。
+    save_snapshot(&snapshot_path, &engine, &mode);
+
     let mut st = status.lock().unwrap();
     st.running = false;
     st.updated_at = now_secs();
+}
+
+/// 快照文件路径：按交易所/交易对/周期/信号源区分。
+fn snapshot_path(
+    data_dir: &Path,
+    exchange: &str,
+    symbol: &Symbol,
+    interval: &str,
+    mode: &str,
+) -> PathBuf {
+    data_dir
+        .join("live")
+        .join(format!("live_{}_{}_{}_{}.json", exchange, symbol.compact(), interval, mode))
+}
+
+/// 仅当快照参数与本次启动完全一致时才恢复，避免错配交易对/数量/周期。
+fn load_snapshot(
+    path: &Path,
+    req: &LiveStartReq,
+    mode: &str,
+    symbol: &Symbol,
+) -> Option<LiveSnapshot> {
+    let raw = std::fs::read(path).ok()?;
+    let snap: LiveSnapshot = serde_json::from_slice(&raw).ok()?;
+    let qty_ok = (snap.qty - req.qty).abs() < 1e-9;
+    let symbol_ok = snap.symbol == symbol.compact();
+    let params_ok = snap.mode == mode
+        && snap.cycle == req.interval
+        && snap.fast == req.fast
+        && snap.slow == req.slow
+        && qty_ok
+        && symbol_ok;
+    if params_ok {
+        Some(snap)
+    } else {
+        eprintln!("[live] 快照参数不匹配，忽略: {}", path.display());
+        None
+    }
+}
+
+/// 原子写入引擎快照（先写临时文件再 rename），失败仅记录日志不影响轮询。
+fn save_snapshot(path: &Path, engine: &LiveEngine, mode: &str) {
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let Ok(json) = serde_json::to_vec_pretty(&engine.snapshot(mode)) else {
+        return;
+    };
+    let tmp = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("live.json")
+    ));
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 /// AI 实时决策：取最近 K 线与未归档经验卡，调用 LLM，解析并注入引擎。

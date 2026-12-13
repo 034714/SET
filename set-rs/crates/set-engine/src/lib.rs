@@ -15,7 +15,7 @@ use set_decision::{CardDecision, CardResult, ExperienceCard};
 
 mod live;
 mod strategy;
-pub use live::{LiveEngine, LiveStep};
+pub use live::{LiveEngine, LiveSnapshot, LiveStep};
 pub use strategy::{
     DecisionMapStrategy, EmaStrategy, ScriptedStrategy, Strategy, StrategySignal,
 };

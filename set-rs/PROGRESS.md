@@ -244,6 +244,19 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   带 ATR 兜底价位的信号注入；AI 观望、缺 Key、调用或解析失败时自动回退 EMA，
   状态写入 `ai_note`，不中断模拟。
 - 前端「实时模拟」新增信号源下拉（EMA / AI），状态卡显示当前信号源、最近信号理由与 AI 提示。
+- AI 限频：`ai_cooldown_secs` / `ai_max_calls`（0=不限），限频时回退 EMA 并在 `ai_note` 说明；
+  状态新增 `ai_calls` / `ai_last_at`，前端可配置并显示调用次数。
+
+### 实时会话跨重启持久化
+
+- `LiveEngine` 新增 `LiveSnapshot`（K 线、券商持仓/挂单/成交、交易日志、经验卡、
+  订单表、成交去重集合、信号与计数）与 `snapshot()/restore()/is_idle()`；
+  策略对象不序列化，恢复后用历史 K 线重新 `prepare`。
+- Web 每轮轮询后原子写入 `data_dir/live/live_<交易所>_<交易对>_<周期>_<模式>.json`，
+  启动时仅当交易所/交易对/周期/数量/快慢线/信号源完全一致才恢复；
+  恢复后从最后一根 K 线继续，不重复追加交易记录与经验卡。
+- 限制：长时间停机超过最近 200 根窗口时，窗口内成交/止损无法回放，持仓以快照为准
+  （后续可接历史 K 线补回放）。
 
 ## 6. 提交与 CI
 

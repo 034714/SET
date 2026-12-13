@@ -32,6 +32,31 @@ pub struct LiveStep {
     pub position_open: bool,
 }
 
+/// 实时会话的可持久化快照（不含策略对象；策略由 K 线重新预热重建）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LiveSnapshot {
+    /// 信号源模式：`ema` / `ai`。
+    pub mode: String,
+    pub symbol: String,
+    pub qty: f64,
+    pub fast: usize,
+    pub slow: usize,
+    pub cycle: String,
+    pub strategy_name: String,
+    pub bars: Vec<Bar>,
+    pub broker: PaperBroker,
+    pub journal_records: Vec<set_broker::TradeRecord>,
+    pub cards: Vec<ExperienceCard>,
+    pub orders: HashMap<u64, Order>,
+    pub opened: HashSet<u64>,
+    pub seen_fills: usize,
+    pub open_id: Option<u64>,
+    pub entry_bar: Option<usize>,
+    pub pending: Option<StrategySignal>,
+    pub signals: usize,
+    pub last_reason: Option<String>,
+}
+
 /// 实时/增量模拟引擎。
 pub struct LiveEngine {
     cfg: EngineConfig,
@@ -69,6 +94,69 @@ impl LiveEngine {
             signals: 0,
             last_reason: None,
         }
+    }
+
+    /// 导出可落盘的完整状态快照。
+    pub fn snapshot(&self, mode: &str) -> LiveSnapshot {
+        LiveSnapshot {
+            mode: mode.to_string(),
+            symbol: self.cfg.symbol.clone(),
+            qty: self.cfg.qty,
+            fast: self.cfg.fast,
+            slow: self.cfg.slow,
+            cycle: self.cfg.cycle.clone(),
+            strategy_name: self.cfg.strategy_name.clone(),
+            bars: self.bars.clone(),
+            broker: self.broker.clone(),
+            journal_records: self.journal.records().to_vec(),
+            cards: self.cards.clone(),
+            orders: self.orders.clone(),
+            opened: self.opened.clone(),
+            seen_fills: self.seen_fills,
+            open_id: self.open_id,
+            entry_bar: self.entry_bar,
+            pending: self.pending.clone(),
+            signals: self.signals,
+            last_reason: self.last_reason.clone(),
+        }
+    }
+
+    /// 从快照恢复引擎；策略用给定实例重建并对历史 K 线重新预热。
+    pub fn restore(snap: LiveSnapshot, strategy: Box<dyn Strategy + Send>) -> Self {
+        let cfg = EngineConfig {
+            symbol: snap.symbol,
+            qty: snap.qty,
+            fast: snap.fast,
+            slow: snap.slow,
+            cycle: snap.cycle,
+            strategy_name: snap.strategy_name,
+            ..EngineConfig::default()
+        };
+        let mut engine = Self {
+            cfg,
+            strategy,
+            bars: snap.bars,
+            broker: snap.broker,
+            journal: TradeJournal::from_records(snap.journal_records),
+            cards: snap.cards,
+            orders: snap.orders,
+            opened: snap.opened,
+            seen_fills: snap.seen_fills,
+            open_id: snap.open_id,
+            entry_bar: snap.entry_bar,
+            pending: snap.pending,
+            signals: snap.signals,
+            last_reason: snap.last_reason,
+        };
+        engine.strategy.prepare(&engine.bars);
+        engine
+    }
+
+    /// 当前是否完全空仓且无挂单/待成交信号（可用于清理快照）。
+    pub fn is_idle(&self) -> bool {
+        self.broker.position.is_none()
+            && self.broker.pending.is_empty()
+            && self.pending.is_none()
     }
 
     /// 已喂入的 K 线数。
@@ -460,5 +548,45 @@ mod tests {
         let sig2 = StrategySignal::market(Side::Short, 1.0, "AI做空");
         assert!(!live.inject_signal(sig2));
         assert_eq!(live.signals_count(), 1);
+    }
+
+    #[test]
+    fn snapshot_restore_preserves_state_and_continues() {
+        let bars = synth();
+        let mut live = LiveEngine::new(
+            EngineConfig::default(),
+            Box::new(EmaStrategy::new(9, 21, 14)),
+        );
+        live.warmup_history(&bars);
+        let sig = StrategySignal::market(Side::Long, 1.0, "AI做多");
+        assert!(live.inject_signal(sig));
+
+        let snap = live.snapshot("ai");
+        let mut restored = LiveEngine::restore(
+            snap,
+            Box::new(EmaStrategy::new(9, 21, 14)),
+        );
+
+        assert_eq!(restored.bar_count(), live.bar_count());
+        assert_eq!(restored.signals_count(), live.signals_count());
+        assert_eq!(restored.last_bar_time(), live.last_bar_time());
+        assert_eq!(restored.records().len(), live.records().len());
+        // 待成交信号被保留：恢复后仍不能重复开仓。
+        assert!(!restored.can_accept_signal());
+
+        // 喂入同一根新 K 线，两边成交/平仓结果一致。
+        let next = Bar::new(
+            bars.last().unwrap().time + 900,
+            bars.last().unwrap().close,
+            bars.last().unwrap().close * 1.01,
+            bars.last().unwrap().close * 0.99,
+            bars.last().unwrap().close,
+            10.0,
+        );
+        let a_exits = live.process_bar(next);
+        let b_exits = restored.process_bar(next);
+        assert_eq!(a_exits.len(), b_exits.len());
+        assert_eq!(restored.records().len(), live.records().len());
+        assert_eq!(restored.closed_count(), live.closed_count());
     }
 }

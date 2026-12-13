@@ -1,7 +1,7 @@
 //! 核心领域模型。对应 Python 中散落的数据结构（K 线、市场周期等）。
 
 /// 一根 K 线。`time` 为秒级 Unix 时间（与 Python `sim/data.py` 一致）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Bar {
     pub time: i64,
     pub open: f64,

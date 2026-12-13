@@ -47,7 +47,7 @@ pub enum OrderStatus {
 }
 
 /// 一笔订单。价格字段为 `None` 表示该订单不使用该价位（如市价单无 entry）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Order {
     pub id: u64,
     pub symbol: String,
@@ -102,7 +102,7 @@ impl Order {
 }
 
 /// 一次成交回报。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Fill {
     pub order_id: u64,
     pub symbol: String,

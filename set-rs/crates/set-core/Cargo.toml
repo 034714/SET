@@ -7,4 +7,4 @@ repository.workspace = true
 description = "SET 核心领域模型、配置与指标（对齐 Python sim/）"
 
 [dependencies]
-# 首个增量保持零外部依赖；后续在此追加 serde、thiserror 等。
+serde = { workspace = true, features = ["derive"] }
