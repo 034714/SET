@@ -198,6 +198,15 @@
       <button type="button" class="icon-btn assist-primary" id="switchToBinance">切换数据源到币安</button>
     </div>
   </dialog>
+  <dialog class="assist-dialog" id="leaveBinanceDialog" aria-labelledby="leaveBinanceTitle" aria-describedby="leaveBinanceDesc">
+    <h2 id="leaveBinanceTitle">切换后将停用币安辅助数据</h2>
+    <p id="leaveBinanceDesc">切换到<span id="leaveBinanceTarget"></span>后，将无法使用订单流、期权、挂单热力图和成交量分布图。AI 仍可分析 K 线，但缺少这些市场信息将会降低决策准确率。</p>
+    <p class="assist-dialog-note">切换数据源还会结束当前模拟局。确定要继续吗？</p>
+    <div class="assist-dialog-actions">
+      <button type="button" class="icon-btn assist-primary" id="keepBinance" autofocus>保留币安数据源</button>
+      <button type="button" class="icon-btn" id="confirmLeaveBinance">继续切换</button>
+    </div>
+  </dialog>
   <dialog class="assist-dialog" id="feedUnavailableDialog" aria-labelledby="feedUnavailableTitle" aria-describedby="feedUnavailableDesc">
     <h2 id="feedUnavailableTitle">无法连接行情服务</h2>
     <p id="feedUnavailableDesc"></p>

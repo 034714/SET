@@ -397,7 +397,7 @@
       return;
     }
     const key = JSON.stringify([s.source, s.symbol, s.interval]);
-    if (key === notifiedFeedFailure || feedDialog.open || $("binanceAssistDialog").open) return;
+    if (key === notifiedFeedFailure || feedDialog.open || $("binanceAssistDialog").open || $("leaveBinanceDialog").open) return;
     $("feedUnavailableTitle").textContent = `无法连接${name}行情`;
     $("feedUnavailableDesc").textContent = `当前网络暂时无法获取${name}行情。你可以切回币安现货继续看盘，或查看云服务器部署说明。`;
     feedDialog.showModal();
@@ -973,7 +973,20 @@
       const r = await postCfg(body);
       await loadSettings(r ? r.config : CFG);
     };
-    $("setSource").onchange = () => applyMarket({ source: $("setSource").value });
+    $("setSource").onchange = ({ target: select }) => {
+      const source = select.value;
+      if (!isBinanceSource(CFG.source) || isBinanceSource(source)) return applyMarket({ source });
+      const dialog = $("leaveBinanceDialog");
+      $("leaveBinanceTarget").textContent = select.selectedOptions[0].textContent;
+      select.value = CFG.source; // 保留原选择，取消或 Esc 均不提交设置。
+      $("keepBinance").onclick = () => dialog.close();
+      $("confirmLeaveBinance").onclick = () => {
+        dialog.close();
+        select.value = source;
+        return applyMarket({ source });
+      };
+      dialog.showModal();
+    };
     $("symbolForm").onsubmit = (e) => {
       e.preventDefault();
       if ($("applySymbol").disabled) return;
