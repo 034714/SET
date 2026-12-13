@@ -84,7 +84,7 @@ CARD_WIN_R = 0.0                # R > 这个值 = 赢卡
 CARD_LOSS_R = 0.0              # R < 这个值 = 亏卡（R==0 不发）
 COMPRESS_TRIGGER = 45          # 某周期盈利卡或亏损卡攒到这个数 -> 压缩一次
 COMPRESS_KEEP = 30            # 压缩后每侧留几张（让 AI 选）
-OVERLAP_EXCLUDE_DAYS = 3        # 发卡时排除与当前局时间窗前后各 N 天重叠的卡
+OVERLAP_EXCLUDE_DAYS = 0        # 0 = 关闭时间窗口排除；>0 时排除与当前局前后各 N 天重叠的卡
 COMPRESSED_OUT_DIR = CARDS_DIR / "compressed_out"   # 被压缩掉的卡归档到这里（不删）
 COMPRESS_LOG = CARDS_DIR / "_compress_log.jsonl"     # 每次压缩记录：留谁删谁+AI理由
 # 经验卡里的 K 线（大小周期都一样）：共看 CARD_HIST_BARS 根，

@@ -18,6 +18,7 @@ set "PROJECT=%CD%"
 set "URL=http://127.0.0.1:8777/"
 set "OPEN_BROWSER=1"
 set "CHECK_ONLY="
+set "NO_PAUSE="
 
 :parse_args
 if "%~1"=="" goto :args_done
@@ -28,6 +29,11 @@ if /i "%~1"=="--check" (
 )
 if /i "%~1"=="--no-browser" (
   set "OPEN_BROWSER="
+  shift
+  goto :parse_args
+)
+if /i "%~1"=="--no-pause" (
+  set "NO_PAUSE=1"
   shift
   goto :parse_args
 )
@@ -81,15 +87,19 @@ if errorlevel 1 (
 if defined CHECK_ONLY (
   echo.
   echo [OK] Environment check passed. Run without --check to start.
-  exit /b 0
+  set "CODE=0"
+  goto :finish
 )
 
 call :port_in_use
-if not errorlevel 1 (
-  echo [WARN] Port 8777 is already in use - the server may already be running.
-  if defined OPEN_BROWSER start "" "%URL%"
-  exit /b 0
-)
+if errorlevel 1 goto :port_free
+call :port_info
+echo [WARN] Not starting a second copy.
+if defined OPEN_BROWSER start "" "%URL%"
+set "CODE=0"
+goto :finish
+
+:port_free
 
 echo.
 echo [OK] Starting server at %URL%
@@ -104,19 +114,25 @@ set "CODE=%ERRORLEVEL%"
 
 echo.
 echo Server stopped, exit code %CODE%.
-if not "%CODE%"=="0" (
-  echo [ERROR] The server exited with an error. Scroll up for details.
-  pause
-)
+if not "%CODE%"=="0" echo [ERROR] The server exited with an error. Read the log above.
+goto :finish
+
+:finish
+echo.
+if defined NO_PAUSE goto :finish_done
+echo Press any key to close this window...
+pause >nul
+:finish_done
 exit /b %CODE%
 
 rem ---------------------------------------------------------------
 
 :usage
-echo Usage: start_trader.bat [--check] [--no-browser] [--help]
+echo Usage: start_trader.bat [--check] [--no-browser] [--no-pause] [--help]
 echo.
 echo   --check       only test Python and packages, do not start
 echo   --no-browser  start the server without opening a browser
+echo   --no-pause    do not wait for a key when this script ends
 echo   --help        show this message
 exit /b 0
 
@@ -180,6 +196,17 @@ netstat -ano | findstr /c:":8777" | findstr /i "LISTENING" >nul
 if errorlevel 1 exit /b 1
 exit /b 0
 
+:port_info
+set "HOLDER="
+set "HNAME=unknown"
+for /f "tokens=5" %%a in ('netstat -ano ^| findstr /c:":8777" ^| findstr /i "LISTENING"') do if not defined HOLDER set "HOLDER=%%a"
+if not defined HOLDER exit /b 0
+for /f "tokens=1" %%b in ('tasklist /fi "PID eq %HOLDER%" /nh 2^>nul') do set "HNAME=%%b"
+echo [WARN] Port 8777 is already in use by %HNAME% (PID %HOLDER%).
+echo        That process is probably the server you started earlier.
+echo        To stop it:  taskkill /PID %HOLDER% /F
+exit /b 0
+
 :no_python
 echo [ERROR] Python 3.10+ was not found.
 echo.
@@ -197,5 +224,5 @@ goto :fail
 
 :fail
 echo.
-pause
-exit /b 1
+set "CODE=1"
+goto :finish

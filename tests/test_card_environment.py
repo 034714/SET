@@ -51,7 +51,10 @@ def test_ranking_legacy_and_time_guards(monkeypatch):
     pool = [old, card(2, {'flow': {'imbalance': -.9}}), card(3, dict(CTX, symbol='ETHUSDT')),
             card(4, CTX, now+500000), card(5, CTX, now-1), near, loss]
     monkeypatch.setattr(K, 'load_cards', lambda _: pool)
-    assert K.pick_cards(CYCLE, now, CTX) == [near, loss]
+    # 时间窗排除已关闭：刚结束的卡也参与排序；结束时间在未来的卡仍然不发。
+    picked = K.pick_cards(CYCLE, now, CTX)
+    assert picked == [card(5, CTX, now-1), loss]
+    assert card(4, CTX, now+500000) not in picked
     assert K.pick_cards(CYCLE, now) == [old, loss]
     assert similarity(features(CTX), features(CTX)) == 1
     assert not features({'book': {'quality': 'stale', 'obi': 1}, 'flow': {'available': False, 'delta': 1}})

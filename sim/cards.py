@@ -401,7 +401,7 @@ _DAY = 86400
 
 
 def _overlaps(card: dict, around_time: int | None) -> bool:
-    if around_time is None:
+    if around_time is None or C.OVERLAP_EXCLUDE_DAYS <= 0:
         return False
     ct = card["meta"].get("real_time_start", 0)
     return abs(ct - around_time) <= C.OVERLAP_EXCLUDE_DAYS * _DAY
