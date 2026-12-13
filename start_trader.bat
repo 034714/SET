@@ -91,22 +91,15 @@ if defined CHECK_ONLY (
   goto :finish
 )
 
-call :port_in_use
-if errorlevel 1 goto :port_free
-call :port_info
-echo [WARN] Not starting a second copy.
-if defined OPEN_BROWSER start "" "%URL%"
-set "CODE=0"
-goto :finish
-
-:port_free
+call :release_port
+if errorlevel 1 goto :fail
 
 echo.
 echo [OK] Starting server at %URL%
 echo      Press Ctrl+C or close this window to stop.
 echo.
 if defined OPEN_BROWSER (
-  start "" /b powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep -Seconds 5; Start-Process '%URL%'"
+  start "" /b powershell -NoProfile -Command "Start-Sleep -Seconds 5; Start-Process '%URL%'"
 )
 
 %PY% -m web.server
@@ -191,21 +184,19 @@ echo [OK] Required packages are installed.
 %PY% -c "import importlib.util as u;print('     websocket-client:', 'yes' if u.find_spec('websocket') else 'no (live depth disabled)')"
 exit /b 0
 
-:port_in_use
-netstat -ano | findstr /c:":8777" | findstr /i "LISTENING" >nul
-if errorlevel 1 exit /b 1
-exit /b 0
-
-:port_info
-set "HOLDER="
-set "HNAME=unknown"
-for /f "tokens=5" %%a in ('netstat -ano ^| findstr /c:":8777" ^| findstr /i "LISTENING"') do if not defined HOLDER set "HOLDER=%%a"
-if not defined HOLDER exit /b 0
-for /f "tokens=1" %%b in ('tasklist /fi "PID eq %HOLDER%" /nh 2^>nul') do set "HNAME=%%b"
-echo [WARN] Port 8777 is already in use by %HNAME% (PID %HOLDER%).
-echo        That process is probably the server you started earlier.
-echo        To stop it:  taskkill /PID %HOLDER% /F
-exit /b 0
+:release_port
+rem Only replace the local Python service launched with -m web.server.
+powershell.exe -NoProfile -NonInteractive -Command ^
+  "$ErrorActionPreference='Stop';" ^
+  "function Listeners { Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -eq 8777 -and $_.LocalAddress -in @('127.0.0.1','0.0.0.0','::') } };" ^
+  "try { foreach ($id in (Listeners | Select-Object -ExpandProperty OwningProcess -Unique)) {" ^
+  "$proc=Get-Process -Id $id; $info=Get-CimInstance Win32_Process -Filter ('ProcessId='+$id);" ^
+  "if ($info.Name -notmatch '^python(?:3(?:\.\d+)?)?\.exe$' -or $info.CommandLine -notmatch '\s-m\s+web\.server\s*$') { throw ('Port 8777 belongs to another application. PID: '+$id) };" ^
+  "Write-Host ('[INFO] Stopping previous Trader server, PID '+$id); Stop-Process -InputObject $proc -Force;" ^
+  "if (-not $proc.WaitForExit(10000)) { throw 'Server did not stop in time.' } };" ^
+  "if (Listeners) { throw 'Port 8777 is still busy.' }; Write-Host '[OK] Port 8777 is free.'; exit 0" ^
+  "} catch { Write-Host ('[ERROR] '+$_.Exception.Message); exit 1 }"
+exit /b %ERRORLEVEL%
 
 :no_python
 echo [ERROR] Python 3.10+ was not found.

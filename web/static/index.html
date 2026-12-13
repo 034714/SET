@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Self-Evolving Trader · 实战</title>
+  <link rel="icon" type="image/svg+xml" href="/static/logo.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@500;600;700;800&display=swap" rel="stylesheet" />
@@ -24,7 +25,38 @@
     <!-- ============ 顶栏 ============ -->
     <header class="topbar">
       <div class="brand">
-        <div class="brand-mark">λ<span class="brand-ring"></span></div>
+        <div class="brand-mark" aria-hidden="true">
+          <svg class="brand-svg" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="bm-bg" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#131924"/><stop offset="50%" stop-color="#080C13"/><stop offset="100%" stop-color="#10151F"/>
+              </linearGradient>
+              <linearGradient id="bm-rim" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#F5DCA0"/><stop offset="45%" stop-color="#B68E45"/><stop offset="100%" stop-color="#F2D28B"/>
+              </linearGradient>
+              <linearGradient id="bm-c1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#DCE5F2"/><stop offset="100%" stop-color="#7F90A8"/></linearGradient>
+              <linearGradient id="bm-c2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#F8E3AE"/><stop offset="100%" stop-color="#C59A4B"/></linearGradient>
+              <linearGradient id="bm-c3" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3BFFBC"/><stop offset="100%" stop-color="#00B87A"/></linearGradient>
+            </defs>
+            <g class="brand-orbit">
+              <path d="M 64 4 A 60 60 0 0 1 112 28" stroke="#D8B36A" stroke-width="2.4" stroke-linecap="round"/>
+              <path d="M 64 124 A 60 60 0 0 1 16 100" stroke="#00E599" stroke-opacity="0.82" stroke-width="2.4" stroke-linecap="round"/>
+            </g>
+            <polygon points="44.1,16 83.9,16 112,44.1 112,83.9 83.9,112 44.1,112 16,83.9 16,44.1" fill="url(#bm-bg)" stroke="url(#bm-rim)" stroke-width="3"/>
+            <polygon points="47.2,23.5 80.8,23.5 104.5,47.2 104.5,80.8 80.8,104.5 47.2,104.5 23.5,80.8 23.5,47.2" fill="none" stroke="#D8B36A" stroke-opacity="0.3" stroke-width="1.2"/>
+            <g transform="translate(64, 69.2)">
+              <line x1="-26.8" y1="19.4" x2="26.8" y2="19.4" stroke="#FFFFFF" stroke-opacity="0.2" stroke-width="1.2"/>
+              <line x1="-15.7" y1="-7.4" x2="-15.7" y2="16.6" stroke="#C7D3E4" stroke-width="2"/>
+              <rect x="-20" y="-0.9" width="8.6" height="12.2" fill="url(#bm-c1)"/>
+              <line x1="0" y1="-20.3" x2="0" y2="10.2" stroke="#F2D28B" stroke-width="2"/>
+              <rect x="-4.3" y="-12.9" width="8.6" height="16.8" fill="url(#bm-c2)"/>
+              <line x1="15.7" y1="-28.6" x2="15.7" y2="1.8" stroke="#00E599" stroke-width="2"/>
+              <rect x="11.4" y="-22.2" width="8.6" height="17.8" fill="url(#bm-c3)"/>
+              <polyline points="-24.9,15.7 -7.4,8.3 8.3,-5.5 24.9,-25.8" fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linejoin="round"/>
+              <polygon points="24.9,-30.8 29.9,-25.8 24.9,-20.8 19.9,-25.8" fill="#FFFFFF"/>
+            </g>
+          </svg>
+        </div>
         <div class="brand-text">
           <h1>SELF-EVOLVING&nbsp;TRADER</h1>
           <p>价格行为 · 经验进化 · 实时推演</p>
