@@ -9,12 +9,16 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use set_broker::TradeRecord;
+use set_core::indicators::atr;
 use set_core::model::Bar;
-use set_engine::{EngineConfig, EmaStrategy, LiveEngine};
+use set_decision::{
+    parse_ai_decision, system_prompt, user_prompt, ChatMessage, LlmClient,
+};
+use set_engine::{DecisionMapStrategy, EngineConfig, EmaStrategy, LiveEngine};
 use set_exchange::{ExchangeId, MarketData, MarketSource, Symbol};
 use tokio::task::JoinHandle;
 
-use crate::{now_secs, AppState};
+use crate::{format_bars, now_secs, AppState};
 
 /// 启动实时模拟所需参数。
 #[derive(Debug, Clone, Deserialize)]
@@ -31,6 +35,13 @@ pub struct LiveStartReq {
     pub fast: usize,
     #[serde(default = "default_slow")]
     pub slow: usize,
+    /// 信号源：`ema`（默认）或 `ai`（需配置 AI_API_KEY，失败自动回退 EMA）。
+    #[serde(default = "default_strategy")]
+    pub strategy: String,
+}
+
+fn default_strategy() -> String {
+    "ema".to_string()
 }
 
 fn default_qty() -> f64 {
@@ -50,6 +61,7 @@ pub struct LiveStatus {
     pub exchange: String,
     pub symbol: String,
     pub interval: String,
+    pub strategy: String,
     pub last_bar_time: Option<i64>,
     pub last_price: Option<f64>,
     pub position_open: bool,
@@ -58,6 +70,8 @@ pub struct LiveStatus {
     pub total_net_r: f64,
     pub updated_at: i64,
     pub error: Option<String>,
+    pub last_signal_reason: Option<String>,
+    pub ai_note: Option<String>,
     pub recent_records: Vec<TradeRecord>,
 }
 
@@ -109,13 +123,19 @@ impl LiveManager {
         let interval_secs = interval_seconds(&req.interval)
             .ok_or_else(|| format!("不支持的周期: {}", req.interval))?;
 
+        let ai_mode = req.strategy.eq_ignore_ascii_case("ai");
+        let strategy_name = if ai_mode {
+            "AI决策(实时)".to_string()
+        } else {
+            "EMA基线(实时)".to_string()
+        };
         let cfg = EngineConfig {
             symbol: symbol.compact(),
             qty: req.qty,
             fast: req.fast,
             slow: req.slow,
             cycle: req.interval.clone(),
-            strategy_name: "EMA基线(实时)".to_string(),
+            strategy_name,
             ..EngineConfig::default()
         };
         let engine = LiveEngine::new(cfg, Box::new(EmaStrategy::new(req.fast, req.slow, 14)));
@@ -125,6 +145,7 @@ impl LiveManager {
             exchange: exchange.as_str().to_string(),
             symbol: symbol.ccxt(),
             interval: req.interval.clone(),
+            strategy: if ai_mode { "ai".into() } else { "ema".into() },
             updated_at: now_secs(),
             ..Default::default()
         }));
@@ -136,6 +157,7 @@ impl LiveManager {
             symbol,
             req.interval.clone(),
             interval_secs,
+            ai_mode,
             engine,
             status.clone(),
             stop.clone(),
@@ -187,6 +209,7 @@ async fn run_loop(
     symbol: Symbol,
     interval: String,
     interval_secs: i64,
+    ai_mode: bool,
     mut engine: LiveEngine,
     status: Arc<Mutex<LiveStatus>>,
     stop: Arc<AtomicBool>,
@@ -231,11 +254,29 @@ async fn run_loop(
                 .filter(|b| b.time > last_time)
                 .cloned()
                 .collect();
+            let processed = new_bars.len();
             for bar in new_bars {
                 engine.process_bar(bar);
-                // 该根已收盘，立即评估，信号等待下一根开盘成交。
-                engine.generate_signal();
                 last_time = bar.time;
+                if !ai_mode {
+                    // EMA 模式：每根收盘立即评估，信号等待下一根开盘成交。
+                    engine.generate_signal();
+                }
+            }
+            // AI 模式：仅在本批有新收盘 K 线、且当前可开仓时调用一次 LLM。
+            if ai_mode && processed > 0 && engine.can_accept_signal() {
+                match ai_live_decide(&state, &symbol, &interval, &mut engine).await {
+                    Ok(Some(note)) => {
+                        status.lock().unwrap().ai_note = Some(note);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        // AI 不可用/解析失败时回退 EMA，保证会话不中断。
+                        engine.generate_signal();
+                        status.lock().unwrap().ai_note =
+                            Some(format!("AI 不可用，已回退 EMA：{e}"));
+                    }
+                }
             }
         }
 
@@ -286,6 +327,7 @@ async fn run_loop(
         st.closed = summary.closed;
         st.total_net_r = summary.total_net_r;
         st.recent_records = recent;
+        st.last_signal_reason = engine.last_signal_reason().map(str::to_string);
         st.error = None;
         st.updated_at = now;
     }
@@ -293,4 +335,56 @@ async fn run_loop(
     let mut st = status.lock().unwrap();
     st.running = false;
     st.updated_at = now_secs();
+}
+
+/// AI 实时决策：取最近 K 线与未归档经验卡，调用 LLM，解析并注入引擎。
+///
+/// 返回 `Ok(Some(note))` 表示已产生并注入信号（或 AI 选择观望）；
+/// `Ok(None)` 表示当前不满足开仓条件；`Err` 表示调用/解析失败，由调用方回退 EMA。
+async fn ai_live_decide(
+    state: &AppState,
+    symbol: &Symbol,
+    interval: &str,
+    engine: &mut LiveEngine,
+) -> Result<Option<String>, String> {
+    let bars = engine.bars();
+    if bars.len() < 25 {
+        return Ok(None);
+    }
+    let lookback = 100;
+    let recent: Vec<Bar> = bars[bars.len().saturating_sub(lookback)..].to_vec();
+    let cards = state.cards.list(Some(interval), false);
+
+    let prompt = user_prompt(&symbol.ccxt(), interval, &format_bars(&recent), &cards);
+    let client = LlmClient::from_env();
+    let completion = client
+        .chat(
+            vec![ChatMessage::system(system_prompt()), ChatMessage::user(prompt)],
+            true,
+        )
+        .await
+        .map_err(|e| format!("LLM 调用失败: {e}"))?;
+
+    let decision = parse_ai_decision(&completion.content)
+        .map_err(|e| format!("AI 返回无法解析: {e}"))?;
+
+    if !decision.is_entry_action() {
+        return Ok(Some("AI 选择观望（skip/modify/cancel）".to_string()));
+    }
+
+    // 若 AI 未给全价位，用最近 ATR 推导止损/止盈。
+    let highs: Vec<f64> = recent.iter().map(|b| b.high).collect();
+    let lows: Vec<f64> = recent.iter().map(|b| b.low).collect();
+    let closes: Vec<f64> = recent.iter().map(|b| b.close).collect();
+    let atr_last = atr(&highs, &lows, &closes, 14).last().copied().unwrap_or(0.0);
+
+    let sig = DecisionMapStrategy::signal_from_decision(&decision, atr_last)
+        .ok_or_else(|| "AI 决策方向无法识别".to_string())?;
+    let reason = sig.reason.clone();
+
+    if engine.inject_signal(sig) {
+        Ok(Some(format!("AI 信号：{reason}")))
+    } else {
+        Ok(None)
+    }
 }

@@ -47,6 +47,7 @@ pub struct LiveEngine {
     entry_bar: Option<usize>,
     pending: Option<StrategySignal>,
     signals: usize,
+    last_reason: Option<String>,
 }
 
 impl LiveEngine {
@@ -66,6 +67,7 @@ impl LiveEngine {
             entry_bar: None,
             pending: None,
             signals: 0,
+            last_reason: None,
         }
     }
 
@@ -88,6 +90,39 @@ impl LiveEngine {
     pub fn warmup_history(&mut self, bars: &[Bar]) {
         self.bars.extend(bars.iter().cloned());
         self.strategy.prepare(&self.bars);
+    }
+
+    /// 当前已喂入的全部 K 线（供 AI 取最近窗口）。
+    pub fn bars(&self) -> &[Bar] {
+        &self.bars
+    }
+
+    /// 最近一次产生信号的来源说明。
+    pub fn last_signal_reason(&self) -> Option<&str> {
+        self.last_reason.as_deref()
+    }
+
+    /// 是否可以接受新信号：已过预热期、无持仓、无待成交挂单。
+    pub fn can_accept_signal(&self) -> bool {
+        let Some(i) = self.bars.len().checked_sub(1) else {
+            return false;
+        };
+        i >= self.strategy.warmup()
+            && self.broker.position.is_none()
+            && self.broker.pending.is_empty()
+            && self.pending.is_none()
+    }
+
+    /// 注入外部信号（如 AI 决策）；仅在空仓且无挂单时生效。
+    /// 返回是否被接受。
+    pub fn inject_signal(&mut self, sig: StrategySignal) -> bool {
+        if !self.can_accept_signal() {
+            return false;
+        }
+        self.signals += 1;
+        self.last_reason = Some(sig.reason.clone());
+        self.pending = Some(sig);
+        true
     }
 
     pub fn has_position(&self) -> bool {
@@ -269,17 +304,14 @@ impl LiveEngine {
     /// 本根收盘后评估信号；若空仓且在预热期之后，返回并暂存待下一根成交的信号。
     pub fn generate_signal(&mut self) -> Option<StrategySignal> {
         let i = self.bars.len().checked_sub(1)?;
-        let warmup = self.strategy.warmup();
-        if i < warmup
-            || self.broker.position.is_some()
-            || !self.broker.pending.is_empty()
-        {
+        if !self.can_accept_signal() {
             return None;
         }
         // 指标随新增 K 线重算（EMA/ATR 为确定性窗口计算，成本可忽略）。
         self.strategy.prepare(&self.bars);
         let sig = self.strategy.evaluate(&self.bars, i)?;
         self.signals += 1;
+        self.last_reason = Some(sig.reason.clone());
         self.pending = Some(sig.clone());
         Some(sig)
     }
@@ -405,5 +437,28 @@ mod tests {
         total_exits += final_exits.len();
         // 每笔平仓都有对应事件。
         assert_eq!(total_exits, live.closed_count());
+    }
+
+    #[test]
+    fn inject_signal_respects_warmup_and_flat() {
+        let bars = synth();
+        let mut live = LiveEngine::new(
+            EngineConfig::default(),
+            Box::new(EmaStrategy::new(9, 21, 14)),
+        );
+        // 预热前不能接受信号。
+        let sig = StrategySignal::market(Side::Long, 1.0, "AI做多");
+        assert!(!live.can_accept_signal());
+        assert!(!live.inject_signal(sig.clone()));
+
+        live.warmup_history(&bars);
+        assert!(live.can_accept_signal());
+        assert!(live.inject_signal(sig));
+        assert_eq!(live.signals_count(), 1);
+        assert_eq!(live.last_signal_reason(), Some("AI做多"));
+        // 已有待成交挂单时不能重复注入。
+        let sig2 = StrategySignal::market(Side::Short, 1.0, "AI做空");
+        assert!(!live.inject_signal(sig2));
+        assert_eq!(live.signals_count(), 1);
     }
 }

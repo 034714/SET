@@ -169,6 +169,13 @@
           </select>
         </div>
         <div style="width:100px"><label>数量</label><input id="lvQty" type="number" step="any" value="0.1"></div>
+        <div style="width:150px">
+          <label>信号源</label>
+          <select id="lvStrategy">
+            <option value="ema">EMA 基线（无需 Key）</option>
+            <option value="ai">AI 决策（需 AI_API_KEY）</option>
+          </select>
+        </div>
         <button class="primary" id="lvStartBtn" onclick="liveStart()">启动模拟</button>
         <button id="lvStopBtn" onclick="liveStop()" disabled>停止</button>
       </div>
@@ -541,21 +548,25 @@ function renderLive(s){
   const running=!!s.running;
   $('lvStartBtn').disabled=running;
   $('lvStopBtn').disabled=!running;
-  const msg=$('lvMsg');
-  if(s.error){ msg.innerHTML=`<span style="color:var(--red)">${esc(s.error)}</span>`; }
-  else if(running){ msg.textContent=`运行中 · ${s.exchange} ${s.symbol} ${s.interval} · 每 10 秒轮询，仅处理已收盘 K 线`; }
-  else { msg.textContent='未运行。启动后将用最近约 200 根 K 线预热指标，再逐根推进。'; }
 
   const stats=[
     ['状态', running?'运行中':'已停止'],
+    ['信号源', s.strategy==='ai'?'AI 决策':'EMA 基线'],
     ['最新价', s.last_price!=null?Number(s.last_price).toFixed(2):'—'],
     ['持仓', s.position_open?'持仓中':'空仓'],
     ['信号', s.signals??0],
     ['已平仓', s.closed??0],
     ['累计净 R', fmtR(s.total_net_r)],
-    ['最近K线', s.last_bar_time?fmtTime(s.last_bar_time):'—'],
-    ['更新时间', s.updated_at?fmtTime(s.updated_at):'—']
+    ['最近K线', s.last_bar_time?fmtTime(s.last_bar_time):'—']
   ];
+  const note=$('lvMsg');
+  if(s.error){ note.innerHTML=`<span style="color:var(--red)">${esc(s.error)}</span>`; }
+  else if(s.ai_note){ note.innerHTML=`${running?'运行中':'已停止'} · ${esc(s.ai_note)}`; }
+  else if(running){ note.textContent=`运行中 · ${s.exchange} ${s.symbol} ${s.interval} · 每 10 秒轮询，仅处理已收盘 K 线`; }
+  else { note.textContent='未运行。启动后将用最近约 200 根 K 线预热指标，再逐根推进。'; }
+  if(s.last_signal_reason){
+    note.innerHTML += ` <span class="muted">｜最近信号：${esc(s.last_signal_reason)}</span>`;
+  }
   $('lvSummary').innerHTML=stats.map(([k,v])=>
     `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
 
@@ -585,7 +596,8 @@ async function liveStart(){
     exchange:$('lvExchange').value,
     symbol:$('lvSymbol').value.trim(),
     interval:$('lvInterval').value,
-    qty:parseFloat($('lvQty').value)||0.1
+    qty:parseFloat($('lvQty').value)||0.1,
+    strategy:$('lvStrategy').value
   };
   if(!body.symbol){ toast('请填写交易对',true); return; }
   $('lvMsg').textContent='正在连接行情源并预热…';

@@ -235,6 +235,16 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - 仅读公共行情 + 纸面模拟，不做任何真实下单；沙箱无外网，未做真实联网验证，
   需在可访问对应交易所的网络环境实测。
 
+### 实时会话接入 AI 逐根决策（EMA 失败回退）
+
+- `LiveEngine` 新增 `inject_signal()`（仅空仓、无挂单、已过预热时接受外部信号）、
+  `can_accept_signal()`、`last_signal_reason()`；`generate_signal` 复用同一守卫。
+- 实时会话支持 `strategy="ai"`：每根新收盘 K 线取最近 100 根 + 本周期未归档经验卡，
+  用与回测一致的提示词和 LLM（`parse_ai_decision`），把 AI 给的入场/止损/止盈转成
+  带 ATR 兜底价位的信号注入；AI 观望、缺 Key、调用或解析失败时自动回退 EMA，
+  状态写入 `ai_note`，不中断模拟。
+- 前端「实时模拟」新增信号源下拉（EMA / AI），状态卡显示当前信号源、最近信号理由与 AI 提示。
+
 ## 6. 提交与 CI
 
 - 分支：`feat/rust-full-rewrite`（本地与远端同名）。
