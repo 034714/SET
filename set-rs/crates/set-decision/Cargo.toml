@@ -1,0 +1,10 @@
+[package]
+name = "set-decision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "决策与复盘：客观标签、提示词、经验卡、LLM 客户端（对齐 Python sim/）"
+
+[dependencies]
+set-core = { path = "../set-core" }
+set-broker = { path = "../set-broker" }

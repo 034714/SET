@@ -12,6 +12,7 @@ members = [
     "crates/set-broker",
     "crates/set-data",
     "crates/set-exchange",
+    "crates/set-decision",
     "crates/set-cli",
 ]
 resolver = "2"
