@@ -288,6 +288,8 @@ fn write_all(path: &Path, cards: &[ExperienceCard]) {
     }
     let tmp = path.with_extension("jsonl.tmp");
     let _ = std::fs::write(&tmp, text);
+    // Windows 上 rename 不能覆盖已存在文件，先删除目标。
+    let _ = std::fs::remove_file(path);
     let _ = std::fs::rename(&tmp, path);
 }
 
@@ -312,11 +314,18 @@ mod tests {
 
     fn tmp_dir() -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        // 线程名可能含 `::` 等 Windows 非法文件名字符，需清洗。
+        let safe_thread: String = std::thread::current()
+            .name()
+            .unwrap_or("t")
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
         let d = std::env::temp_dir().join(format!(
             "set_cards_{}_{}_{}",
             std::process::id(),
             n,
-            std::thread::current().name().unwrap_or("t")
+            safe_thread
         ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();

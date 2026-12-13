@@ -147,9 +147,12 @@ impl AppState {
             }
         }
         let _ = std::fs::create_dir_all(&self.data_dir);
+        let target = self.data_dir.join("trades.jsonl");
         let tmp = self.data_dir.join("trades.jsonl.tmp");
         let _ = std::fs::write(&tmp, text);
-        let _ = std::fs::rename(&tmp, self.data_dir.join("trades.jsonl"));
+        // Windows 上 rename 不能覆盖已存在文件，先删除目标。
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::rename(&tmp, &target);
     }
 }
 
