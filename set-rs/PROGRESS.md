@@ -1061,6 +1061,34 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   - 全工作区 **215 通过、0 失败**（broker 43、core 11、data 5、decision 20、engine 13、exchange 104、web 19；上一轮 207，本轮 +8）；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace` 无新增 warning（历史基线约 73 条，本轮新增代码零 warning）；`index.html` / `terminal.html` 内联脚本 `node --check` 通过。
 - 本轮未做：资金费（funding rate）；保证金 / 杠杆 / 强平；tick 级先后判定；真实成交量参与的市场冲击系数校准（当前 `impact_coef` 为经验参数，未接真实成交簿）；出场侧部分平仓（当前为整单顺延）；跨根挂单的超时 / 撤单规则扩展。
 
+### 资金费计提与逐仓强平近似（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 背景与缺口：上一轮成交模型只含滑点 / 佣金，持仓存续期间不计资金费；无杠杆、保证金占用与强平判定。本轮补齐**资金费（funding fee）按周期计提**与**逐仓（isolated）保证金 / 强平一阶近似**；两者默认关闭，旧成交价、持仓、R 断言与旧请求字段不受影响。
+- 时间单位口径（先核实后建模）：`Bar.time` 为**秒级 Unix 时间**（`set-core/src/model.rs` 注释与 Python `sim/data.py` 一致）；资金费配置字段为 `interval_ms`，内部先 `/1000` 换算成秒，再与持仓 `opened_time`、当前 `bar.time` 计算经过周期数。
+- 改动文件：
+  - `crates/set-broker/src/paper.rs`：新增 `FundingConfig { rate_per_interval, interval_ms }`、`MarginMode { Isolated, Cross }`、`MarginConfig { leverage, maintenance_rate, mode }`；`Position` 新增 `funding_cost`（计价币，正数支出）与 `funding_intervals`；`ExitReason::Liquidation`（中文「强制平仓」）；`PaperBroker` 新增 `funding`、`margin`、`funding_cost_total`、`liquidation_count` 及对应访问器；`charge_funding` 周期计提；`advance_position` 内强平判定与止损 / 强平优先级。
+  - `crates/set-broker/src/lib.rs`：再导出 `FundingConfig`、`MarginConfig`、`MarginMode`。
+  - `crates/set-engine/src/lib.rs`：`EngineConfig` 携带 `funding`、`margin`；`BacktestResult` 新增 `funding_cost`、`liquidation_count`、`margin_warning`；runner 从券商读取累计资金费、强平次数，并把 `margin.validate()` 的中文警告填入结果。
+  - `crates/set-engine/src/live.rs`：引擎构造券商时透传 `funding`、`margin`。
+  - `crates/set-web/src/lib.rs`：`BacktestReq` 新增 `funding_rate`、`funding_interval_ms`、`leverage`、`maintenance_rate`、`margin_mode`（均可选、缺省关闭）；结果 JSON 返回 `funding_cost`、`liquidation_count`、`margin_warning`。
+  - `crates/set-web/static/index.html`：回测表单新增资金费率 / 周期、杠杆、维持保证金率、保证金模式；结果区展示资金费成本、强平次数与保证金参数警告；补充「默认关闭 / 近似口径」说明。
+- 资金费口径：
+  - `rate_per_interval` 为每周期小数费率（如 `0.0001` = 1bp）；**正费率 = 多头支付、空头收取**。`rate = 0` 或周期 `<= 0` 时不计提（纯函数测试覆盖关闭分支）。
+  - 周期数：`elapsed = floor(max(now − opened_time, 0) / interval_sec)`，按**已完整经过**的周期计提；新周期对比 `pos.funding_intervals` 增量结算，避免重复计提。
+  - 费用名义：当前持仓 `qty × 加权均价(avg_entry)`；TP1 减半后按剩余数量与加权均价计提。符号：多头（+1）支出为正成本，空头（−1）收取为负（冲减成本）。
+  - 入账口径：资金费计入**计价币**累计成本（`funding_cost`），**不并入 net R**（旧 R 断言保持不变）；平仓 / 强平时把持仓累计资金费并入 `funding_cost_total`。
+- 保证金 / 强平口径（isolated 一阶近似，保守、可关闭）：
+  - `leverage <= 0` 或模式非 `Isolated`（`Cross` 预留枚举位、本轮不建模）时整个强平逻辑关闭，行为与旧实现一致。`initial_margin_rate = 1 / leverage`；`margin_used = qty × entry / leverage`。
+  - 强平价（忽略手续费 / 资金费的一阶近似）：多头 `liq = entry × (1 − imr + mmr)`；空头 `liq = entry × (1 + imr − mmr)`。多头 `liq >= entry` 或空头 `liq <= entry`（杠杆过低 / 参数异常）视为无效，返回 `None`，不产生强平。
+  - 每根 K 线按 high / low 判定：多头 `bar.low <= liq`、空头 `bar.high >= liq` 命中；触发后按强平价平仓，记 `ExitReason::Liquidation`。
+  - 止损 / 强平同根优先级（保守：先触发更差价格）：止损价优于强平价时多头 `sl > liq`、空头 `sl < liq`，止损优先；否则强平优先。强平价为未滑点价，`finalize` 仍叠加出场滑点。
+  - 保证金占用可由券商访问器暴露；强平后剩余保证金按近似返还，不做穿仓 / 负余额精细处理。
+- 校验与警告：`MarginConfig::validate()` 在维持率为负或 `mmr >= imr` 等无效情形返回中文警告字符串，经 `margin_warning` 暴露到 Web 结果；不静默接受异常参数。
+- 与既有风控关系：强平是**回测内的成交规则**，不替代上层 `RiskManager`；熔断 / 仓位限制等既有行为不变。
+- 简化模型与未建模项（不代表交易所真实强平价）：全仓（cross）；阶梯维持保证金率；ADL；手续费 / 资金费对保证金的实时占用与扣减；真实结算时点与 tick 先后；穿仓损失与负余额；多仓位 / 跨币种组合保证金。
+- 默认值与兼容：`FundingConfig::default()` rate = 0、interval = 8h；`MarginConfig::default()` leverage = 0。关闭状态下成交价、持仓数量、R 与第三轮完全一致；旧请求不传新字段即走默认。
+- 测试（离线）：资金费周期 floor、多空符号、rate = 0 关闭、跨周期累计、部分数量计提；强平价公式（leverage 10、mmr 0.005、entry 100 → 多头 90.5 / 空头 109.5、margin_used 10.0）、关闭为 0、非法参数 `None` + `validate` 警告；多头 / 空头强平触发；止损优于强平时止损优先；引擎默认运行资金费为 0、强平 0 次、无警告。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

@@ -95,6 +95,8 @@ impl LiveEngine {
         broker.slippage = cfg.slippage;
         broker.participation_rate = cfg.participation_rate;
         broker.max_fill_qty = cfg.max_fill_qty;
+        broker.funding = cfg.funding;
+        broker.margin = cfg.margin;
         Self {
             cfg,
             strategy,

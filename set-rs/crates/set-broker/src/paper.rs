@@ -115,6 +115,141 @@ impl SlippageModel {
     }
 }
 
+/// 资金费（funding）计提配置。`rate_per_interval = 0` 即关闭，旧行为不受影响。
+///
+/// `bar.time` 为**秒级** Unix 时间；`interval_ms` 为周期毫秒，内部换算成秒后计算
+/// 已完整经过的周期数（floor，保守：未到一个周期不计提）。
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FundingConfig {
+    /// 每周期资金费率（小数，如 `0.0001` = 1bp）；正 = 多头支付、空头收取。
+    pub rate_per_interval: f64,
+    /// 资金费周期（毫秒）。
+    pub interval_ms: i64,
+}
+
+impl Default for FundingConfig {
+    fn default() -> Self {
+        Self {
+            rate_per_interval: 0.0,
+            // 常见永续合约 8 小时一周期；rate = 0 时该值不产生费用。
+            interval_ms: 8 * 3600 * 1000,
+        }
+    }
+}
+
+impl FundingConfig {
+    /// 自 `opened_time` 到 `now` 已完整经过的资金费周期数（floor）；关闭或间隔非法时为 0。
+    pub fn elapsed_intervals(self, opened_time: i64, now: i64) -> i64 {
+        if self.rate_per_interval == 0.0 || self.interval_ms <= 0 {
+            return 0;
+        }
+        let elapsed_sec = (now - opened_time).max(0) as f64;
+        let interval_sec = self.interval_ms as f64 / 1000.0;
+        (elapsed_sec / interval_sec).floor() as i64
+    }
+
+    /// 单个周期的资金费（计价币，正数为多头支出；空头收取为负数）。
+    pub fn interval_fee(self, side: Side, qty: f64, entry: f64) -> f64 {
+        qty * entry * self.rate_per_interval * side.sign()
+    }
+}
+
+/// 保证金模式；本轮仅实现逐仓（isolated）近似，全仓预留枚举位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MarginMode {
+    Isolated,
+    /// 全仓：本轮不建模，传入时强平逻辑关闭。
+    Cross,
+}
+
+/// 保证金 / 强平近似配置。`leverage <= 0` 时整个强平逻辑关闭，旧行为不变。
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MarginConfig {
+    /// 杠杆倍数；`<= 0` 关闭保证金 / 强平模型。
+    pub leverage: f64,
+    /// 维持保证金率（小数，如 `0.005` = 0.5%）。
+    pub maintenance_rate: f64,
+    pub mode: MarginMode,
+}
+
+impl Default for MarginConfig {
+    fn default() -> Self {
+        Self {
+            leverage: 0.0,
+            maintenance_rate: 0.0,
+            mode: MarginMode::Isolated,
+        }
+    }
+}
+
+impl MarginConfig {
+    /// 强平模型是否启用（仅逐仓；全仓本轮不建模）。
+    pub fn enabled(&self) -> bool {
+        self.leverage > 0.0 && matches!(self.mode, MarginMode::Isolated)
+    }
+
+    /// 初始保证金率 = 1 / leverage。
+    pub fn initial_margin_rate(&self) -> f64 {
+        if self.leverage > 0.0 {
+            1.0 / self.leverage
+        } else {
+            0.0
+        }
+    }
+
+    /// 强平价（忽略手续费 / 资金费的一阶近似）；参数无效或模型关闭时返回 `None`。
+    ///
+    /// - 多头：`liq = entry × (1 − initial_margin_rate + maintenance_rate)`；
+    /// - 空头：`liq = entry × (1 + initial_margin_rate − maintenance_rate)`。
+    pub fn liquidation_price(&self, side: Side, entry: f64) -> Option<f64> {
+        if !self.enabled() || entry <= 0.0 {
+            return None;
+        }
+        let imr = self.initial_margin_rate();
+        let mmr = self.maintenance_rate.max(0.0);
+        let liq = match side {
+            Side::Long => entry * (1.0 - imr + mmr),
+            Side::Short => entry * (1.0 + imr - mmr),
+        };
+        let valid = match side {
+            Side::Long => liq < entry,
+            Side::Short => liq > entry,
+        };
+        if valid {
+            Some(liq)
+        } else {
+            None
+        }
+    }
+
+    /// 保证金占用（计价币）；模型关闭时为 0。
+    pub fn margin_used(&self, qty: f64, entry: f64) -> f64 {
+        if !self.enabled() {
+            return 0.0;
+        }
+        qty * entry / self.leverage
+    }
+
+    /// 参数校验；无效（杠杆非正、维持率越界、强平价落在盈利侧）时返回中文警告。
+    pub fn validate(&self) -> Option<String> {
+        if !self.enabled() {
+            return None;
+        }
+        if self.maintenance_rate < 0.0 {
+            return Some("维持保证金率不能为负".to_string());
+        }
+        let imr = self.initial_margin_rate();
+        if self.maintenance_rate >= imr {
+            return Some(format!(
+                "维持保证金率 {:.4} 不低于初始保证金率 {:.4}，强平价无效",
+                self.maintenance_rate, imr
+            ));
+        }
+        None
+    }
+}
+
 /// 持仓。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Position {
@@ -135,6 +270,10 @@ pub struct Position {
     pub half_closed: bool,
     /// 已实现 R（含 TP1 半仓与最终出场）。
     pub realized_r: f64,
+    /// 累计资金费（计价币，正数为支出；空头收取为负）。
+    pub funding_cost: f64,
+    /// 已计提资金费的周期数。
+    pub funding_intervals: i64,
     pub opened_time: i64,
 }
 
@@ -165,6 +304,8 @@ impl Position {
             initial_risk,
             half_closed: false,
             realized_r: 0.0,
+            funding_cost: 0.0,
+            funding_intervals: 0,
             opened_time,
         }
     }
@@ -198,6 +339,7 @@ pub enum ExitReason {
     TakeProfit1,
     TakeProfit2,
     Timeout,
+    Liquidation,
 }
 
 impl ExitReason {
@@ -208,6 +350,7 @@ impl ExitReason {
             ExitReason::TakeProfit1 => "止盈1",
             ExitReason::TakeProfit2 => "止盈2",
             ExitReason::Timeout => "超时平仓",
+            ExitReason::Liquidation => "强制平仓",
         }
     }
 }
@@ -252,11 +395,19 @@ pub struct PaperBroker {
     pub participation_rate: f64,
     /// 单笔最大成交数量；`None` 表示不限制。
     pub max_fill_qty: Option<f64>,
+    /// 资金费计提配置（默认 rate = 0，关闭）。
+    pub funding: FundingConfig,
+    /// 保证金 / 强平近似配置（默认 leverage = 0，关闭）。
+    pub margin: MarginConfig,
     pub pending: Vec<Order>,
     pub position: Option<Position>,
     pub fills: Vec<Fill>,
     /// 每次完整平仓产生的事件（TP1 半仓不在这里，仅最终平仓）。
     pub exits: Vec<ExitRecord>,
+    /// 累计资金费成本（计价币，正数为支出；空头收取为负）。
+    funding_cost_total: f64,
+    /// 强平事件次数。
+    liquidation_count: usize,
     next_order_id: u64,
 }
 
@@ -267,10 +418,14 @@ impl Default for PaperBroker {
             slippage: SlippageModel::default(),
             participation_rate: 0.0,
             max_fill_qty: None,
+            funding: FundingConfig::default(),
+            margin: MarginConfig::default(),
             pending: Vec::new(),
             position: None,
             fills: Vec::new(),
             exits: Vec::new(),
+            funding_cost_total: 0.0,
+            liquidation_count: 0,
             next_order_id: 0,
         }
     }
@@ -282,6 +437,24 @@ impl PaperBroker {
             costs,
             ..Default::default()
         }
+    }
+
+    /// 累计资金费成本（计价币）。
+    pub fn funding_cost(&self) -> f64 {
+        self.funding_cost_total
+    }
+
+    /// 强平事件次数。
+    pub fn liquidation_count(&self) -> usize {
+        self.liquidation_count
+    }
+
+    /// 当前持仓占用保证金（计价币；模型关闭为 0）。
+    pub fn margin_used(&self) -> f64 {
+        self.position
+            .as_ref()
+            .map(|p| self.margin.margin_used(p.qty, p.entry))
+            .unwrap_or(0.0)
     }
 
     /// 本根可成交数量：参与率限制 + 单笔上限；`participation_rate <= 0` 时不按成交量限制。
@@ -303,6 +476,17 @@ impl PaperBroker {
             return new_price;
         }
         (prev_price * prev_qty + new_price * new_qty) / total
+    }
+
+    /// 计提本根新增周期的资金费；周期数按完整经过的周期累计，不重复计提。
+    fn charge_funding(&mut self, pos: &mut Position, now: i64) {
+        let intervals = self.funding.elapsed_intervals(pos.opened_time, now);
+        let new = intervals - pos.funding_intervals;
+        if new > 0 {
+            pos.funding_cost +=
+                self.funding.interval_fee(pos.side, pos.qty, pos.entry) * new as f64;
+            pos.funding_intervals = intervals;
+        }
     }
 
     /// 提交一笔挂单（风控由上层 RiskManager 负责）。
@@ -433,11 +617,39 @@ impl PaperBroker {
         self.advance_position(bar, produced)
     }
 
-    /// 持仓出场推进（TP1 半仓 / 止损 / TP2 / 超时）。
+    /// 持仓出场推进（TP1 半仓 / 止损 / TP2 / 超时 / 强平）。
     fn advance_position(&mut self, bar: &Bar, mut produced: Vec<Fill>) -> Vec<Fill> {
         let Some(mut pos) = self.position.take() else {
             return produced;
         };
+
+        // 计提持仓资金费（按当前数量与加权均价；TP1 减半后按剩余数量计提）。
+        self.charge_funding(&mut pos, bar.time);
+
+        // 强平判定（模型关闭或参数无效时 `liquidation_price` 返回 None）。
+        if let Some(liq) = self.margin.liquidation_price(pos.side, pos.entry) {
+            let liq_hit = match pos.side {
+                Side::Long => bar.low <= liq,
+                Side::Short => bar.high >= liq,
+            };
+            if liq_hit {
+                let sl_hit = match pos.side {
+                    Side::Long => bar.low <= pos.sl,
+                    Side::Short => bar.high >= pos.sl,
+                };
+                // 止损价优于强平价时止损优先（多头 SL > liq；空头 SL < liq）。
+                let sl_wins = match pos.side {
+                    Side::Long => pos.sl > liq,
+                    Side::Short => pos.sl < liq,
+                };
+                if !(sl_hit && sl_wins) {
+                    let fill =
+                        self.finalize(pos, liq, bar.time, ExitReason::Liquidation, bar.volume);
+                    produced.push(fill);
+                    return produced;
+                }
+            }
+        }
 
         let advance = advance_exit(&pos, bar);
         if advance.reason == ExitReason::None {
@@ -516,6 +728,10 @@ impl PaperBroker {
         let avg_exit = pos.avg_exit(exit_price);
         let cost_r = self.costs.cost_r(pos.entry, avg_exit, pos.initial_risk);
         let net_r = pos.realized_r - cost_r;
+        self.funding_cost_total += pos.funding_cost;
+        if reason == ExitReason::Liquidation {
+            self.liquidation_count += 1;
+        }
         self.exits.push(ExitRecord {
             order_id: pos.order_id,
             reason,
@@ -885,5 +1101,139 @@ mod tests {
         broker.cancel_pending(id);
         assert_eq!(broker.pending_count(), 0);
         assert_eq!(broker.pending_remaining_qty(), 0.0);
+    }
+
+    #[test]
+    fn funding_intervals_and_long_short_sign() {
+        let f = FundingConfig {
+            rate_per_interval: 0.0001,
+            interval_ms: 8 * 3600 * 1000,
+        };
+        // 28800 秒一周期；floor 口径，未到一个周期不计提。
+        assert_eq!(f.elapsed_intervals(0, 28_799), 0);
+        assert_eq!(f.elapsed_intervals(0, 28_800), 1);
+        assert_eq!(f.elapsed_intervals(0, 57_600), 2);
+        // 多头支出为正，空头收取为负。
+        assert!((f.interval_fee(Side::Long, 1.0, 100.0) - 0.01).abs() < 1e-12);
+        assert!((f.interval_fee(Side::Short, 1.0, 100.0) + 0.01).abs() < 1e-12);
+        // rate = 0 关闭：不计提、费用为 0。
+        let off = FundingConfig::default();
+        assert_eq!(off.elapsed_intervals(0, 10_000_000), 0);
+        assert_eq!(off.interval_fee(Side::Long, 1.0, 100.0), 0.0);
+    }
+
+    #[test]
+    fn broker_accumulates_funding_on_holding_position() {
+        let mut broker = PaperBroker::new(ExecutionCosts::default());
+        broker.funding = FundingConfig {
+            rate_per_interval: 0.0001,
+            interval_ms: 8 * 3600 * 1000,
+        };
+        broker.submit(long_order(100.0, 95.0, 105.0, 110.0));
+        // 第 1 根开仓（t = 0）。
+        broker.on_bar(&bar(0, 100.0, 101.0, 99.5, 100.5));
+        // 第 2 根跨过一个完整周期，计提 1 周期；未触止损 / 止盈。
+        broker.on_bar(&bar(28_800, 100.5, 101.0, 100.0, 100.8));
+        let pos = broker.position.as_ref().unwrap();
+        assert_eq!(pos.funding_intervals, 1);
+        assert!((pos.funding_cost - 0.01).abs() < 1e-12);
+        // 平仓后累计进 broker 总额。
+        broker.force_close(100.0, 28_800);
+        assert!((broker.funding_cost() - 0.01).abs() < 1e-12);
+    }
+
+    #[test]
+    fn margin_liquidation_price_formula_and_disabled() {
+        let off = MarginConfig::default();
+        assert!(!off.enabled());
+        assert_eq!(off.liquidation_price(Side::Long, 100.0), None);
+        assert_eq!(off.margin_used(1.0, 100.0), 0.0);
+        assert!(off.validate().is_none());
+
+        let m = MarginConfig {
+            leverage: 10.0,
+            maintenance_rate: 0.005,
+            mode: MarginMode::Isolated,
+        };
+        let liq_long = m.liquidation_price(Side::Long, 100.0).unwrap();
+        assert!((liq_long - 90.5).abs() < 1e-9);
+        let liq_short = m.liquidation_price(Side::Short, 100.0).unwrap();
+        assert!((liq_short - 109.5).abs() < 1e-9);
+        assert!((m.margin_used(1.0, 100.0) - 10.0).abs() < 1e-9);
+        assert!(m.validate().is_none());
+
+        // 维持率 >= 初始保证金率：参数无效，不产生强平价。
+        let bad = MarginConfig {
+            leverage: 10.0,
+            maintenance_rate: 0.2,
+            mode: MarginMode::Isolated,
+        };
+        assert!(bad.liquidation_price(Side::Long, 100.0).is_none());
+        assert!(bad.validate().is_some());
+    }
+
+    #[test]
+    fn long_position_liquidates_at_liq_price() {
+        let mut broker = PaperBroker::new(ExecutionCosts::default());
+        broker.margin = MarginConfig {
+            leverage: 10.0,
+            maintenance_rate: 0.005,
+            mode: MarginMode::Isolated,
+        };
+        // SL 88 低于强平价 90.5：价格下跌先触强平（SL 未触发）。
+        broker.submit(long_order(100.0, 88.0, 105.0, 110.0));
+        broker.on_bar(&bar(1, 100.0, 101.0, 99.5, 100.5));
+        let fills = broker.on_bar(&bar(2, 100.0, 101.0, 90.0, 95.0));
+        assert_eq!(fills.len(), 1);
+        assert!((fills[0].price - 90.5).abs() < 1e-9);
+        assert_eq!(broker.liquidation_count(), 1);
+        assert!(!broker.has_position());
+        assert_eq!(broker.exits[0].reason, ExitReason::Liquidation);
+    }
+
+    #[test]
+    fn stop_loss_priority_over_liquidation_when_sl_better() {
+        let mut broker = PaperBroker::new(ExecutionCosts::default());
+        broker.margin = MarginConfig {
+            leverage: 10.0,
+            maintenance_rate: 0.005,
+            mode: MarginMode::Isolated,
+        };
+        // SL 95 优于强平价 90.5：同根下跌先止损。
+        broker.submit(long_order(100.0, 95.0, 105.0, 110.0));
+        broker.on_bar(&bar(1, 100.0, 101.0, 99.5, 100.5));
+        let fills = broker.on_bar(&bar(2, 100.0, 101.0, 90.0, 95.0));
+        assert_eq!(broker.liquidation_count(), 0);
+        assert_eq!(broker.exits[0].reason, ExitReason::StopLoss);
+        assert_eq!(fills.len(), 1);
+    }
+
+    #[test]
+    fn short_position_liquidates_at_liq_price() {
+        let mut broker = PaperBroker::new(ExecutionCosts::default());
+        broker.margin = MarginConfig {
+            leverage: 10.0,
+            maintenance_rate: 0.005,
+            mode: MarginMode::Isolated,
+        };
+        // 空头 SL 112 高于强平价 109.5：上涨先触强平。
+        let o = Order::new(
+            2,
+            "BTCUSDT",
+            Side::Short,
+            OrderKind::Limit,
+            1.0,
+            Some(100.0),
+            Some(112.0),
+            Some(95.0),
+            Some(90.0),
+            0,
+        );
+        broker.submit(o);
+        broker.on_bar(&bar(1, 99.0, 100.5, 98.0, 100.0));
+        let fills = broker.on_bar(&bar(2, 100.0, 110.0, 100.0, 105.0));
+        assert!((fills[0].price - 109.5).abs() < 1e-9);
+        assert_eq!(broker.liquidation_count(), 1);
+        assert_eq!(broker.exits[0].reason, ExitReason::Liquidation);
     }
 }

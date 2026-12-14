@@ -28,8 +28,9 @@ use set_exchange::{
 };
 
 use set_broker::{
-    Account, AmendError, CloseError, ExecutionCosts, LiveConfirm, OrderKind, RiskError, RiskLimits,
-    RiskManager, RulePolicy, Side, SlippageModel, TradeJournal, TradeRecord, TradingMode,
+    Account, AmendError, CloseError, ExecutionCosts, FundingConfig, LiveConfirm, MarginConfig,
+    MarginMode, OrderKind, RiskError, RiskLimits, RiskManager, RulePolicy, Side, SlippageModel,
+    TradeJournal, TradeRecord, TradingMode,
 };
 use set_data::{BarSource, CsvBarSource};
 use set_decision::{
@@ -662,6 +663,16 @@ struct BacktestReq {
     participation_rate: Option<f64>,
     /// 单笔最大成交数量（缺省不限）。
     max_fill_qty: Option<f64>,
+    /// 资金费率（每周期小数；正 = 多头支付、空头收取；缺省 0 关闭）。
+    funding_rate: Option<f64>,
+    /// 资金费周期毫秒数（缺省 8 小时；rate = 0 时不产生费用）。
+    funding_interval_ms: Option<i64>,
+    /// 杠杆倍数；`<= 0` 关闭保证金 / 强平模型（缺省关闭）。
+    leverage: Option<f64>,
+    /// 维持保证金率（小数）。
+    maintenance_rate: Option<f64>,
+    /// 保证金模式：`isolated`（逐仓，本轮唯一实现）/ `cross`（预留，不建模）。
+    margin_mode: Option<String>,
 }
 
 async fn run_backtest(State(st): State<AppState>, Json(req): Json<BacktestReq>) -> ApiResult {
@@ -690,6 +701,18 @@ async fn run_backtest(State(st): State<AppState>, Json(req): Json<BacktestReq>) 
             bps: req.base_bps.unwrap_or(0.0),
         },
     };
+    let funding = FundingConfig {
+        rate_per_interval: req.funding_rate.unwrap_or(0.0),
+        interval_ms: req.funding_interval_ms.unwrap_or(8 * 3600 * 1000),
+    };
+    let margin = MarginConfig {
+        leverage: req.leverage.unwrap_or(0.0),
+        maintenance_rate: req.maintenance_rate.unwrap_or(0.0),
+        mode: match req.margin_mode.as_deref() {
+            Some("cross") => MarginMode::Cross,
+            _ => MarginMode::Isolated,
+        },
+    };
     let cfg = EngineConfig {
         qty: req.qty.unwrap_or(0.1),
         fast: req.fast.unwrap_or(9),
@@ -698,6 +721,8 @@ async fn run_backtest(State(st): State<AppState>, Json(req): Json<BacktestReq>) 
         slippage,
         participation_rate: req.participation_rate.unwrap_or(0.0),
         max_fill_qty: req.max_fill_qty,
+        funding,
+        margin,
         ..EngineConfig::default()
     };
     let result = BacktestRunner::new(cfg).run(&bars);
@@ -737,6 +762,9 @@ async fn run_backtest(State(st): State<AppState>, Json(req): Json<BacktestReq>) 
         "performance": result.performance,
         "cards_added": cards_added,
         "records": result.records,
+        "funding_cost": result.funding_cost,
+        "liquidation_count": result.liquidation_count,
+        "margin_warning": result.margin_warning,
     }))
 }
 

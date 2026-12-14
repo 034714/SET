@@ -10,8 +10,8 @@
 use serde::Serialize;
 
 use set_broker::{
-    EquityPoint, ExecutionCosts, Performance, RulePolicy, Side, SlippageModel, TradeJournal,
-    TradeRecord,
+    EquityPoint, ExecutionCosts, FundingConfig, MarginConfig, Performance, RulePolicy, Side,
+    SlippageModel, TradeJournal, TradeRecord,
 };
 use set_core::model::Bar;
 use set_decision::{CardDecision, CardResult, ExperienceCard};
@@ -44,6 +44,10 @@ pub struct EngineConfig {
     pub participation_rate: f64,
     /// 单笔最大成交数量；`None` 表示不限制。
     pub max_fill_qty: Option<f64>,
+    /// 资金费计提配置（默认 rate = 0，关闭）。
+    pub funding: FundingConfig,
+    /// 保证金 / 强平近似配置（默认 leverage = 0，关闭）。
+    pub margin: MarginConfig,
     pub policy: RulePolicy,
     /// 经验卡周期标签（如 15m / 1h）。
     pub cycle: String,
@@ -67,6 +71,8 @@ impl Default for EngineConfig {
             slippage: SlippageModel::default(),
             participation_rate: 0.0,
             max_fill_qty: None,
+            funding: FundingConfig::default(),
+            margin: MarginConfig::default(),
             policy: RulePolicy::default(),
             cycle: "15m".to_string(),
             strategy_name: "EMA基线".to_string(),
@@ -194,6 +200,12 @@ pub struct BacktestResult {
     pub unfilled_orders: usize,
     /// 回测结束仍持有的数量（末尾强平后通常为 0；用于显式暴露残留持仓）。
     pub open_qty_at_end: f64,
+    /// 累计资金费成本（计价币，正数为支出；空头收取为负）。
+    pub funding_cost: f64,
+    /// 强平事件次数。
+    pub liquidation_count: usize,
+    /// 保证金参数校验警告（无效配置时给出中文说明；无问题为 None）。
+    pub margin_warning: Option<String>,
 }
 
 /// 回测运行器。
@@ -243,6 +255,9 @@ impl BacktestRunner {
             cards: eng.cards().to_vec(),
             unfilled_orders: eng.broker().pending_count(),
             open_qty_at_end: eng.broker().open_qty(),
+            funding_cost: eng.broker().funding_cost(),
+            liquidation_count: eng.broker().liquidation_count(),
+            margin_warning: self.cfg.margin.validate(),
         }
     }
 }
@@ -296,6 +311,10 @@ mod tests {
         // 默认参数下无残留挂单与持仓。
         assert_eq!(result.unfilled_orders, 0);
         assert_eq!(result.open_qty_at_end, 0.0);
+        // 默认关闭资金费与保证金模型。
+        assert_eq!(result.funding_cost, 0.0);
+        assert_eq!(result.liquidation_count, 0);
+        assert!(result.margin_warning.is_none());
         if let Some(c) = result.cards.first() {
             assert!(c.decision.is_some());
             assert!(c.result.is_some());

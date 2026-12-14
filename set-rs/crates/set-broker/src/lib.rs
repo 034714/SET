@@ -23,7 +23,8 @@ pub use journal::{
 };
 pub use mode::{LiveConfirm, TradingMode};
 pub use paper::{
-    ExecutionCosts, ExitAdvance, ExitReason, ExitRecord, PaperBroker, Position, SlippageModel,
+    ExecutionCosts, ExitAdvance, ExitReason, ExitRecord, FundingConfig, MarginConfig, MarginMode,
+    PaperBroker, Position, SlippageModel,
 };
 pub use risk::{RiskError, RiskLimits, RiskManager};
 pub use rules::{

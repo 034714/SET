@@ -175,7 +175,20 @@
         <button class="primary" onclick="runBacktest()">运行并写入日志</button>
         <button onclick="aiDecide()">AI 分析当前数据</button>
       </div>
+      <div class="row" style="align-items:flex-end;margin-top:8px">
+        <div style="width:130px"><label>资金费率(小数)</label><input id="btFundingRate" type="number" step="any" value="0"></div>
+        <div style="width:140px"><label>资金费周期(ms)</label><input id="btFundingInterval" type="number" step="any" value="28800000"></div>
+        <div style="width:100px"><label>杠杆(0=关闭)</label><input id="btLeverage" type="number" step="any" value="0"></div>
+        <div style="width:120px"><label>维持保证金率</label><input id="btMaintenance" type="number" step="any" value="0"></div>
+        <div style="width:130px"><label>保证金模式</label>
+          <select id="btMarginMode">
+            <option value="isolated">逐仓</option>
+            <option value="cross">全仓(未建模)</option>
+          </select>
+        </div>
+      </div>
       <div class="hint" style="margin-top:6px">成交价滑点：买入开仓/空头平仓成交价上移，卖出开仓/多头平仓下移；参与率为单笔最多吃掉当根成交量的比例，0 表示不限制；滑点上限填 0 表示不限。</div>
+      <div class="hint" style="margin-top:4px">资金费按固定周期与持仓名义计提（计价币，不计入净 R）；杠杆 ≤ 0 时关闭强平；强平为逐仓一阶近似，未建模全仓、阶梯维持保证金、ADL 与手续费对保证金的实时影响。</div>
       <div id="btResult" class="hint" style="margin-top:10px"></div>
       <div id="aiResult" class="hint" style="margin-top:10px"></div>
     </div>
@@ -647,7 +660,12 @@ async function runBacktest(){
       impact_coef:parseFloat($('btImpactCoef').value)||0,
       max_bps:parseFloat($('btMaxBps').value)||0,
       participation_rate:parseFloat($('btParticipation').value)||0,
-      max_fill_qty:parseFloat($('btMaxFill').value)||null
+      max_fill_qty:parseFloat($('btMaxFill').value)||null,
+      funding_rate:parseFloat($('btFundingRate').value)||0,
+      funding_interval_ms:parseInt($('btFundingInterval').value)||28800000,
+      leverage:parseFloat($('btLeverage').value)||0,
+      maintenance_rate:parseFloat($('btMaintenance').value)||0,
+      margin_mode:$('btMarginMode').value
     })});
     const p=d.performance||{};
     const pf=(p.profit_factor==null)?'—':Number(p.profit_factor).toFixed(2);
@@ -657,6 +675,9 @@ async function runBacktest(){
       胜率 ${(d.win_rate*100).toFixed(1)}%，累计净 R <b class="${d.total_net_r>=0?'pos':'neg'}">${d.total_net_r.toFixed(2)}</b>。
       ${(d.unfilled_orders||0)>0?`未成交挂单 <b class="neg">${d.unfilled_orders}</b> 笔；`:''}
       ${Math.abs(d.open_qty_at_end||0)>1e-9?`残留持仓 <b class="neg">${r2(d.open_qty_at_end)}</b>；`:''}
+      资金费成本 <b class="${(d.funding_cost||0)>=0?'pos':'neg'}">${r2(d.funding_cost)}</b> 计价币；
+      强平 <b class="${(d.liquidation_count||0)>0?'neg':'pos'}">${d.liquidation_count||0}</b> 次。
+      ${d.margin_warning?`<div class="hint" style="margin-top:4px;color:#e0a23a">保证金参数警告：${d.margin_warning}</div>`:''}
       <div class="hint" style="margin-top:6px">
         盈利 ${p.wins??0} / 亏损 ${p.losses??0} 笔；平均盈利 ${r2(p.avg_win_r)}R、平均亏损 ${r2(p.avg_loss_r)}R；
         盈亏比（毛利/毛损）<b>${pf}</b>；交易级最大回撤 <b class="neg">${r2(p.max_drawdown_r)}R</b>
