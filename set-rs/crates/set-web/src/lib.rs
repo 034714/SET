@@ -1672,6 +1672,51 @@ impl FutClient {
             Self::Okx(c) => c.realized_pnl_today(now_ms).await,
         }
     }
+
+    async fn amend_limit_order(
+        &self,
+        symbol: &str,
+        order_id: &str,
+        new_price: Option<f64>,
+        new_qty: Option<f64>,
+        client_order_id: Option<&str>,
+    ) -> Result<FuturesOrderReceipt, ExchangeError> {
+        match self {
+            Self::Binance(c) => {
+                FuturesTrading::amend_limit_order(
+                    c,
+                    symbol,
+                    order_id,
+                    new_price,
+                    new_qty,
+                    client_order_id,
+                )
+                .await
+            }
+            Self::Gate(c) => {
+                FuturesTrading::amend_limit_order(
+                    c,
+                    symbol,
+                    order_id,
+                    new_price,
+                    new_qty,
+                    client_order_id,
+                )
+                .await
+            }
+            Self::Okx(c) => {
+                FuturesTrading::amend_limit_order(
+                    c,
+                    symbol,
+                    order_id,
+                    new_price,
+                    new_qty,
+                    client_order_id,
+                )
+                .await
+            }
+        }
+    }
 }
 
 /// 凭据闸门：未配置 → 409。
@@ -2389,6 +2434,433 @@ async fn account_futures_order(
     ok(body)
 }
 
+// ---------- 合约限价挂单改价 / 改量 ----------
+
+#[derive(Deserialize, Default)]
+struct FuturesAmendReq {
+    exchange: Option<String>,
+    symbol: String,
+    order_id: String,
+    new_price: Option<f64>,
+    new_qty: Option<f64>,
+    /// 前端二次确认勾选；必须为 true 才允许真实改单。
+    confirm: Option<bool>,
+    /// 改单幂等键；为空时后端生成。
+    client_order_id: Option<String>,
+}
+
+/// 校验通过后的改单计划：沿用旧单方向 / 持仓方向 / reduce-only，价格 / 数量取新值或旧值。
+struct AmendPlan {
+    side: String,
+    position_side: String,
+    reduce_only: bool,
+    qty: f64,
+    price: f64,
+    notional: f64,
+}
+
+/// 纯函数校验改单请求：二次确认、交易对 / 订单号、价格 / 数量正数、至少一项修改。
+fn validate_futures_amend_req(req: &FuturesAmendReq) -> Result<(), String> {
+    if !req.confirm.unwrap_or(false) {
+        return Err("需要二次确认：请勾选确认框后再提交改单。".into());
+    }
+    if req.symbol.trim().is_empty() {
+        return Err("交易对不能为空".into());
+    }
+    if req.order_id.trim().is_empty() {
+        return Err("订单号不能为空".into());
+    }
+    if req.new_price.is_none() && req.new_qty.is_none() {
+        return Err("改单需至少提供新价格或新数量。".into());
+    }
+    if let Some(p) = req.new_price {
+        if p <= 0.0 {
+            return Err("限价价格必须大于 0".into());
+        }
+    }
+    if let Some(q) = req.new_qty {
+        if q <= 0.0 {
+            return Err("数量必须大于 0".into());
+        }
+    }
+    Ok(())
+}
+
+/// 仅允许未成交的限价挂单在线改单；部分成交 / 已成交 / 已撤销 / 失效单拒绝。
+fn amendable_order(order: &FuturesOrder) -> Result<(), String> {
+    if order.executed_qty > 1e-12 {
+        return Err("部分成交订单请先处理剩余量或手动撤单，不在线改量。".into());
+    }
+    let status = order.status.to_ascii_lowercase();
+    let blocked = ["filled", "cancel", "expired", "reject", "closed", "stop"];
+    if status.is_empty() || blocked.iter().any(|k| status.contains(k)) {
+        return Err("该订单已成交 / 撤销 / 失效，无法在线改单。".into());
+    }
+    Ok(())
+}
+
+/// 由旧挂单 + 新参数生成改单计划；价格缺省沿用旧价，数量缺省沿用旧量。
+fn amend_plan(
+    old: &FuturesOrder,
+    new_price: Option<f64>,
+    new_qty: Option<f64>,
+) -> Result<AmendPlan, String> {
+    let price = new_price.unwrap_or(old.price);
+    let qty = new_qty.unwrap_or(old.orig_qty);
+    if price <= 0.0 {
+        return Err("限价价格必须大于 0".into());
+    }
+    if qty <= 0.0 {
+        return Err("数量必须大于 0".into());
+    }
+    let position_side = old.position_side.trim().to_uppercase();
+    let position_side = if position_side.is_empty() {
+        "BOTH".to_string()
+    } else {
+        position_side
+    };
+    Ok(AmendPlan {
+        side: old.side.trim().to_uppercase(),
+        position_side,
+        reduce_only: old.reduce_only,
+        qty,
+        price,
+        notional: qty * price,
+    })
+}
+
+/// 合约改单：优先交易所原生 amend；不支持的交易所由本路由编排「撤旧单 + 下新单」。
+async fn account_futures_amend(
+    State(st): State<AppState>,
+    Json(req): Json<FuturesAmendReq>,
+) -> ApiResult {
+    let ex = req
+        .exchange
+        .clone()
+        .unwrap_or_else(|| "binance".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    let cred = require_cred(&st, &ex)?;
+    require_trading(&cred)?;
+    validate_futures_amend_req(&req).map_err(bad)?;
+    let symbol = req.symbol.trim().to_string();
+    let old_order_id = req.order_id.trim().to_string();
+
+    let cid = match req
+        .client_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => gen_client_order_id(&ex),
+    };
+    if ex == "okx" {
+        set_exchange::okx_futures::validate_okx_client_order_id(&cid)
+            .map_err(|e| bad(e.to_string()))?;
+    } else {
+        let cid_max_len = if ex == "gate" { 32 } else { 36 };
+        validate_client_order_id(&cid, cid_max_len).map_err(bad)?;
+    }
+
+    let pair = if ex == "gate" {
+        set_exchange::gate::gate_pair(&symbol)
+    } else {
+        symbol.clone()
+    };
+    let now = now_secs();
+
+    let readonly_client = FutClient::build(&ex, &cred, false)?;
+    let open = readonly_client
+        .open_orders()
+        .await
+        .map_err(|e| map_futures_err(e, &ex))?;
+    let old = open
+        .iter()
+        .find(|o| o.order_id == old_order_id)
+        .cloned()
+        .ok_or_else(|| bad("订单不存在、已成交或已撤销，无法在线改单。"))?;
+    amendable_order(&old).map_err(bad)?;
+    let plan = amend_plan(&old, req.new_price, req.new_qty).map_err(bad)?;
+
+    // 幂等：已有成功回执直接返回；in_flight 状态保守阻止重复 saga。
+    let decision = {
+        let store = st.idem.lock().unwrap();
+        decide(store.get(&ex, &cid), now)
+    };
+    match decision {
+        IdemDecision::Cached => {
+            let cached = {
+                let store = st.idem.lock().unwrap();
+                store
+                    .get(&ex, &cid)
+                    .and_then(|r| r.receipt.clone())
+                    .unwrap_or(Value::Null)
+            };
+            let mut body = cached;
+            body["duplicate"] = json!(true);
+            body["client_order_id"] = json!(cid);
+            return Ok(Json(body));
+        }
+        IdemDecision::Reconcile => {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": "该改单请求状态未知（撤旧 / 下新可能未完成），请先在交易所核对，避免重复操作。",
+                    "exchange": ex,
+                    "client_order_id": cid,
+                })),
+            ));
+        }
+        IdemDecision::Allow => {}
+    }
+
+    // 风控：按改后名义校验（改量改变名义；纯改价不改变数量风险，仍走基本校验）。
+    let (risk_enabled, max_position_notional, daily_limit) = {
+        let rm = st.risk.lock().unwrap();
+        (
+            rm.is_enabled(),
+            rm.limits().max_position_notional,
+            rm.limits().max_daily_loss,
+        )
+    };
+    let positions = match readonly_client.positions().await {
+        Ok(p) => p,
+        Err(e) => {
+            if risk_enabled && max_position_notional > 0.0 {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "error": "无法读取真实持仓以校验持仓名义价值，已阻止改单；请稍后重试。",
+                        "exchange": ex,
+                    })),
+                ));
+            }
+            let _ = e;
+            Vec::new()
+        }
+    };
+    let position_notional: f64 = positions
+        .iter()
+        .map(|p| p.position_amt.abs() * p.mark_price)
+        .sum();
+    let now_ms = now as u64 * 1000;
+    let realized_pnl_today = match readonly_client.realized_pnl_today(now_ms).await {
+        Ok(p) => p,
+        Err(e) => {
+            if risk_enabled && daily_limit > 0.0 {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "error": "无法读取当日已实现盈亏以校验日亏限额，已阻止改单",
+                        "exchange": ex,
+                    })),
+                ));
+            }
+            let _ = e;
+            0.0
+        }
+    };
+    let account = Account {
+        cash: 0.0,
+        equity: 0.0,
+        realized_pnl_today,
+        position_notional,
+    };
+    if let Err(e) = st.risk.lock().unwrap().approve(plan.notional, &account) {
+        let (code, msg) = match e {
+            RiskError::KillSwitchActive => (
+                StatusCode::FORBIDDEN,
+                "一键熔断已开启，禁止开仓；请在风控设置中解除。",
+            ),
+            RiskError::OrderNotionalTooLarge => {
+                (StatusCode::FORBIDDEN, "单笔名义价值超过风控上限。")
+            }
+            RiskError::PositionNotionalTooLarge => {
+                (StatusCode::FORBIDDEN, "累计持仓名义价值超过风控上限。")
+            }
+            RiskError::DailyLossExceeded => {
+                (StatusCode::FORBIDDEN, "当日已实现亏损达到上限，禁止开仓。")
+            }
+        };
+        return Err((
+            code,
+            Json(json!({
+                "ok": false,
+                "risk_blocked": true,
+                "error": msg,
+                "risk_error": format!("{e:?}"),
+                "order_notional": plan.notional,
+            })),
+        ));
+    }
+
+    let trade_client = FutClient::build(&ex, &cred, true)?;
+
+    // 先落 in_flight 记录：响应丢失 / 超时也能在下次提交时按单号对账。
+    {
+        let mut store = st.idem.lock().unwrap();
+        let rec = IdemRecord::new(
+            &ex,
+            &pair,
+            &cid,
+            &plan.side,
+            plan.qty,
+            plan.price,
+            &plan.position_side,
+            plan.reduce_only,
+            now,
+        );
+        store.upsert(rec);
+    }
+    st.save_idem();
+
+    let native = trade_client
+        .amend_limit_order(
+            &pair,
+            &old.order_id,
+            Some(plan.price),
+            Some(plan.qty),
+            Some(&cid),
+        )
+        .await;
+
+    match native {
+        Ok(receipt) => {
+            let body = json!({
+                "ok": true,
+                "exchange": ex,
+                "receipt": receipt,
+                "old_order_id": old.order_id,
+                "new_order_id": receipt.order_id,
+                "client_order_id": cid,
+                "duplicate": false,
+                "degraded": false,
+                "order_notional": plan.notional,
+            });
+            {
+                let mut store = st.idem.lock().unwrap();
+                store.set_saga(
+                    &ex,
+                    &cid,
+                    Some(old.order_id.clone()),
+                    Some(receipt.order_id.clone()),
+                    false,
+                    now,
+                );
+                store.set_success(&ex, &cid, body.clone(), now);
+            }
+            st.save_idem();
+            ok(body)
+        }
+        // 原生不支持（Binance / Gate 默认 Unsupported；OKX 订单类型 / 状态不支持时由调用方决定）：
+        // 编排撤旧 + 下新 saga。
+        Err(ExchangeError::Unsupported(_)) => {
+            // 第一步：撤销旧挂单。撤单失败则绝不继续下新。
+            if let Err(e) = trade_client.cancel(&pair, &old.order_id).await {
+                let status = match &e {
+                    ExchangeError::Api { .. } | ExchangeError::Invalid(_) => IdemStatus::Failed,
+                    _ => IdemStatus::InFlight,
+                };
+                {
+                    let mut store = st.idem.lock().unwrap();
+                    store.set_status(&ex, &cid, status, now);
+                    store.set_saga(&ex, &cid, Some(old.order_id.clone()), None, true, now);
+                }
+                st.save_idem();
+                return Err(map_futures_err(e, &ex));
+            }
+            // 第二步：按旧单方向 / 持仓方向 / reduce-only 与新价新量下新单（独立新 cid）。
+            let new_cid = gen_client_order_id(&ex);
+            let placed = trade_client
+                .place_limit_order(
+                    &pair,
+                    &plan.side,
+                    plan.qty,
+                    plan.price,
+                    plan.reduce_only,
+                    Some(&plan.position_side),
+                    Some(&new_cid),
+                )
+                .await;
+            match placed {
+                Ok(new_receipt) => {
+                    let body = json!({
+                        "ok": true,
+                        "exchange": ex,
+                        "receipt": new_receipt,
+                        "old_order_id": old.order_id,
+                        "new_order_id": new_receipt.order_id,
+                        "client_order_id": cid,
+                        "new_client_order_id": new_cid,
+                        "duplicate": false,
+                        "degraded": true,
+                        "order_notional": plan.notional,
+                        "note": "原生不支持改单，已撤销旧单并按新价 / 新量重新下单；撤旧与下新之间存在成交空档。"
+                    });
+                    {
+                        let mut store = st.idem.lock().unwrap();
+                        store.set_saga(
+                            &ex,
+                            &cid,
+                            Some(old.order_id.clone()),
+                            Some(new_receipt.order_id.clone()),
+                            true,
+                            now,
+                        );
+                        store.set_success(&ex, &cid, body.clone(), now);
+                    }
+                    st.save_idem();
+                    ok(body)
+                }
+                Err(e) => {
+                    // 旧单已撤销、新单未成交：保持 InFlight（需人工核对补单），绝不返回成功。
+                    {
+                        let mut store = st.idem.lock().unwrap();
+                        store.set_saga(
+                            &ex,
+                            &cid,
+                            Some(old.order_id.clone()),
+                            Some(new_cid.clone()),
+                            true,
+                            now,
+                        );
+                        store.set_status(&ex, &cid, IdemStatus::InFlight, now);
+                    }
+                    st.save_idem();
+                    Err((
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({
+                            "ok": false,
+                            "saga_incomplete": true,
+                            "degraded": true,
+                            "exchange": ex,
+                            "old_order_id": old.order_id,
+                            "client_order_id": cid,
+                            "new_client_order_id": new_cid,
+                            "error": "旧单已撤销、新单未成交；请立即在交易所核对并手动补单，不要重复提交改单。",
+                            "upstream_error": format!("{e:?}"),
+                        })),
+                    ))
+                }
+            }
+        }
+        Err(e) => {
+            let status = match &e {
+                ExchangeError::Api { .. } | ExchangeError::Invalid(_) => IdemStatus::Failed,
+                _ => IdemStatus::InFlight,
+            };
+            {
+                let mut store = st.idem.lock().unwrap();
+                store.set_status(&ex, &cid, status, now);
+            }
+            st.save_idem();
+            Err(map_futures_err(e, &ex))
+        }
+    }
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
@@ -2432,6 +2904,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/account/futures/history", get(account_futures_history))
         .route("/api/account/futures/cancel", post(account_futures_cancel))
         .route("/api/account/futures/order", post(account_futures_order))
+        .route("/api/account/futures/amend", post(account_futures_amend))
         .route(
             "/api/account/futures/settings",
             get(account_futures_settings),
@@ -2709,6 +3182,109 @@ mod futures_order_req_tests {
         assert_eq!(
             decide(store.get("binance", "cid-1"), now),
             IdemDecision::Allow
+        );
+    }
+
+    fn sample_order(status: &str, executed: f64) -> FuturesOrder {
+        FuturesOrder {
+            order_id: "o-1".into(),
+            symbol: "BTCUSDT".into(),
+            side: "BUY".into(),
+            position_side: "BOTH".into(),
+            price: 60000.0,
+            orig_qty: 0.1,
+            executed_qty: executed,
+            status: status.into(),
+            order_type: "LIMIT".into(),
+            reduce_only: false,
+            time: 1,
+            client_order_id: String::new(),
+            avg_price: 0.0,
+            stop_price: 0.0,
+            close_position: false,
+            update_time: 1,
+        }
+    }
+
+    #[test]
+    fn amend_validator_requires_confirm_and_positive_fields() {
+        let mut req = FuturesAmendReq::default();
+        req.symbol = "BTCUSDT".into();
+        req.order_id = "o-1".into();
+        req.new_price = Some(60100.0);
+        assert!(validate_futures_amend_req(&req).is_err());
+        req.confirm = Some(true);
+        assert!(validate_futures_amend_req(&req).is_ok());
+        req.new_qty = Some(0.0);
+        assert!(validate_futures_amend_req(&req).is_err());
+        req.new_qty = Some(-1.0);
+        assert!(validate_futures_amend_req(&req).is_err());
+        req.new_qty = Some(0.1);
+        req.new_price = None;
+        assert!(validate_futures_amend_req(&req).is_ok());
+    }
+
+    #[test]
+    fn amend_rejects_filled_partially_or_canceled_order() {
+        assert!(amendable_order(&sample_order("NEW", 0.0)).is_ok());
+        assert!(amendable_order(&sample_order("LIVE", 0.0)).is_ok());
+        assert!(amendable_order(&sample_order("FILLED", 0.1)).is_err());
+        assert!(amendable_order(&sample_order("PARTIALLY_FILLED", 0.05)).is_err());
+        assert!(amendable_order(&sample_order("CANCELED", 0.0)).is_err());
+        assert!(amendable_order(&sample_order("", 0.0)).is_err());
+    }
+
+    #[test]
+    fn amend_plan_keeps_old_side_and_unmodified_fields() {
+        let old = sample_order("NEW", 0.0);
+        let plan = amend_plan(&old, Some(60200.0), None).unwrap();
+        assert_eq!(plan.side, "BUY");
+        assert_eq!(plan.position_side, "BOTH");
+        assert!(!plan.reduce_only);
+        assert_eq!(plan.price, 60200.0);
+        assert_eq!(plan.qty, 0.1);
+        assert_eq!(plan.notional, 6020.0);
+
+        let plan2 = amend_plan(&old, None, Some(0.2)).unwrap();
+        assert_eq!(plan2.price, 60000.0);
+        assert_eq!(plan2.qty, 0.2);
+        assert_eq!(plan2.notional, 12000.0);
+        assert!(amend_plan(&old, Some(0.0), None).is_err());
+    }
+
+    #[test]
+    fn idem_record_persists_saga_old_new_ids_and_degraded() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "set-amend-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut store = IdemStore::new(dir.join("futures_idem.json"));
+        let now = 1_700_000_000i64;
+        let rec = IdemRecord::new(
+            "binance", "BTCUSDT", "cid-a", "BUY", 0.1, 100.0, "BOTH", false, now,
+        );
+        store.upsert(rec);
+        store.set_saga(
+            "binance",
+            "cid-a",
+            Some("old-1".into()),
+            Some("new-1".into()),
+            true,
+            now,
+        );
+        let rec = store.get("binance", "cid-a").unwrap();
+        assert_eq!(rec.old_order_id, Some("old-1".into()));
+        assert_eq!(rec.new_order_id, Some("new-1".into()));
+        assert!(rec.degraded);
+        // InFlight saga 记录再次提交走 Reconcile：保守阻止重复撤旧 / 下新。
+        assert_eq!(
+            decide(store.get("binance", "cid-a"), now),
+            IdemDecision::Reconcile
         );
     }
 }

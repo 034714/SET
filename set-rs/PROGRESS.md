@@ -1089,6 +1089,34 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - 默认值与兼容：`FundingConfig::default()` rate = 0、interval = 8h；`MarginConfig::default()` leverage = 0。关闭状态下成交价、持仓数量、R 与第三轮完全一致；旧请求不传新字段即走默认。
 - 测试（离线）：资金费周期 floor、多空符号、rate = 0 关闭、跨周期累计、部分数量计提；强平价公式（leverage 10、mmr 0.005、entry 100 → 多头 90.5 / 空头 109.5、margin_used 10.0）、关闭为 0、非法参数 `None` + `validate` 警告；多头 / 空头强平触发；止损优于强平时止损优先；引擎默认运行资金费为 0、强平 0 次、无警告。
 
+### 合约挂单改价 / 改量：OKX 原生 amend 与 Binance/Gate 撤旧下新 saga（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 背景与缺口：`terminal.html` 拖拽改单只作用于本地模拟 journal；合约面板只有下单 / 撤单 / 查询，无改单入口。Binance USD-M 与 Gate 合约**没有原生改单接口**，只能「撤旧单 + 下新单」；OKX 提供 `POST /api/v5/trade/amend-order`（仅部分订单类型 / 状态支持，宽松处理）。本轮补齐统一 amend 接口、Web 幂等编排与前端闭环；交易开关 + 二次确认 + 风控沿用既有链路，默认关闭实盘。
+- 改动文件：
+  - `crates/set-exchange/src/futures.rs`：`FuturesTrading` 新增可选 `amend_limit_order(...)`，默认返回 `Unsupported`；Binance / Gate 不覆写，由 Web 编排撤 + 下。
+  - `crates/set-exchange/src/okx_futures.rs`：实现原生 amend；纯函数 `okx_amend_body(inst, ord_id, new_price, new_size, new_clord_id)` 构造请求体（`newPx` / `newSz` 缺省省略、数量与价格字符串化、`newClOrdId` 可选）；响应解析 `ordId` / `clOrdId` / `sCode` / `sMsg`，错误码沿用 `map_order_error`。
+  - `crates/set-web/src/idem_store.rs`：`IdemRecord` 新增 `old_order_id` / `new_order_id` / `degraded`（serde default，旧快照兼容）；`set_saga` 记录 saga 旧 / 新单号与降级标记。
+  - `crates/set-web/src/lib.rs`：新增 `POST /api/account/futures/amend`；纯函数 `validate_futures_amend_req`、`amendable_order`、`amend_plan`；`FutClient::amend_limit_order` 透传；风控按改后名义校验；IdemStore 幂等；原生优先、`Unsupported` 降级 saga。
+  - `crates/set-web/static/terminal.html`：挂单行新增「改价」按钮（仅未成交限价单可用）；弹窗展示当前价 / 量、新价（必填）、新量（可选）、改后名义预览与二次确认；saga 未完成时醒目告警，不显示改单成功；持仓 SL / TP 条件单提示本轮未开放。
+- 支持范围与拒绝口径：
+  - 仅支持**未成交**限价挂单；`executed_qty > 0`（部分成交）拒绝在线改量，提示先处理剩余量 / 手动撤单；已成交 / 已撤销 / 失效 / 触发单状态拒绝。
+  - 改单计划沿用旧单 `side` / `position_side` / `reduce_only`；价格缺省沿用旧价，数量缺省沿用旧量；改量改变名义，走风控 `approve`；纯改价不改变数量风险，仍做正数与基本校验。
+- Saga（Binance / Gate，以及 OKX 返回 Unsupported 时）：
+  1. 先从当前挂单列表定位旧单；找不到 / 已成交 / 已撤销直接返回中文错误，不盲目下单。
+  2. 撤销旧挂单；**撤单失败绝不继续下新单**，记录 `Failed`（明确拒绝）或 `InFlight`（结果未知）。
+  3. 撤旧成功后，用独立新 `client_order_id` 下新单（旧方向 / 持仓方向 / reduce-only，新价新量）。
+  4. **撤旧成功但下新失败**：记录保持 `InFlight`（需人工核对补单），响应 `saga_incomplete: true` + 旧单号 / 新 cid + 中文告警，**不返回成功**，避免重复自动撤下。
+  5. 下新成功：记录旧 / 新订单号、`degraded: true`，响应 `old_order_id` / `new_order_id` / `client_order_id` / `duplicate` / `degraded`。
+- 幂等：同一 amend cid 命中成功记录直接返回缓存（`duplicate: true`）；窗口内 `InFlight` 记录走 `Reconcile`，保守阻止重复 saga；明确失败后允许同单号重试。
+- 未建模 / 不确定项：
+  - 持仓止损 / 止盈属于条件触发单（trigger / stop order），本轮不实现在线修改，前端仅提示。
+  - 撤旧与下新之间存在**成交空档**：旧单撤销后、新单成交前行情可能穿越；saga 不保证价格连续。
+  - OKX 原生 amend 对订单类型 / 状态的限制由交易所返回错误；本轮未把所有「不支持」错误码自动降级为 saga，保守返回上游错误。
+  - 真实联网下单 / 改单 / 撤单路径未在本轮离线环境验证；精度换算、张数口径沿用既有下单链路。
+  - 部分成交订单的剩余量改量、批量改单、改单后保证金 / 名义实时重算未做。
+- 测试（离线）：OKX amend body 字段省略 / 字符串化 / cid；改单请求二次确认、价格 / 数量正数、至少一项修改；旧单状态分类（NEW / LIVE 可改，FILLED / PARTIALLY_FILLED / CANCELED / 空状态拒绝）；改单计划保留旧方向与未改字段、名义计算；IdemRecord saga 旧 / 新单号与降级标记持久化，`InFlight` 再次提交走 `Reconcile`。
+  - 全工作区 **226 通过、0 失败**（broker 49、core 11、data 5、decision 20、engine 13、exchange 105、web 23；上一轮 221，本轮 +5）；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace` 业务新增代码零 warning（基线 73；+1 为新 trait 方法沿用既有 `async fn in public trait` 结构性提示，与既有 trait 方法同类）；两个 HTML 内联脚本 `node --check` 通过；`cargo build -p set-cli` 通过。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

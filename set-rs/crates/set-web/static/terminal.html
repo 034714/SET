@@ -1113,11 +1113,10 @@ function renderFutures(d){
 
   const ord=d.open_orders||[];
   const canTrade=credAllowsTrading();
-  $('futHint').textContent=canTrade
-    ? '合约账户、持仓与挂单为只读查询；撤单需点击按钮并在弹窗中二次确认。'
-    : '当前为只读：需在凭据中勾选允许真实下单/撤单后，撤单按钮才可用。';
   $('futOrdBody').innerHTML=ord.length?ord.map(o=>{
     const tip=`均价 ${fmtPrice(o.avg_price)}；客户端单号 ${esc(o.client_order_id||'—')}`;
+    const untouched=Math.abs(Number(o.executed_qty)||0)<=1e-12;
+    const amendable=untouched && String(o.order_type||'').toUpperCase().includes('LIMIT');
     return `
     <tr title="${tip}">
       <td>${esc(o.symbol)}</td>
@@ -1133,9 +1132,15 @@ function renderFutures(d){
       <td style="white-space:nowrap">
         <button class="small" ${canTrade?'':'disabled'} title="${canTrade?'撤单':'只读：需开启交易开关'}"
           onclick="cancelFuturesOrder('${esc(o.symbol)}','${esc(o.order_id)}')">撤单</button>
+        <button class="small" ${canTrade&&amendable?'':'disabled'} title="${amendable?'修改限价挂单价格 / 数量':'部分成交或非限价单不支持在线改单'}"
+          onclick="openAmendOrder('${esc(o.symbol)}','${esc(o.order_id)}',${Number(o.price)||0},${Number(o.orig_qty)||0},'${esc(o.side)}')">改价</button>
       </td>
     </tr>`;}).join('')
     : '<tr><td colspan="11" class="empty">当前无挂单。</td></tr>';
+  const futNote=$('futHint');
+  futNote.textContent=canTrade
+    ? '合约账户、持仓与挂单为只读查询；撤单 / 改价需点击按钮并在弹窗中二次确认。持仓止损 / 止盈属于条件触发单，本轮未开放在线修改。'
+    : '当前为只读：需在凭据中勾选允许真实下单/撤单后，撤单 / 改价按钮才可用。';
   refreshFutOrderForm();
 }
 async function queryFutures(){
@@ -1161,6 +1166,76 @@ async function cancelFuturesOrder(symbol, orderId){
     notify('撤单已提交', `${symbol} #${orderId}`, 'ok');
     queryFutures();
   }catch(e){ notify('撤单失败', e.message, 'err'); }
+}
+
+function openAmendOrder(symbol, orderId, price, qty, side){
+  if(!credAllowsTrading()){ notify('只读', '需在凭据中勾选允许真实下单/撤单后才能改单', 'err'); return; }
+  const body=`
+    <div class="kv"><span class="k">订单号</span><span class="v">${esc(orderId)}</span></div>
+    <div class="kv"><span class="k">方向 / 数量</span><span class="v">${esc(side)} · ${fmtNum(qty,4)}</span></div>
+    <div class="kv"><span class="k">当前价格</span><span class="v">${fmtPrice(price)}</span></div>
+    <div style="margin:8px 0"><label>新价格（必填）</label><input id="amendPrice" type="number" step="any" value="${price}"></div>
+    <div style="margin:8px 0"><label>新数量（可选；留空沿用旧量）</label><input id="amendQty" type="number" step="any" value="${qty}"></div>
+    <div id="amendPreview" class="mini" style="margin-top:6px"></div>
+    <label style="display:flex;gap:6px;align-items:center;margin-top:8px"><input type="checkbox" id="amendConfirm" style="width:auto"> 二次确认：确认按上述价格 / 数量修改挂单</label>
+    <div class="mini" style="margin-top:6px">Binance / Gate 无原生改单，将撤旧单并重新下单，撤旧与下新之间存在成交空档；部分成交订单不支持在线改量。</div>
+  `;
+  modal({title:'修改合约挂单', body, okText:'确认改单', onOk:()=>{
+    const np=Number($('amendPrice').value);
+    const qRaw=$('amendQty').value.trim();
+    const nq=qRaw===''?null:Number(qRaw);
+    if(!(np>0)){ notify('改单失败', '限价价格必须大于 0', 'err'); return false; }
+    if(nq!=null&&!(nq>0)){ notify('改单失败', '数量必须大于 0', 'err'); return false; }
+    if(!$('amendConfirm').checked){ notify('改单失败', '需要勾选二次确认', 'err'); return false; }
+    submitAmend(symbol, orderId, np, nq);
+  }});
+  const preview=()=>{
+    const p=Number($('amendPrice').value)||price;
+    const q=Number($('amendQty').value)||qty;
+    $('amendPreview').textContent=`改后名义约 ${fmtNum(p*q,2)}（计价币，仅供风控口径预览）`;
+  };
+  $('amendPrice').oninput=preview;
+  $('amendQty').oninput=preview;
+  preview();
+}
+
+async function submitAmend(symbol, orderId, newPrice, newQty){
+  const ex=$('acctExchange').value;
+  if(!S.futPendingCid) S.futPendingCid=genCid();
+  S.futOrderBusy=true;
+  try{
+    const r=await fetch('/api/account/futures/amend',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        exchange:ex, symbol, order_id:orderId,
+        new_price:newPrice, new_qty:newQty,
+        confirm:true, client_order_id:S.futPendingCid,
+      }),
+    });
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok){
+      if(d.saga_incomplete){
+        notify('改单未完成（需人工核对）', `旧单 ${d.old_order_id||'—'}；新单 ${d.new_client_order_id||'—'}：${d.error||''}`, 'err');
+      } else {
+        notify('改单失败', d.error||('HTTP '+r.status), 'err');
+      }
+      S.futPendingCid=null;
+      return;
+    }
+    if(d.degraded){
+      notify('已撤旧单并重新下单', `旧单 ${d.old_order_id||'—'} → 新单 ${d.new_order_id||'—'}`, 'ok');
+    } else {
+      notify('挂单已修改', `订单 ${d.new_order_id||orderId}`, 'ok');
+    }
+    S.futPendingCid=null;
+    queryFutures();
+  }catch(e){
+    S.futPendingCid=null;
+    notify('改单失败', e.message, 'err');
+  }finally{
+    S.futOrderBusy=false;
+  }
 }
 
 /* ---------- 合约历史委托 / 成交记录（只读） ---------- */

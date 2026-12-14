@@ -656,6 +656,22 @@ pub trait FuturesTrading {
     /// 查询合约账户当日（UTC 日界）已实现盈亏（报价币种，通常 USDT）。
     /// 只读接口：交易开关关闭也可调用；失败由上层风控决定阻止或降级。
     async fn realized_pnl_today(&self, now_ms: u64) -> Result<f64, ExchangeError>;
+
+    /// 修改限价挂单价格 / 数量；`new_price`、`new_qty` 至少提供一项。原生不支持改单的
+    /// 交易所返回 [`ExchangeError::Unsupported`]，由 Web 层编排「撤旧单 + 下新单」。
+    /// 默认 Unsupported；仅 OKX 实现原生 amend。
+    async fn amend_limit_order(
+        &self,
+        _symbol: &str,
+        _order_id: &str,
+        _new_price: Option<f64>,
+        _new_qty: Option<f64>,
+        _client_order_id: Option<&str>,
+    ) -> Result<FuturesOrderReceipt, ExchangeError> {
+        Err(ExchangeError::Unsupported(
+            "该交易所不支持原生改单，需撤旧单并重新下单".into(),
+        ))
+    }
 }
 
 /// 币安 USD-M 永续合约私有客户端。

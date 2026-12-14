@@ -227,6 +227,27 @@ pub fn okx_order_body(
     body
 }
 
+/// OKX 改单请求体：`newPx` / `newSz`（张数）缺省省略；`newClOrdId` 可选。
+pub fn okx_amend_body(
+    inst: &str,
+    ord_id: &str,
+    new_price: Option<f64>,
+    new_size: Option<f64>,
+    new_clord_id: Option<&str>,
+) -> Value {
+    let mut body = json!({ "instId": inst, "ordId": ord_id });
+    if let Some(price) = new_price {
+        body["newPx"] = json!(format!("{price}"));
+    }
+    if let Some(size) = new_size {
+        body["newSz"] = json!(format!("{size}"));
+    }
+    if let Some(cid) = new_clord_id {
+        body["newClOrdId"] = json!(cid);
+    }
+    body
+}
+
 /// 宽松解析字符串数字 / 数字；缺失或非法返回 0.0。
 fn f64_of(v: Option<&Value>) -> f64 {
     match v {
@@ -866,6 +887,84 @@ impl FuturesTrading for OkxFutures {
         Ok(parse_order_receipt(item, &side, pos_side, price, coins_qty))
     }
 
+    async fn amend_limit_order(
+        &self,
+        symbol: &str,
+        order_id: &str,
+        new_price: Option<f64>,
+        new_qty: Option<f64>,
+        client_order_id: Option<&str>,
+    ) -> Result<FuturesOrderReceipt, ExchangeError> {
+        if !self.cfg.allow_trading {
+            return Err(ExchangeError::Invalid(
+                "真实合约改单未启用：需显式 allow_trading 并通过风控/二次确认".into(),
+            ));
+        }
+        if new_price.is_none() && new_qty.is_none() {
+            return Err(ExchangeError::Invalid(
+                "改单需至少提供新价格或新数量".into(),
+            ));
+        }
+        if let Some(p) = new_price {
+            if p <= 0.0 {
+                return Err(ExchangeError::Invalid("限价价格必须大于 0".into()));
+            }
+        }
+        if let Some(q) = new_qty {
+            if q <= 0.0 {
+                return Err(ExchangeError::Invalid("数量必须大于 0".into()));
+            }
+        }
+        let inst = okx_swap_inst_id(symbol);
+        let mut new_size: Option<f64> = None;
+        if let Some(q) = new_qty {
+            let spec = self.contract_spec(&inst).await?;
+            new_size = Some(
+                okx_size_from_qty(q, spec.ct_val, spec.lot_sz, spec.min_sz, spec.max_sz)
+                    .map_err(ExchangeError::Invalid)?,
+            );
+        }
+        if let Some(cid) = client_order_id {
+            validate_okx_client_order_id(cid)?;
+        }
+        let body = okx_amend_body(&inst, order_id, new_price, new_size, client_order_id);
+        let value = self
+            .signed(
+                reqwest::Method::POST,
+                "/api/v5/trade/amend-order",
+                "",
+                Some(body.to_string()),
+            )
+            .await?;
+        let arr = Self::data_array(&value)?;
+        let item = arr
+            .first()
+            .ok_or_else(|| ExchangeError::Invalid("OKX 改单响应 data 为空".into()))?;
+        let s_code = item.get("sCode").and_then(|v| v.as_str()).unwrap_or("0");
+        if s_code != "0" {
+            let s_msg = item
+                .get("sMsg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("OKX 改单失败")
+                .to_string();
+            return Err(map_order_error(s_code, &s_msg));
+        }
+        let state = str_of(item.get("state"));
+        Ok(FuturesOrderReceipt {
+            order_id: str_of(item.get("ordId")),
+            symbol: inst,
+            side: String::new(),
+            position_side: "BOTH".to_string(),
+            price: new_price,
+            qty: new_qty.unwrap_or(0.0),
+            status: if state.is_empty() {
+                "amended".to_string()
+            } else {
+                state
+            },
+        })
+    }
+
     async fn realized_pnl_today(&self, now_ms: u64) -> Result<f64, ExchangeError> {
         let start_ms = utc_day_start_ms(now_ms);
         let value = self
@@ -1300,6 +1399,29 @@ mod tests {
             None,
         );
         assert_eq!(short["posSide"], "short");
+    }
+
+    #[test]
+    fn amend_body_omits_unchanged_fields_and_strings_price_size() {
+        // 仅改价：省略 newSz / newClOrdId。
+        let price_only = okx_amend_body("BTC-USDT-SWAP", "o-1", Some(60100.0), None, None);
+        assert_eq!(price_only["instId"], "BTC-USDT-SWAP");
+        assert_eq!(price_only["ordId"], "o-1");
+        assert_eq!(price_only["newPx"], "60100");
+        assert!(price_only.get("newSz").is_none());
+        assert!(price_only.get("newClOrdId").is_none());
+
+        // 仅改量：省略 newPx；数量序列化为字符串。
+        let size_only = okx_amend_body("ETH-USDT-SWAP", "o-2", None, Some(8.0), Some("NEWCID1"));
+        assert_eq!(size_only["newSz"], "8");
+        assert!(size_only.get("newPx").is_none());
+        assert_eq!(size_only["newClOrdId"], "NEWCID1");
+
+        // 价格与数量同时修改。
+        let both = okx_amend_body("BTC-USDT-SWAP", "o-3", Some(59900.5), Some(12.0), None);
+        assert_eq!(both["newPx"], "59900.5");
+        assert_eq!(both["newSz"], "12");
+        assert!(both.get("newClOrdId").is_none());
     }
 
     #[test]
