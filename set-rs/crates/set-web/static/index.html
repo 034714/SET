@@ -161,9 +161,21 @@
         <div style="width:100px"><label>滑点 bps</label><input id="btSlippage" type="number" step="any" value="0"></div>
         <div style="width:100px"><label>佣金 bps</label><input id="btCommission" type="number" step="any" value="0"></div>
         <div style="width:100px"><label>点差 bps</label><input id="btSpread" type="number" step="any" value="0"></div>
+        <div style="width:120px"><label>成交价滑点模式</label>
+          <select id="btSlipMode" onchange="toggleSlipModel()">
+            <option value="fixed">固定</option>
+            <option value="impact">成交量冲击</option>
+          </select>
+        </div>
+        <div style="width:100px"><label>基础滑点 bps</label><input id="btBaseBps" type="number" step="any" value="0"></div>
+        <div id="impactRow" style="width:100px;display:none"><label>冲击系数</label><input id="btImpactCoef" type="number" step="any" value="0"></div>
+        <div style="width:100px"><label>滑点上限 bps</label><input id="btMaxBps" type="number" step="any" value="0"></div>
+        <div style="width:120px"><label>参与率(0=不限)</label><input id="btParticipation" type="number" step="any" value="0"></div>
+        <div style="width:100px"><label>单笔上限数量</label><input id="btMaxFill" type="number" step="any" placeholder="不限"></div>
         <button class="primary" onclick="runBacktest()">运行并写入日志</button>
         <button onclick="aiDecide()">AI 分析当前数据</button>
       </div>
+      <div class="hint" style="margin-top:6px">成交价滑点：买入开仓/空头平仓成交价上移，卖出开仓/多头平仓下移；参与率为单笔最多吃掉当根成交量的比例，0 表示不限制；滑点上限填 0 表示不限。</div>
       <div id="btResult" class="hint" style="margin-top:10px"></div>
       <div id="aiResult" class="hint" style="margin-top:10px"></div>
     </div>
@@ -615,6 +627,10 @@ function mtmSparkline(curve){
   </div>`;
 }
 
+function toggleSlipModel(){
+  $('impactRow').style.display = ($('btSlipMode').value==='impact')?'':'none';
+}
+
 async function runBacktest(){
   const path=$('btPath').value.trim();
   if(!path){ toast('请填写 CSV 路径',true); return; }
@@ -625,7 +641,13 @@ async function runBacktest(){
       fast:parseInt($('btFast').value), slow:parseInt($('btSlow').value),
       slippage_bps:parseFloat($('btSlippage').value)||0,
       commission_bps:parseFloat($('btCommission').value)||0,
-      spread_bps:parseFloat($('btSpread').value)||0
+      spread_bps:parseFloat($('btSpread').value)||0,
+      slip_mode:$('btSlipMode').value,
+      base_bps:parseFloat($('btBaseBps').value)||0,
+      impact_coef:parseFloat($('btImpactCoef').value)||0,
+      max_bps:parseFloat($('btMaxBps').value)||0,
+      participation_rate:parseFloat($('btParticipation').value)||0,
+      max_fill_qty:parseFloat($('btMaxFill').value)||null
     })});
     const p=d.performance||{};
     const pf=(p.profit_factor==null)?'—':Number(p.profit_factor).toFixed(2);
@@ -633,6 +655,8 @@ async function runBacktest(){
     const sharpe=(p.sharpe_annualized==null)?'—':Number(p.sharpe_annualized).toFixed(2);
     $('btResult').innerHTML=`完成：K线 ${d.bars}，信号 ${d.signals}，平仓 ${d.closed}，
       胜率 ${(d.win_rate*100).toFixed(1)}%，累计净 R <b class="${d.total_net_r>=0?'pos':'neg'}">${d.total_net_r.toFixed(2)}</b>。
+      ${(d.unfilled_orders||0)>0?`未成交挂单 <b class="neg">${d.unfilled_orders}</b> 笔；`:''}
+      ${Math.abs(d.open_qty_at_end||0)>1e-9?`残留持仓 <b class="neg">${r2(d.open_qty_at_end)}</b>；`:''}
       <div class="hint" style="margin-top:6px">
         盈利 ${p.wins??0} / 亏损 ${p.losses??0} 笔；平均盈利 ${r2(p.avg_win_r)}R、平均亏损 ${r2(p.avg_loss_r)}R；
         盈亏比（毛利/毛损）<b>${pf}</b>；交易级最大回撤 <b class="neg">${r2(p.max_drawdown_r)}R</b>

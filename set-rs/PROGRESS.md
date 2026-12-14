@@ -1035,6 +1035,32 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   - Gate 合约订单列表是否支持 `text` 过滤参数；`text` 前缀规则与历史订单保留期。
   - `in_flight` 7 天保留期是否足够覆盖交易所订单历史可回溯窗口；陈旧 `in_flight` 允许重试时是否需要二次确认提示。
 
+### 回测滑点/冲击/参与率与部分成交（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 背景与缺口：上一轮 `PaperBroker` 的滑点 / 佣金只经 `ExecutionCosts::rate()` 折算成手续费和 R，**不改变成交价**；挂单要么全成要么不成；`OrderStatus::PartiallyFilled` 已定义但未使用；无成交量参与率 / 冲击模型；无资金费 / 保证金 / 强平。本轮补齐成交价滑点模型、成交量参与率约束与部分成交，并把残留挂单 / 持仓显式纳入回测结果。
+- 改动文件：
+  - `crates/set-broker/src/paper.rs`：新增 `SlippageModel`（`Fixed { bps }` / `VolumeImpact { base_bps, impact_coef, max_bps }`）；`PaperBroker` 新增 `slippage`、`participation_rate`、`max_fill_qty`；入场挂单参与率约束与部分成交；订单状态 `Pending → PartiallyFilled → Filled`（`Canceled` 经 `cancel_pending`）；残留挂单笔数 / 剩余数量 / 持仓数量访问器。
+  - `crates/set-broker/src/lib.rs`：再导出 `SlippageModel`。
+  - `crates/set-engine/src/lib.rs`：`EngineConfig` 携带滑点模型 / 参与率 / 单笔上限；`BacktestResult` 新增 `unfilled_orders`、`open_qty_at_end`。
+  - `crates/set-engine/src/live.rs`：引擎构造券商时透传上述参数；新增 `broker()` 访问器供结果统计与测试断言。
+  - `crates/set-web/src/lib.rs`：`BacktestReq` 新增 `slip_mode` / `base_bps` / `impact_coef` / `max_bps` / `participation_rate` / `max_fill_qty`，缺省关闭 / 0，旧请求字段不变、保持兼容。
+  - `crates/set-web/static/index.html`：回测表单新增滑点模式（固定 / 成交量冲击）、基础 bps、冲击系数、滑点上限、参与率、单笔上限数量；结果区显示未成交挂单笔数与残留持仓数量。
+- 滑点口径（触发用原始 K 线、成交用滑点价）：
+  - 止损 / 止盈是否触发仍按原始 OHLC 与原始价位判定（保守、不引入未来函数）；触发后成交价按方向加滑点。
+  - 方向映射：买入方向（多头开仓、空头平仓）成交价上移；卖出方向（空头开仓、多头平仓）成交价下移。
+  - `VolumeImpact`：`bps = base_bps + impact_coef × (order_qty / bar_volume)`，受 `max_bps` 封顶；`bar_volume <= 0` 时回退 `base_bps`（不除零、不 panic）。
+  - 费用按成交名义金额（滑点后成交价 × 数量）计算；R 口径使用滑点后的 entry / exit：持仓 entry 为首笔滑点价，多次部分成交按数量加权平均；`cost_r(entry, avg_exit, risk)` 传入的即滑点后价格。
+  - 局限：同一根 K 线内 tick 先后仍无法判定，止损优先的保守规则不变；滑点只作用于成交价，不模拟盘口排队与真实成交路径。
+- 参与率与部分成交（入场侧）：
+  - `participation_rate`：单笔最多吃掉当根成交量的比例；`0.0` 表示不限制（沿用全成旧语义）。`max_fill_qty` 为单笔数量硬上限；两者同时存在时取小。
+  - `avail = min(order.qty − filled_qty, bar.volume × participation_rate, max_fill_qty)`（参与率为 0 时跳过成交量限制）。`avail >= 剩余数量` 全成；`0 < avail < 剩余数量` 部分成交：已成交部分按滑点价形成持仓并记 `Fill`，剩余数量保留为挂单（`PartiallyFilled`），后续 K 线继续并入同一持仓（加权平均 entry、累计数量）；`avail <= 0`（如 volume = 0 且参与率受限）本根不成交，挂单继续 `Pending`。
+- 出场侧口径（本轮选定，已加测试）：**出场单不按参与率做部分平仓**；当根可成交量不足时整笔出场顺延到后续 K 线，保持 TP1 半仓、TP2、同根双触止损优先等既有规则自洽。即参与率 / `max_fill_qty` 仅约束入场挂单。
+- 回测结束残留：末尾强平只处理持仓；未成交（含部分成交后剩余）的挂单保留在券商 `pending`，结果通过 `unfilled_orders`（笔数）与 `open_qty_at_end`（持仓数量）显式暴露，不静默丢弃；`cancel_pending` 可撤销挂单剩余数量。
+- 默认值与兼容：`SlippageModel::default()` = `Fixed { bps: 0 }`；`participation_rate = 0.0`；`max_fill_qty = None`。滑点为 0 时成交价与旧实现完全一致，现有价格断言不变。
+- 测试（离线）：固定滑点对多头 / 空头、开仓 / 平仓四方向的价格影响；冲击模型随 qty/volume 增大、`max_bps` 封顶、volume = 0 回退；部分成交后剩余量在后续 K 线成交与加权平均 entry；volume = 0 / 参与率 = 0 / 参与率 = 1.0 边界；同根 SL/TP 双触仍止损优先；残留挂单 / 持仓数量统计；撤单取消剩余数量；引擎参数透传到券商；默认运行无残留。
+  - 全工作区 **215 通过、0 失败**（broker 43、core 11、data 5、decision 20、engine 13、exchange 104、web 19；上一轮 207，本轮 +8）；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace` 无新增 warning（历史基线约 73 条，本轮新增代码零 warning）；`index.html` / `terminal.html` 内联脚本 `node --check` 通过。
+- 本轮未做：资金费（funding rate）；保证金 / 杠杆 / 强平；tick 级先后判定；真实成交量参与的市场冲击系数校准（当前 `impact_coef` 为经验参数，未接真实成交簿）；出场侧部分平仓（当前为整单顺延）；跨根挂单的超时 / 撤单规则扩展。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

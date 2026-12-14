@@ -29,7 +29,7 @@ use set_exchange::{
 
 use set_broker::{
     Account, AmendError, CloseError, ExecutionCosts, LiveConfirm, OrderKind, RiskError, RiskLimits,
-    RiskManager, RulePolicy, Side, TradeJournal, TradeRecord, TradingMode,
+    RiskManager, RulePolicy, Side, SlippageModel, TradeJournal, TradeRecord, TradingMode,
 };
 use set_data::{BarSource, CsvBarSource};
 use set_decision::{
@@ -650,6 +650,18 @@ struct BacktestReq {
     spread_bps: Option<f64>,
     slippage_bps: Option<f64>,
     commission_bps: Option<f64>,
+    /// 成交价滑点模型：`fixed`（固定 bps）/ `impact`（成交量冲击）；缺省 fixed、0 bps。
+    slip_mode: Option<String>,
+    /// 固定滑点 bps；冲击模型的基础 bps。
+    base_bps: Option<f64>,
+    /// 冲击模型：冲击系数（bps 每单位参与率）。
+    impact_coef: Option<f64>,
+    /// 冲击模型：滑点 bps 上限；缺省不限。
+    max_bps: Option<f64>,
+    /// 单笔最多吃当根成交量的比例（0 = 不限制）。
+    participation_rate: Option<f64>,
+    /// 单笔最大成交数量（缺省不限）。
+    max_fill_qty: Option<f64>,
 }
 
 async fn run_backtest(State(st): State<AppState>, Json(req): Json<BacktestReq>) -> ApiResult {
@@ -668,11 +680,24 @@ async fn run_backtest(State(st): State<AppState>, Json(req): Json<BacktestReq>) 
         req.slippage_bps.unwrap_or(0.0),
         req.commission_bps.unwrap_or(0.0),
     );
+    let slippage = match req.slip_mode.as_deref() {
+        Some("impact") => SlippageModel::VolumeImpact {
+            base_bps: req.base_bps.unwrap_or(0.0),
+            impact_coef: req.impact_coef.unwrap_or(0.0),
+            max_bps: req.max_bps.filter(|v| *v > 0.0).unwrap_or(f64::INFINITY),
+        },
+        _ => SlippageModel::Fixed {
+            bps: req.base_bps.unwrap_or(0.0),
+        },
+    };
     let cfg = EngineConfig {
         qty: req.qty.unwrap_or(0.1),
         fast: req.fast.unwrap_or(9),
         slow: req.slow.unwrap_or(21),
         costs,
+        slippage,
+        participation_rate: req.participation_rate.unwrap_or(0.0),
+        max_fill_qty: req.max_fill_qty,
         ..EngineConfig::default()
     };
     let result = BacktestRunner::new(cfg).run(&bars);

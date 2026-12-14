@@ -60,6 +60,61 @@ impl ExecutionCosts {
     }
 }
 
+/// 成交价滑点模型（基点 bps，1 bp = 0.01%）。默认 [`SlippageModel::Fixed`] 为 0，
+/// 与旧行为完全一致：不改变成交价，只经 [`ExecutionCosts`] 折算费用与 R。
+///
+/// 滑点作用于**实际成交价**：买入方向（多头开仓、空头平仓）成交价上移，
+/// 卖出方向（空头开仓、多头平仓）成交价下移。止损/止盈的触发判定仍使用原始 OHLC，
+/// 触发后再按方向加滑点成交（保守，不引入未来函数）。
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SlippageModel {
+    /// 固定不利滑点。
+    Fixed { bps: f64 },
+    /// 成交量冲击：`bps = base_bps + impact_coef × (order_qty / bar_volume)`，
+    /// 受 `max_bps` 封顶；`bar_volume <= 0` 时回退 `base_bps`（不除零、不 panic）。
+    VolumeImpact {
+        base_bps: f64,
+        impact_coef: f64,
+        max_bps: f64,
+    },
+}
+
+impl Default for SlippageModel {
+    fn default() -> Self {
+        Self::Fixed { bps: 0.0 }
+    }
+}
+
+impl SlippageModel {
+    /// 本笔成交适用的滑点 bps（非负）。
+    pub fn bps(self, qty: f64, bar_volume: f64) -> f64 {
+        match self {
+            Self::Fixed { bps } => bps.max(0.0),
+            Self::VolumeImpact {
+                base_bps,
+                impact_coef,
+                max_bps,
+            } => {
+                let ratio = if bar_volume > 0.0 {
+                    qty / bar_volume
+                } else {
+                    0.0
+                };
+                let raw = base_bps.max(0.0) + impact_coef.max(0.0) * ratio;
+                raw.min(max_bps.max(0.0))
+            }
+        }
+    }
+
+    /// 应用滑点后的成交价。`buy_side` 为买入方向（多头开仓 / 空头平仓）。
+    pub fn apply(self, price: f64, qty: f64, bar_volume: f64, buy_side: bool) -> f64 {
+        let bps = self.bps(qty, bar_volume);
+        let factor = 1.0 + (bps / 10_000.0) * if buy_side { 1.0 } else { -1.0 };
+        price * factor
+    }
+}
+
 /// 持仓。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Position {
@@ -188,9 +243,15 @@ impl ExitAdvance {
 }
 
 /// 模拟券商：维护挂单、单一持仓与成交记录。
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PaperBroker {
     pub costs: ExecutionCosts,
+    /// 成交价滑点模型（默认 0，不改变成交价）。
+    pub slippage: SlippageModel,
+    /// 单笔最多吃当根成交量的比例；`0.0` 表示不限制（沿用全成语义）。
+    pub participation_rate: f64,
+    /// 单笔最大成交数量；`None` 表示不限制。
+    pub max_fill_qty: Option<f64>,
     pub pending: Vec<Order>,
     pub position: Option<Position>,
     pub fills: Vec<Fill>,
@@ -199,12 +260,49 @@ pub struct PaperBroker {
     next_order_id: u64,
 }
 
+impl Default for PaperBroker {
+    fn default() -> Self {
+        Self {
+            costs: ExecutionCosts::default(),
+            slippage: SlippageModel::default(),
+            participation_rate: 0.0,
+            max_fill_qty: None,
+            pending: Vec::new(),
+            position: None,
+            fills: Vec::new(),
+            exits: Vec::new(),
+            next_order_id: 0,
+        }
+    }
+}
+
 impl PaperBroker {
     pub fn new(costs: ExecutionCosts) -> Self {
         Self {
             costs,
             ..Default::default()
         }
+    }
+
+    /// 本根可成交数量：参与率限制 + 单笔上限；`participation_rate <= 0` 时不按成交量限制。
+    fn available_qty(&self, wanted: f64, bar_volume: f64) -> f64 {
+        let mut avail = wanted;
+        if self.participation_rate > 0.0 {
+            avail = avail.min(bar_volume * self.participation_rate);
+        }
+        if let Some(max) = self.max_fill_qty {
+            avail = avail.min(max);
+        }
+        avail.max(0.0)
+    }
+
+    /// 加权平均价；无既有数量时直接返回新价。
+    fn weighted_avg(prev_price: f64, prev_qty: f64, new_price: f64, new_qty: f64) -> f64 {
+        let total = prev_qty + new_qty;
+        if total <= 0.0 {
+            return new_price;
+        }
+        (prev_price * prev_qty + new_price * new_qty) / total
     }
 
     /// 提交一笔挂单（风控由上层 RiskManager 负责）。
@@ -219,54 +317,124 @@ impl PaperBroker {
         id
     }
 
+    /// 撤销挂单：剩余数量不再成交，订单标记为 `Canceled`。
+    pub fn cancel_pending(&mut self, order_id: u64) {
+        if let Some(idx) = self.pending.iter().position(|o| o.id == order_id) {
+            self.pending[idx].status = OrderStatus::Canceled;
+            self.pending.remove(idx);
+        }
+    }
+
     pub fn has_position(&self) -> bool {
         self.position.is_some()
     }
 
-    /// 强制平仓（超时/手动）。
-    pub fn force_close(&mut self, price: f64, time: i64) -> Option<Fill> {
-        let pos = self.position.take()?;
-        Some(self.finalize(pos, price, time, ExitReason::Timeout))
+    /// 尚未成交（含部分成交后剩余）的挂单笔数。
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
     }
 
-    /// 推进一根已收盘 K 线：先处理挂单成交，再处理持仓出场。
+    /// 尚未成交的剩余挂单数量合计。
+    pub fn pending_remaining_qty(&self) -> f64 {
+        self.pending
+            .iter()
+            .map(|o| (o.qty - o.filled_qty).max(0.0))
+            .sum()
+    }
+
+    /// 当前持仓数量（无持仓为 0）。
+    pub fn open_qty(&self) -> f64 {
+        self.position.as_ref().map(|p| p.qty).unwrap_or(0.0)
+    }
+
+    /// 强制平仓（超时/手动）。`bar_volume` 仅用于冲击滑点模型；无 K 线上下文时传 0。
+    pub fn force_close(&mut self, price: f64, time: i64) -> Option<Fill> {
+        let pos = self.position.take()?;
+        Some(self.finalize(pos, price, time, ExitReason::Timeout, 0.0))
+    }
+
+    /// 推进一根已收盘 K 线：先处理挂单成交（含部分成交续填），再处理持仓出场。
     pub fn on_bar(&mut self, bar: &Bar) -> Vec<Fill> {
         let mut produced = Vec::new();
 
-        // 1) 无持仓时，检查挂单成交（策略为单仓，同一根只成交第一笔）。
-        if self.position.is_none() {
-            if let Some(idx) = self.pending.iter().position(|o| fill_pending(o, bar)) {
-                let order = self.pending.remove(idx);
-                if let Some(entry) = order.entry {
-                    let pos = Position::new(
-                        order.id,
-                        order.symbol.clone(),
-                        order.side,
-                        entry,
-                        order.sl.unwrap_or(entry),
-                        order.tp1.unwrap_or(entry),
-                        order.tp2.unwrap_or(entry),
-                        order.qty,
-                        bar.time,
-                    );
-                    let fee = order.qty * entry * self.costs.rate();
-                    let fill = Fill {
-                        order_id: order.id,
-                        symbol: order.symbol,
-                        side: order.side,
-                        qty: order.qty,
-                        price: entry,
-                        fee,
-                        time: bar.time,
-                    };
-                    self.fills.push(fill.clone());
-                    produced.push(fill);
-                    self.position = Some(pos);
+        // 1) 挂单成交：首笔建仓；部分成交后的剩余数量在后续 K 线继续并入同一持仓。
+        if let Some(idx) = self
+            .pending
+            .iter()
+            .position(|o| o.is_active() && fill_pending(o, bar))
+        {
+            let mut order = self.pending[idx].clone();
+            let Some(base_entry) = order.entry else {
+                self.pending.remove(idx);
+                return self.advance_position(bar, produced);
+            };
+            let remaining = (order.qty - order.filled_qty).max(0.0);
+            let avail = self.available_qty(remaining, bar.volume);
+            if avail > 0.0 && remaining > 0.0 {
+                let fill_qty = avail.min(remaining);
+                let buy_side = order.side == Side::Long;
+                let fill_price = self
+                    .slippage
+                    .apply(base_entry, fill_qty, bar.volume, buy_side);
+
+                let prev_qty = order.filled_qty;
+                order.filled_qty += fill_qty;
+                order.avg_fill_price =
+                    Self::weighted_avg(order.avg_fill_price, prev_qty, fill_price, fill_qty);
+                let full = order.filled_qty >= order.qty - f64::EPSILON;
+                order.status = if full {
+                    OrderStatus::Filled
+                } else {
+                    OrderStatus::PartiallyFilled
+                };
+
+                let fee = fill_qty * fill_price * self.costs.rate();
+                let fill = Fill {
+                    order_id: order.id,
+                    symbol: order.symbol.clone(),
+                    side: order.side,
+                    qty: fill_qty,
+                    price: fill_price,
+                    fee,
+                    time: bar.time,
+                };
+                self.fills.push(fill.clone());
+                produced.push(fill);
+
+                match &mut self.position {
+                    Some(pos) if pos.order_id == order.id => {
+                        pos.entry = Self::weighted_avg(pos.entry, pos.qty, fill_price, fill_qty);
+                        pos.qty += fill_qty;
+                    }
+                    _ => {
+                        let pos = Position::new(
+                            order.id,
+                            order.symbol.clone(),
+                            order.side,
+                            fill_price,
+                            order.sl.unwrap_or(base_entry),
+                            order.tp1.unwrap_or(base_entry),
+                            order.tp2.unwrap_or(base_entry),
+                            fill_qty,
+                            bar.time,
+                        );
+                        self.position = Some(pos);
+                    }
+                }
+
+                if full {
+                    self.pending.remove(idx);
+                } else {
+                    self.pending[idx] = order;
                 }
             }
         }
 
-        // 2) 持仓出场推进。
+        self.advance_position(bar, produced)
+    }
+
+    /// 持仓出场推进（TP1 半仓 / 止损 / TP2 / 超时）。
+    fn advance_position(&mut self, bar: &Bar, mut produced: Vec<Fill>) -> Vec<Fill> {
         let Some(mut pos) = self.position.take() else {
             return produced;
         };
@@ -280,14 +448,15 @@ impl PaperBroker {
         if advance.half_tp1 {
             // TP1 平半仓：记录半仓成交与 R，剩余继续看 TP2/止损。
             let half_qty = pos.qty / 2.0;
-            let tp1 = pos.tp1;
-            let fee = half_qty * tp1 * self.costs.rate();
+            let buy_side = pos.side == Side::Short;
+            let half_price = self.slippage.apply(pos.tp1, half_qty, bar.volume, buy_side);
+            let fee = half_qty * half_price * self.costs.rate();
             let half_fill = Fill {
                 order_id: pos.order_id,
                 symbol: pos.symbol.clone(),
                 side: pos.side,
                 qty: half_qty,
-                price: tp1,
+                price: half_price,
                 fee,
                 time: bar.time,
             };
@@ -309,39 +478,48 @@ impl PaperBroker {
                 return produced;
             }
             let px = remaining.price.unwrap_or(bar.close);
-            let fill = self.finalize(pos, px, bar.time, remaining.reason);
+            let fill = self.finalize(pos, px, bar.time, remaining.reason, bar.volume);
             produced.push(fill);
             return produced;
         }
 
         // 全仓出场（止损 / TP2 / tp2==tp1）。
         let px = advance.price.unwrap_or(bar.close);
-        let fill = self.finalize(pos, px, bar.time, advance.reason);
+        let fill = self.finalize(pos, px, bar.time, advance.reason, bar.volume);
         produced.push(fill);
         produced
     }
 
-    fn finalize(&mut self, mut pos: Position, price: f64, time: i64, reason: ExitReason) -> Fill {
-        pos.apply_final_exit(price);
-        let fee = pos.qty * price * self.costs.rate();
+    fn finalize(
+        &mut self,
+        mut pos: Position,
+        price: f64,
+        time: i64,
+        reason: ExitReason,
+        bar_volume: f64,
+    ) -> Fill {
+        let buy_side = pos.side == Side::Short;
+        let exit_price = self.slippage.apply(price, pos.qty, bar_volume, buy_side);
+        pos.apply_final_exit(exit_price);
+        let fee = pos.qty * exit_price * self.costs.rate();
         let fill = Fill {
             order_id: pos.order_id,
             symbol: pos.symbol.clone(),
             side: pos.side,
             qty: pos.qty,
-            price,
+            price: exit_price,
             fee,
             time,
         };
         self.fills.push(fill.clone());
 
-        let avg_exit = pos.avg_exit(price);
+        let avg_exit = pos.avg_exit(exit_price);
         let cost_r = self.costs.cost_r(pos.entry, avg_exit, pos.initial_risk);
         let net_r = pos.realized_r - cost_r;
         self.exits.push(ExitRecord {
             order_id: pos.order_id,
             reason,
-            price,
+            price: exit_price,
             time,
             net_r,
         });
@@ -460,7 +638,11 @@ mod tests {
     use super::*;
 
     fn bar(time: i64, o: f64, h: f64, l: f64, c: f64) -> Bar {
-        Bar::new(time, o, h, l, c, 0.0)
+        bar_v(time, o, h, l, c, 0.0)
+    }
+
+    fn bar_v(time: i64, o: f64, h: f64, l: f64, c: f64, vol: f64) -> Bar {
+        Bar::new(time, o, h, l, c, vol)
     }
 
     fn long_order(entry: f64, sl: f64, tp1: f64, tp2: f64) -> Order {
@@ -570,5 +752,138 @@ mod tests {
         let fills = broker.on_bar(&bar(1, 90.0, 95.0, 89.0, 94.0));
         assert!(fills.is_empty());
         assert!(!broker.has_position());
+    }
+
+    #[test]
+    fn fixed_slippage_moves_entry_and_exit_price_by_side() {
+        // 多头开仓 = 买入方向，成交价上移；空头开仓 = 卖出方向，成交价下移。
+        let mut long = PaperBroker::new(ExecutionCosts::default());
+        long.slippage = SlippageModel::Fixed { bps: 100.0 };
+        long.submit(long_order(100.0, 95.0, 105.0, 110.0));
+        let lf = long.on_bar(&bar(1, 100.0, 101.0, 99.5, 100.5));
+        assert!((lf[0].price - 101.0).abs() < 1e-9);
+
+        let mut short = PaperBroker::new(ExecutionCosts::default());
+        short.slippage = SlippageModel::Fixed { bps: 100.0 };
+        let so = Order::new(
+            2,
+            "BTCUSDT",
+            Side::Short,
+            OrderKind::Limit,
+            1.0,
+            Some(100.0),
+            Some(105.0),
+            Some(95.0),
+            Some(90.0),
+            0,
+        );
+        short.submit(so);
+        let sf = short.on_bar(&bar(1, 99.0, 100.5, 98.0, 100.0));
+        assert!((sf[0].price - 99.0).abs() < 1e-9);
+
+        // 多头平仓 = 卖出方向，出场价下移。
+        let exit = long.force_close(95.0, 2).unwrap();
+        assert!((exit.price - 94.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn impact_slippage_scales_with_qty_volume_and_caps() {
+        let impact = SlippageModel::VolumeImpact {
+            base_bps: 10.0,
+            impact_coef: 200.0,
+            max_bps: 50.0,
+        };
+        // ratio = 10/20 = 0.5 → 10 + 100 = 110，封顶 50。
+        assert!((impact.bps(10.0, 20.0) - 50.0).abs() < 1e-9);
+        // volume <= 0 回退 base_bps，不除零。
+        assert!((impact.bps(10.0, 0.0) - 10.0).abs() < 1e-9);
+
+        let uncapped = SlippageModel::VolumeImpact {
+            base_bps: 10.0,
+            impact_coef: 20.0,
+            max_bps: 500.0,
+        };
+        assert!((uncapped.bps(10.0, 20.0) - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zero_slippage_leaves_price_unchanged() {
+        let zero = SlippageModel::default();
+        assert!((zero.apply(100.0, 1.0, 50.0, true) - 100.0).abs() < 1e-9);
+        assert!((zero.apply(100.0, 1.0, 50.0, false) - 100.0).abs() < 1e-9);
+        assert_eq!(zero.bps(1.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn partial_fill_then_remaining_fills_on_next_bar() {
+        let mut broker = PaperBroker::new(ExecutionCosts::default());
+        broker.participation_rate = 0.5;
+        let mut order = long_order(100.0, 95.0, 105.0, 110.0);
+        order.qty = 2.0;
+        broker.submit(order);
+
+        let first = broker.on_bar(&bar_v(1, 100.0, 101.0, 99.5, 100.5, 2.0));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].qty, 1.0);
+        let pos = broker.position.as_ref().unwrap();
+        assert_eq!(pos.qty, 1.0);
+        let pending = &broker.pending[0];
+        assert_eq!(pending.status, OrderStatus::PartiallyFilled);
+        assert_eq!(pending.filled_qty, 1.0);
+
+        let second = broker.on_bar(&bar_v(2, 100.5, 101.5, 100.0, 101.0, 2.0));
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].qty, 1.0);
+        assert_eq!(broker.pending_count(), 0);
+        let pos = broker.position.as_ref().unwrap();
+        assert_eq!(pos.qty, 2.0);
+        // 零滑点两笔同价，加权均价仍为 100。
+        assert!((pos.entry - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn participation_gates_zero_volume_and_unlimited_when_zero() {
+        // 参与率 > 0 且 volume = 0：本根不可成交，挂单继续等待。
+        let mut gated = PaperBroker::new(ExecutionCosts::default());
+        gated.participation_rate = 0.5;
+        gated.submit(long_order(100.0, 95.0, 105.0, 110.0));
+        let fills = gated.on_bar(&bar(1, 100.0, 101.0, 99.5, 100.5));
+        assert!(fills.is_empty());
+        assert_eq!(gated.pending_count(), 1);
+        assert!(!gated.has_position());
+
+        // 参与率 = 0：不按成交量限制，volume = 0 也照常成交（旧语义）。
+        let mut unlimited = PaperBroker::new(ExecutionCosts::default());
+        unlimited.submit(long_order(100.0, 95.0, 105.0, 110.0));
+        let fills = unlimited.on_bar(&bar(1, 100.0, 101.0, 99.5, 100.5));
+        assert_eq!(fills.len(), 1);
+        assert!(unlimited.has_position());
+    }
+
+    #[test]
+    fn participation_one_eats_full_bar_volume() {
+        let mut broker = PaperBroker::new(ExecutionCosts::default());
+        broker.participation_rate = 1.0;
+        let mut order = long_order(100.0, 95.0, 105.0, 110.0);
+        order.qty = 2.0;
+        broker.submit(order);
+        let fills = broker.on_bar(&bar_v(1, 100.0, 101.0, 99.5, 100.5, 1.0));
+        assert_eq!(fills[0].qty, 1.0);
+        assert_eq!(broker.pending[0].status, OrderStatus::PartiallyFilled);
+    }
+
+    #[test]
+    fn leftover_pending_and_open_qty_reported() {
+        let mut broker = PaperBroker::new(ExecutionCosts::default());
+        let id = broker.submit(long_order(100.0, 95.0, 105.0, 110.0));
+        // 价格区间不跨 entry，挂单全程未成交。
+        broker.on_bar(&bar(1, 90.0, 95.0, 89.0, 94.0));
+        assert_eq!(broker.pending_count(), 1);
+        assert_eq!(broker.pending_remaining_qty(), 1.0);
+        assert_eq!(broker.open_qty(), 0.0);
+
+        broker.cancel_pending(id);
+        assert_eq!(broker.pending_count(), 0);
+        assert_eq!(broker.pending_remaining_qty(), 0.0);
     }
 }

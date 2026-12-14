@@ -10,7 +10,8 @@
 use serde::Serialize;
 
 use set_broker::{
-    EquityPoint, ExecutionCosts, Performance, RulePolicy, Side, TradeJournal, TradeRecord,
+    EquityPoint, ExecutionCosts, Performance, RulePolicy, Side, SlippageModel, TradeJournal,
+    TradeRecord,
 };
 use set_core::model::Bar;
 use set_decision::{CardDecision, CardResult, ExperienceCard};
@@ -37,6 +38,12 @@ pub struct EngineConfig {
     pub max_hold_bars: usize,
     pub qty: f64,
     pub costs: ExecutionCosts,
+    /// 成交价滑点模型（默认 Fixed(0)，不改变成交价）。
+    pub slippage: SlippageModel,
+    /// 单笔最多吃当根成交量的比例；`0.0` 表示不限制。
+    pub participation_rate: f64,
+    /// 单笔最大成交数量；`None` 表示不限制。
+    pub max_fill_qty: Option<f64>,
     pub policy: RulePolicy,
     /// 经验卡周期标签（如 15m / 1h）。
     pub cycle: String,
@@ -57,6 +64,9 @@ impl Default for EngineConfig {
             max_hold_bars: 50,
             qty: 0.1,
             costs: ExecutionCosts::default(),
+            slippage: SlippageModel::default(),
+            participation_rate: 0.0,
+            max_fill_qty: None,
             policy: RulePolicy::default(),
             cycle: "15m".to_string(),
             strategy_name: "EMA基线".to_string(),
@@ -180,6 +190,10 @@ pub struct BacktestResult {
     pub records: Vec<TradeRecord>,
     /// 每笔平仓自动生成的经验卡。
     pub cards: Vec<ExperienceCard>,
+    /// 回测结束仍未成交（含部分成交后剩余）的挂单笔数。
+    pub unfilled_orders: usize,
+    /// 回测结束仍持有的数量（末尾强平后通常为 0；用于显式暴露残留持仓）。
+    pub open_qty_at_end: f64,
 }
 
 /// 回测运行器。
@@ -227,6 +241,8 @@ impl BacktestRunner {
             performance,
             records,
             cards: eng.cards().to_vec(),
+            unfilled_orders: eng.broker().pending_count(),
+            open_qty_at_end: eng.broker().open_qty(),
         }
     }
 }
@@ -277,6 +293,9 @@ mod tests {
         }
         // 每笔平仓都应沉淀一张经验卡。
         assert_eq!(result.cards.len(), result.closed);
+        // 默认参数下无残留挂单与持仓。
+        assert_eq!(result.unfilled_orders, 0);
+        assert_eq!(result.open_qty_at_end, 0.0);
         if let Some(c) = result.cards.first() {
             assert!(c.decision.is_some());
             assert!(c.result.is_some());
@@ -341,5 +360,17 @@ mod tests {
             BacktestRunner::with_strategy(EngineConfig::default(), Box::new(strategy2));
         let r2 = runner2.run(&bars);
         assert_eq!(r2.signals, 0);
+    }
+
+    #[test]
+    fn engine_passes_slippage_and_participation_to_broker() {
+        let mut cfg = EngineConfig::default();
+        cfg.slippage = SlippageModel::Fixed { bps: 20.0 };
+        cfg.participation_rate = 0.3;
+        cfg.max_fill_qty = Some(5.0);
+        let live = LiveEngine::new(cfg, Box::new(EmaStrategy::new(9, 21, 14)));
+        assert_eq!(live.broker().participation_rate, 0.3);
+        assert_eq!(live.broker().max_fill_qty, Some(5.0));
+        assert_eq!(live.broker().slippage, SlippageModel::Fixed { bps: 20.0 });
     }
 }

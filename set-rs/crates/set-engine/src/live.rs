@@ -91,7 +91,10 @@ pub struct LiveEngine {
 
 impl LiveEngine {
     pub fn new(cfg: EngineConfig, strategy: Box<dyn Strategy + Send>) -> Self {
-        let broker = PaperBroker::new(cfg.costs);
+        let mut broker = PaperBroker::new(cfg.costs);
+        broker.slippage = cfg.slippage;
+        broker.participation_rate = cfg.participation_rate;
+        broker.max_fill_qty = cfg.max_fill_qty;
         Self {
             cfg,
             strategy,
@@ -290,6 +293,11 @@ impl LiveEngine {
 
     pub fn cards(&self) -> &[ExperienceCard] {
         &self.cards
+    }
+
+    /// 模拟券商内部状态（回测残留挂单/持仓统计、测试断言用）。
+    pub fn broker(&self) -> &PaperBroker {
+        &self.broker
     }
 
     /// 累计已平仓笔数。
