@@ -25,6 +25,8 @@ use crate::types::ExchangeError;
 pub struct PrivateConfig {
     pub api_key: String,
     pub secret: String,
+    /// OKX 等交易所额外要求的 API Passphrase；其余交易所留空。
+    pub passphrase: String,
     pub base_url: String,
     /// 时间戳有效窗口（毫秒），币安默认 5000。
     pub recv_window_ms: u64,
@@ -43,6 +45,7 @@ impl PrivateConfig {
         Some(Self {
             api_key,
             secret,
+            passphrase: String::new(),
             base_url,
             recv_window_ms: 5000,
             allow_trading: false,
@@ -321,6 +324,7 @@ mod tests {
         BinancePrivate::new(PrivateConfig {
             api_key: "k".into(),
             secret: "secret".into(),
+            passphrase: String::new(),
             base_url: "https://example.invalid".into(),
             recv_window_ms: 5000,
             allow_trading: allow,

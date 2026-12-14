@@ -846,6 +846,70 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   字段实际名（`notional` vs `minNotional`）；Gate `text` 前缀与长度规则、合约规格中价格
   精度（如 `order_price_round`）与 `min_notional` 的实际字段名 / 计价单位。
 
+### OKX 永续只读 / 撤单 / 历史 / 成交 + Passphrase 凭据（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 背景：在 Binance / Gate 合约只读 + 撤单 + 历史的地基上接入 OKX v5 USDT 永续（SWAP）。
+  本轮与 Gate 第一阶段一致：**仅读取与撤单**；OKX 下单、杠杆、保证金模式、持仓模式切换
+  留到下一轮，前端对 OKX 隐藏下单表单与账户设置卡片。
+- 凭据体系新增 API Passphrase（`set-web/src/credentials.rs`、`lib.rs`、`terminal.html`）：
+  - `StoredCred` 增加 `#[serde(default)] pub passphrase: String`：旧凭据文件缺字段反序列化
+    为空串，向后兼容；密钥仍只 AES-256-GCM 加密落盘，不进日志 / 响应 / git。
+  - `CredMask` 增加 `has_passphrase: bool`（只回传有无，不回传明文）；`upsert` 追加
+    `passphrase` 入参：空串保留原值，非空覆盖；Web `CredSaveReq` 增加可选 `passphrase`。
+  - 前端凭据下拉补 OKX；新增“OKX Passphrase（仅 OKX 需要）”密码框，切换到 okx 时显示，
+    留空保存保留原值；凭据列表对已配置 Passphrase 的条目打 `Passphrase` 标签。
+- OKX 合约客户端（`set-exchange/src/okx_futures.rs`，复用 `okx::DEFAULT_BASE`）：
+  - 签名（v5）：预哈希串 = `timestamp + method + requestPath(含 query) + body`；GET 的
+    body 为空串；HMAC-SHA256(secret, 串) → base64。请求头 `OK-ACCESS-KEY` /
+    `OK-ACCESS-SIGN` / `OK-ACCESS-TIMESTAMP`（本地由 Unix 毫秒格式化为 ISO 8601 UTC，
+    `yyyy-MM-ddTHH:mm:ss.SSSZ`，无 chrono 依赖）/ `OK-ACCESS-PASSPHRASE` /
+    `Content-Type: application/json`。
+  - 响应信封 `{code:"0", msg, data:[...]}`；`code != "0"` 时：鉴权码 `50111` / `50113`
+    → `ExchangeError::Auth`；HTTP 429 → `RateLimited`；其余 → `Api{code, msg}`。
+  - 已实现 `FuturesTrading`：
+    - 账户 `GET /api/v5/account/balance?ccy=USDT`（data 为空时不带 ccy 重试一次）；
+      `totalEq`→钱包余额，`availEq`→可用余额，`upl`→未实现盈亏，`totalMgn/posMgn/ordMgn`
+      →初始/持仓/挂单保证金；`total_maint_margin` 暂无直接对应字段记 0。
+    - 持仓 `GET /api/v5/account/positions?instType=SWAP`；`pos` 为带符号张数，`posSide`
+      为 `net` 时按数量符号推导 LONG / SHORT / BOTH；`mgnMode` 原样保留 isolated / cross。
+    - 当前挂单 `GET /api/v5/trade/orders-pending?instType=SWAP`；历史委托
+      `GET /api/v5/trade/orders-history?instType=SWAP&instId=…&limit=…`；
+      历史成交 `GET /api/v5/trade/fills?instType=SWAP&instId=…&limit=…`。
+    - 撤单 `POST /api/v5/trade/cancel-order`，body `{instId, ordId}`；`allow_trading=false`
+      时拒绝（与其它交易所一致）。
+  - 符号归一纯函数：`okx_inst_id("BTCUSDT")="BTC-USDT"`（已含 `-` 原样返回、大写归一）；
+    `okx_swap_inst_id` 在基础交易对上补 `-SWAP` 后缀，已带后缀不重复追加。
+  - 所有数值宽松解析（字符串数字 / 数字），时间为毫秒字符串；`reduceOnly` 兼容布尔与
+    字符串。`place_limit_order` 与 `realized_pnl_today` 返回 `Unsupported`，避免误接真实
+    下单；`OkxFutures::new` 在 Passphrase 缺失时直接返回 `Auth`。
+- Web 工厂分发（`set-web/src/lib.rs`）：`FutClient` 增加 `Okx` 变体；账户 / 持仓 / 挂单 /
+  历史 / 成交 / 撤单 / 下单委托 / 当日盈亏全部按交易所分发。OKX 分支在 Passphrase 为空时
+  返回 409 中文“OKX 需要配置 API Passphrase”；杠杆 / 保证金 / 持仓模式路由仍仅 Binance，
+  对其它交易所返回中文暂未支持；`exchange_filters` 对 OKX 返回“本轮暂未开放”。
+- 前端：OKX 选入合约视图后隐藏整部下订单单表单（`futOrderBox`）与其标题；账户设置卡片
+  （杠杆 / 保证金 / 持仓模式）沿用既有非 Binance 隐藏逻辑；历史委托 / 成交 / 持仓 / 挂单 /
+  撤单保持可用。
+- 测试（离线 `https://example.invalid`，不联网）：新增 11 个单测——符号归一三种形态
+  （扁平、已带连字符、已带 `-SWAP` 不重复追加）；签名固定时间戳 / 请求串两次一致且为
+  base64（44 字符、结尾 `=`）；账户字符串数字与缺字段默认；持仓多空与逐仓 / 全仓映射、
+  net 按符号推导；挂单 `reduceOnly` 布尔与字符串兼容、缺字段默认；成交手续费 / 费用币种 /
+  毫秒时间映射；错误信封 50111 → Auth、未知码 → Api、HTTP 429 → RateLimited；空
+  Passphrase 构造被拒；交易开关关闭拦截撤单；下单与当日盈亏返回 Unsupported；零纪元与
+  已知时间戳 ISO8601 格式。凭据单测补 Passphrase 空串保留 / 非空覆盖 / 掩码 `has_passphrase`。
+  全工作区 **185 通过、0 失败**（broker 36、core 11、data 5、decision 20、engine 12、
+  exchange 86、web 15；基线 174，本轮 +11）；`cargo fmt --all -- --check` 干净；
+  `cargo build --offline -p set-cli` 通过；`terminal.html` 内联脚本 `node --check` 通过。
+- 本轮未做：OKX 限价 / 市价 / 条件下单；杠杆、逐仓 / 全仓保证金、单向 / 双向持仓模式
+  切换；合约面值 `ctVal` 张数 ↔ 标的币数量换算与名义价值计算；历史 / 成交分页拉取；
+  OKX 当日已实现盈亏聚合；真实账户联网核对字段名与口径。
+- 接口字段 / 口径不确定点（离线无法核对，需真实账户联网确认）：
+  - instId 的 `-SWAP` 后缀：历史委托 / 成交接口是否接受不带后缀的 `BTC-USDT`；当前实现
+    内部统一补 `-SWAP`，若官方要求按 `instId` 精确匹配需联网复核。
+  - OKX 账户初始 / 维持保证金字段与归一化结构体的一一对应（OKX 账户口径与 Binance 不同，
+    `total_maint_margin` 暂记 0）；`posMgn / ordMgn / totalMgn` 实际字段名待核对。
+  - 签名时间戳精确格式（毫秒位数、小数分隔、`Z` 后缀）与 OKX 服务端容忍窗口；限流业务
+    错误码（当前仅按 HTTP 429 判定）；鉴权错误码完整集合（当前覆盖 50111 / 50113）。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

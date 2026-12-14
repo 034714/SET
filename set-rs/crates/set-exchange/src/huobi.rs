@@ -150,6 +150,7 @@ impl PrivateConfig {
         Some(Self {
             api_key,
             secret,
+            passphrase: String::new(),
             base_url,
             recv_window_ms: 5000,
             allow_trading: false,
@@ -538,6 +539,7 @@ mod tests {
         let cfg = PrivateConfig {
             api_key: "k".into(),
             secret: "secret".into(),
+            passphrase: String::new(),
             base_url: DEFAULT_BASE.into(),
             recv_window_ms: 5000,
             allow_trading: false,
@@ -556,6 +558,7 @@ mod tests {
         let c = HuobiPrivate::new(PrivateConfig {
             api_key: "k".into(),
             secret: "s".into(),
+            passphrase: String::new(),
             base_url: DEFAULT_BASE.into(),
             recv_window_ms: 5000,
             allow_trading: false,

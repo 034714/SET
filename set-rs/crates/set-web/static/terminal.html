@@ -320,6 +320,7 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
         <label>交易所</label>
         <select id="acctExchange">
           <option value="binance">Binance 币安</option>
+          <option value="okx">OKX 欧易</option>
           <option value="gate">Gate 芝麻开门</option>
           <option value="huobi">HTX 火币</option>
         </select>
@@ -327,6 +328,10 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
         <input id="acctKey" type="text" autocomplete="off" placeholder="例如 abc123…">
         <label>API Secret（留空保存则不修改）</label>
         <input id="acctSecret" type="password" autocomplete="off" placeholder="••••••••">
+        <div id="acctPassRow" style="display:none">
+          <label>OKX API Passphrase（仅 OKX 必填；留空保存则不修改原值）</label>
+          <input id="acctPassphrase" type="password" autocomplete="off" placeholder="••••••••">
+        </div>
         <label class="row" style="display:flex;align-items:center;gap:8px;margin:8px 0;color:var(--txt)">
           <input type="checkbox" id="acctAllowTrade" style="width:auto"> 允许真实下单/撤单（默认关闭；当前 web 尚未开放实盘下单路由）
         </label>
@@ -403,7 +408,7 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
             <div id="hsStatus" class="mini" style="grid-column:span 3"></div>
           </div>
           <div style="overflow-x:auto;margin-top:8px"><table id="hsTable"><thead id="hsHead"></thead><tbody id="hsBody"></tbody></table></div>
-          <div style="margin:10px 0 4px;font-size:12px;font-weight:600">合约下单（限价 GTC）</div>
+          <div id="futOrderHead" style="margin:10px 0 4px;font-size:12px;font-weight:600">合约下单（限价 GTC；OKX 本轮暂未开放下单）</div>
           <div id="futOrderBox" style="border:1px solid var(--line);border-radius:10px;padding:10px;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
             <div><label>交易对</label><input id="foSymbol" value="BTCUSDT" autocomplete="off" /></div>
             <div><label>方向</label><select id="foSide"><option value="BUY">BUY（买入开多）</option><option value="SELL">SELL（卖出开空）</option></select></div>
@@ -965,7 +970,7 @@ function renderCreds(list){
   S.creds=list||[];
   $('credList').innerHTML=S.creds.length?S.creds.map(c=>`
     <div class="kv" style="align-items:center">
-      <span class="k">${esc(c.exchange)} ${c.allow_trading?'<span class="tag" style="color:#ff8a8a;border-color:#5a2b2b">可交易</span>':'<span class="tag">只读</span>'}</span>
+      <span class="k">${esc(c.exchange)} ${c.allow_trading?'<span class="tag" style="color:#ff8a8a;border-color:#5a2b2b">可交易</span>':'<span class="tag">只读</span>'} ${c.has_passphrase?'<span class="tag">Passphrase</span>':''}</span>
       <span class="v" style="display:flex;gap:8px;align-items:center">
         <span style="font-family:ui-monospace,monospace;font-size:12px">${esc(c.api_key_masked)}</span>
         <button class="small" onclick="deleteCred('${c.exchange}')">删除</button>
@@ -977,6 +982,11 @@ function renderCreds(list){
 function syncAcctTradeFlag(){
   const c=(S.creds||[]).find(x=>x.exchange===$('acctExchange').value);
   $('acctAllowTrade').checked=c?!!c.allow_trading:false;
+  syncAcctPassRow();
+}
+function syncAcctPassRow(){
+  const ex=$('acctExchange').value;
+  $('acctPassRow').style.display=ex==='okx'?'':'none';
 }
 async function loadCredentials(){
   try{ const d=await api('/api/account/credentials'); renderCreds(d.credentials); }
@@ -984,14 +994,15 @@ async function loadCredentials(){
 }
 async function saveCred(){
   const ex=$('acctExchange').value;
-  const k=$('acctKey').value.trim(), s=$('acctSecret').value;
+  const k=$('acctKey').value.trim(), s=$('acctSecret').value, p=$('acctPassphrase').value;
   const body={exchange:ex, allow_trading:$('acctAllowTrade').checked};
   if(k) body.api_key=k;
   if(s) body.api_secret=s;
-  if(!k&&!s){ $('acctMsg').innerHTML='<span style="color:var(--amber)">首次配置需填写 API Key 与 Secret；之后修改可留空。</span>'; return; }
+  if(p) body.passphrase=p;
+  if(!k&&!s&&!p){ $('acctMsg').innerHTML='<span style="color:var(--amber)">首次配置需填写 API Key 与 Secret（OKX 还需 Passphrase）；之后修改可留空。</span>'; return; }
   try{
     const d=await api('/api/account/credentials',{method:'POST',body:JSON.stringify(body)});
-    $('acctKey').value=''; $('acctSecret').value='';
+    $('acctKey').value=''; $('acctSecret').value=''; $('acctPassphrase').value='';
     $('acctMsg').innerHTML='<span style="color:var(--green)">已加密保存到本机。</span>';
     renderCreds(d.credentials);
   }catch(e){ $('acctMsg').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`; }
@@ -1236,7 +1247,12 @@ function foNotional(){
 function refreshFutOrderForm(){
   const enabled=futuresTradingEnabled();
   const busy=S.futOrderBusy;
-  const gate=futEx()==='gate';
+  const ex=futEx();
+  const gate=ex==='gate';
+  const okx=ex==='okx';
+  // OKX 本轮仅只读 / 撤单 / 历史：隐藏整部下订单单表单与标题。
+  $('futOrderBox').style.display=okx?'none':'';
+  $('futOrderHead').style.display=okx?'none':'';
   const reduce=$('foReduce').checked;
   const posSide=gate?'BOTH':$('foPosSide').value;
   const conflict=reduce&&posSide!=='BOTH';

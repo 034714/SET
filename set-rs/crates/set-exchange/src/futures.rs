@@ -1075,6 +1075,7 @@ mod tests {
         BinanceFutures::new(PrivateConfig {
             api_key: "k".into(),
             secret: "secret".into(),
+            passphrase: String::new(),
             base_url: "https://example.invalid".into(),
             recv_window_ms: 5000,
             allow_trading: allow,

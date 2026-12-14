@@ -22,8 +22,8 @@ use serde_json::{json, Value};
 use set_exchange::{
     validate_client_order_id, validate_order_precision, Balance, BinanceFutures, BinancePrivate,
     ExchangeError, ExchangeId, FuturesAccount, FuturesOrder, FuturesOrderReceipt, FuturesTrade,
-    FuturesTrading, GateFutures, GatePrivate, HuobiPrivate, MarketData, MarketSource, OrderFilters,
-    PositionRisk, PrivateConfig, PrivateTrading, Symbol,
+    FuturesTrading, GateFutures, GatePrivate, HuobiPrivate, MarketData, MarketSource, OkxFutures,
+    OrderFilters, PositionRisk, PrivateConfig, PrivateTrading, Symbol,
 };
 
 use set_broker::{
@@ -1224,6 +1224,8 @@ struct CredSaveReq {
     api_key: Option<String>,
     /// 留空表示不修改原 Secret。
     api_secret: Option<String>,
+    /// OKX API Passphrase；留空表示不修改原值。
+    passphrase: Option<String>,
     /// 是否允许真实下单/撤单；默认 false（只读）。
     allow_trading: Option<bool>,
 }
@@ -1234,13 +1236,14 @@ struct BalancesQ {
 }
 
 fn supported_exchange(ex: &str) -> bool {
-    matches!(ex, "binance" | "gate" | "huobi")
+    matches!(ex, "binance" | "gate" | "huobi" | "okx")
 }
 
 fn default_base(ex: &str) -> &'static str {
     match ex {
         "gate" => set_exchange::gate::DEFAULT_BASE,
         "huobi" => set_exchange::huobi::DEFAULT_BASE,
+        "okx" => set_exchange::okx::DEFAULT_BASE,
         _ => "https://api.binance.com",
     }
 }
@@ -1263,6 +1266,7 @@ async fn account_credentials_save(
     }
     let api_key = req.api_key.unwrap_or_default().trim().to_string();
     let api_secret = req.api_secret.unwrap_or_default();
+    let passphrase = req.passphrase.unwrap_or_default();
     let mut store = st.credentials.lock().unwrap();
     let existing = store.get(&ex);
     let allow_trading = req
@@ -1280,7 +1284,7 @@ async fn account_credentials_save(
     if final_key.is_empty() {
         return Err(bad("API Key 不能为空（首次配置需填写）"));
     }
-    store.upsert(&ex, &final_key, &api_secret, allow_trading);
+    store.upsert(&ex, &final_key, &api_secret, &passphrase, allow_trading);
     if let Err(e) = store.save() {
         return Err(bad(format!("凭据加密保存失败：{e}")));
     }
@@ -1329,6 +1333,7 @@ async fn account_balances(State(st): State<AppState>, Query(q): Query<BalancesQ>
     let cfg = PrivateConfig {
         api_key: cred.api_key,
         secret: cred.api_secret,
+        passphrase: cred.passphrase.clone(),
         base_url: default_base(&ex).to_string(),
         recv_window_ms: 5000,
         allow_trading: false,
@@ -1430,6 +1435,7 @@ fn map_futures_err(e: ExchangeError, ex: &str) -> (StatusCode, Json<Value>) {
 enum FutClient {
     Binance(BinanceFutures),
     Gate(GateFutures),
+    Okx(OkxFutures),
 }
 
 impl FutClient {
@@ -1442,6 +1448,7 @@ impl FutClient {
             "binance" => Ok(Self::Binance(BinanceFutures::new(PrivateConfig {
                 api_key: cred.api_key.clone(),
                 secret: cred.api_secret.clone(),
+                passphrase: String::new(),
                 base_url: set_exchange::futures::DEFAULT_BASE.to_string(),
                 recv_window_ms: 5000,
                 allow_trading,
@@ -1449,10 +1456,33 @@ impl FutClient {
             "gate" => Ok(Self::Gate(GateFutures::new(PrivateConfig {
                 api_key: cred.api_key.clone(),
                 secret: cred.api_secret.clone(),
+                passphrase: String::new(),
                 base_url: set_exchange::gate_futures::DEFAULT_BASE.to_string(),
                 recv_window_ms: 5000,
                 allow_trading,
             }))),
+            "okx" => {
+                if cred.passphrase.trim().is_empty() {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": "OKX 需要配置 API Passphrase（与 Key/Secret 一并保存）",
+                            "exchange": "okx",
+                        })),
+                    ));
+                }
+                let cfg = PrivateConfig {
+                    api_key: cred.api_key.clone(),
+                    secret: cred.api_secret.clone(),
+                    passphrase: cred.passphrase.clone(),
+                    base_url: set_exchange::okx_futures::DEFAULT_BASE.to_string(),
+                    recv_window_ms: 5000,
+                    allow_trading,
+                };
+                Ok(Self::Okx(
+                    OkxFutures::new(cfg).map_err(|e| map_futures_err(e, "okx"))?,
+                ))
+            }
             other => Err(bad(format!("{other} 合约暂不支持"))),
         }
     }
@@ -1461,6 +1491,7 @@ impl FutClient {
         match self {
             Self::Binance(c) => c.futures_account().await,
             Self::Gate(c) => c.futures_account().await,
+            Self::Okx(c) => c.futures_account().await,
         }
     }
 
@@ -1468,6 +1499,7 @@ impl FutClient {
         match self {
             Self::Binance(c) => c.positions().await,
             Self::Gate(c) => c.positions().await,
+            Self::Okx(c) => c.positions().await,
         }
     }
 
@@ -1475,6 +1507,7 @@ impl FutClient {
         match self {
             Self::Binance(c) => c.open_orders().await,
             Self::Gate(c) => c.open_orders().await,
+            Self::Okx(c) => c.open_orders().await,
         }
     }
 
@@ -1486,6 +1519,7 @@ impl FutClient {
         match self {
             Self::Binance(c) => c.order_history(symbol, limit).await,
             Self::Gate(c) => c.order_history(symbol, limit).await,
+            Self::Okx(c) => c.order_history(symbol, limit).await,
         }
     }
 
@@ -1497,6 +1531,7 @@ impl FutClient {
         match self {
             Self::Binance(c) => c.trade_history(symbol, limit).await,
             Self::Gate(c) => c.trade_history(symbol, limit).await,
+            Self::Okx(c) => c.trade_history(symbol, limit).await,
         }
     }
 
@@ -1504,15 +1539,19 @@ impl FutClient {
         match self {
             Self::Binance(c) => c.cancel_futures_order(symbol, order_id).await,
             Self::Gate(c) => c.cancel_futures_order(symbol, order_id).await,
+            Self::Okx(c) => c.cancel_futures_order(symbol, order_id).await,
         }
     }
 
-    /// Binance 交易对精度 / 数量 / 名义价值规则；Gate 由合约规格校验，不提供本接口。
+    /// Binance 交易对精度 / 数量 / 名义价值规则；Gate / OKX 由各自规格或暂不提供。
     async fn exchange_filters(&self, symbol: &str) -> Result<OrderFilters, ExchangeError> {
         match self {
             Self::Binance(c) => c.exchange_filters(symbol).await,
             Self::Gate(_) => Err(ExchangeError::Invalid(
                 "Gate 合约精度规则由合约规格校验，无需 exchangeInfo".into(),
+            )),
+            Self::Okx(_) => Err(ExchangeError::Invalid(
+                "OKX 合约精度规则本轮暂未开放".into(),
             )),
         }
     }
@@ -1552,6 +1591,18 @@ impl FutClient {
                 )
                 .await
             }
+            Self::Okx(c) => {
+                c.place_limit_order(
+                    symbol,
+                    side,
+                    qty,
+                    price,
+                    reduce_only,
+                    position_side,
+                    client_order_id,
+                )
+                .await
+            }
         }
     }
 
@@ -1559,6 +1610,7 @@ impl FutClient {
         match self {
             Self::Binance(c) => c.realized_pnl_today(now_ms).await,
             Self::Gate(c) => c.realized_pnl_today(now_ms).await,
+            Self::Okx(c) => c.realized_pnl_today(now_ms).await,
         }
     }
 }
@@ -1731,7 +1783,7 @@ async fn account_futures_settings(
         .trim()
         .to_ascii_lowercase();
     if ex != "binance" {
-        return Err(bad("Gate 合约设置暂未支持（下一轮接入）"));
+        return Err(bad("Gate / OKX 合约设置暂未支持（下一轮接入）"));
     }
     let cred = require_cred(&st, &ex)?;
     let client = FutClient::build(&ex, &cred, false)?;
@@ -1741,7 +1793,7 @@ async fn account_futures_settings(
                 .await
                 .map_err(|e| map_futures_err(e, &ex))?,
         ),
-        FutClient::Gate(_) => None,
+        FutClient::Gate(_) | FutClient::Okx(_) => None,
     };
     ok(json!({
         "exchange": ex,
@@ -1774,7 +1826,9 @@ struct FuturesPositionModeReq {
 
 fn futures_only_binance(ex: &str) -> Result<(), (StatusCode, Json<Value>)> {
     if ex != "binance" {
-        return Err(bad("Gate 合约设置暂未支持（下一轮接入）"));
+        return Err(bad(
+            "Gate / OKX 合约杠杆、保证金与持仓模式暂未支持（下一轮接入）",
+        ));
     }
     Ok(())
 }
@@ -1796,7 +1850,7 @@ async fn account_futures_leverage(
     BinanceFutures::validate_leverage(req.leverage).map_err(|e| bad(e.to_string()))?;
     let client = match FutClient::build(&ex, &cred, true)? {
         FutClient::Binance(c) => c,
-        FutClient::Gate(_) => unreachable!(),
+        FutClient::Gate(_) | FutClient::Okx(_) => unreachable!(),
     };
     let receipt = client
         .change_leverage(&symbol, req.leverage)
@@ -1823,7 +1877,7 @@ async fn account_futures_margin(
         .map_err(|e| bad(e.to_string()))?;
     let client = match FutClient::build(&ex, &cred, true)? {
         FutClient::Binance(c) => c,
-        FutClient::Gate(_) => unreachable!(),
+        FutClient::Gate(_) | FutClient::Okx(_) => unreachable!(),
     };
     client
         .change_margin_type(&symbol, margin_type)
@@ -1844,7 +1898,7 @@ async fn account_futures_position_mode(
     require_confirm(req.confirm)?;
     let client = match FutClient::build(&ex, &cred, true)? {
         FutClient::Binance(c) => c,
-        FutClient::Gate(_) => unreachable!(),
+        FutClient::Gate(_) | FutClient::Okx(_) => unreachable!(),
     };
     client
         .change_position_mode(req.dual_side)

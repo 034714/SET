@@ -31,6 +31,9 @@ pub struct StoredCred {
     pub exchange: String,
     pub api_key: String,
     pub api_secret: String,
+    /// OKX 等交易所额外要求的 API Passphrase；其余交易所留空。
+    #[serde(default)]
+    pub passphrase: String,
     /// 是否允许真实下单/撤单。默认 false（只读）。
     #[serde(default)]
     pub allow_trading: bool,
@@ -42,6 +45,7 @@ pub struct CredMask {
     pub exchange: String,
     pub api_key_masked: String,
     pub has_secret: bool,
+    pub has_passphrase: bool,
     pub allow_trading: bool,
 }
 
@@ -102,6 +106,7 @@ impl CredentialStore {
                 exchange: c.exchange.clone(),
                 api_key_masked: mask(&c.api_key),
                 has_secret: !c.api_secret.is_empty(),
+                has_passphrase: !c.passphrase.is_empty(),
                 allow_trading: c.allow_trading,
             })
             .collect();
@@ -113,8 +118,15 @@ impl CredentialStore {
         self.records.get(exchange).cloned()
     }
 
-    /// 新增或更新。`api_secret` 为空时保留原密钥（用于只改开关/Key 的场景）。
-    pub fn upsert(&mut self, exchange: &str, api_key: &str, api_secret: &str, allow_trading: bool) {
+    /// 新增或更新。`api_secret` / `passphrase` 为空时保留原值（用于只改开关/Key 的场景）。
+    pub fn upsert(
+        &mut self,
+        exchange: &str,
+        api_key: &str,
+        api_secret: &str,
+        passphrase: &str,
+        allow_trading: bool,
+    ) {
         let mut cred = self
             .records
             .get(exchange)
@@ -123,6 +135,7 @@ impl CredentialStore {
                 exchange: exchange.to_string(),
                 api_key: String::new(),
                 api_secret: String::new(),
+                passphrase: String::new(),
                 allow_trading: false,
             });
         if !api_key.is_empty() {
@@ -130,6 +143,9 @@ impl CredentialStore {
         }
         if !api_secret.is_empty() {
             cred.api_secret = api_secret.to_string();
+        }
+        if !passphrase.is_empty() {
+            cred.passphrase = passphrase.to_string();
         }
         cred.allow_trading = allow_trading;
         cred.exchange = exchange.to_string();
@@ -303,19 +319,21 @@ mod tests {
     fn encrypt_decrypt_roundtrip_and_mask() {
         let dir = temp_dir();
         let mut store = CredentialStore::new(&dir);
-        store.upsert("binance", "ak-1234567890", "secret-abcdef", false);
+        store.upsert("binance", "ak-1234567890", "secret-abcdef", "", false);
         store.save().unwrap();
 
         let loaded = CredentialStore::new(&dir);
         let cred = loaded.get("binance").expect("loaded");
         assert_eq!(cred.api_key, "ak-1234567890");
         assert_eq!(cred.api_secret, "secret-abcdef");
+        assert!(cred.passphrase.is_empty());
         assert!(!cred.allow_trading);
 
         let masked = loaded.list_masked()[0].clone();
         assert!(masked.api_key_masked.contains('…'));
         assert!(!masked.api_key_masked.contains("1234567890"));
         assert!(masked.has_secret);
+        assert!(!masked.has_passphrase);
 
         // 磁盘文件不含明文密钥。
         let raw = fs::read_to_string(dir.join("credentials.json")).unwrap();
@@ -329,13 +347,24 @@ mod tests {
     fn update_preserves_secret_when_blank_and_remove() {
         let dir = temp_dir();
         let mut store = CredentialStore::new(&dir);
-        store.upsert("gate", "gate-key", "gate-secret", false);
-        // 只改 key，secret 留空应保留。
-        store.upsert("gate", "gate-key-2", "", true);
+        store.upsert("gate", "gate-key", "gate-secret", "", false);
+        // 只改 key，secret / passphrase 留空应保留。
+        store.upsert("gate", "gate-key-2", "", "", true);
         let c = store.get("gate").unwrap();
         assert_eq!(c.api_key, "gate-key-2");
         assert_eq!(c.api_secret, "gate-secret");
         assert!(c.allow_trading);
+
+        // Passphrase：首次写入，留空更新保留原值。
+        store.upsert("okx", "okx-key", "okx-secret", "okx-pass-123", false);
+        let o = store.get("okx").unwrap();
+        assert_eq!(o.passphrase, "okx-pass-123");
+        let masked = store.list_masked();
+        assert!(masked
+            .iter()
+            .any(|m| m.exchange == "okx" && m.has_passphrase));
+        store.upsert("okx", "okx-key-2", "", "", false);
+        assert_eq!(store.get("okx").unwrap().passphrase, "okx-pass-123");
 
         store.remove("gate");
         assert!(store.get("gate").is_none());
