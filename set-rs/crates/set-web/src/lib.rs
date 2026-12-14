@@ -1342,6 +1342,15 @@ struct FuturesQ {
     exchange: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+struct FuturesHistoryQ {
+    exchange: Option<String>,
+    /// `orders`（历史委托，缺省）或 `trades`（历史成交）。
+    kind: Option<String>,
+    symbol: String,
+    limit: Option<u32>,
+}
+
 #[derive(Deserialize)]
 struct FuturesCancelReq {
     exchange: String,
@@ -1418,6 +1427,83 @@ async fn account_futures(State(st): State<AppState>, Query(q): Query<FuturesQ>) 
         "positions": positions,
         "open_orders": open_orders,
     }))
+}
+
+/// 只读查询历史委托（`allOrders`）或历史成交（`userTrades`）。
+/// 强制 `allow_trading = false`；不提供下单、撤单以外的写能力。
+async fn account_futures_history(
+    State(st): State<AppState>,
+    Query(q): Query<FuturesHistoryQ>,
+) -> ApiResult {
+    let ex = q
+        .exchange
+        .clone()
+        .unwrap_or_else(|| "binance".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    if ex != "binance" {
+        return Err(bad(format!(
+            "当前仅接入 Binance USD-M 永续合约；{ex} 合约暂不支持"
+        )));
+    }
+    let cred = { st.credentials.lock().unwrap().get(&ex) };
+    let Some(cred) = cred else {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "尚未配置该交易所的 API Key/Secret",
+                "configured": false,
+                "exchange": ex,
+            })),
+        ));
+    };
+    let kind = q
+        .kind
+        .clone()
+        .unwrap_or_else(|| "orders".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    if kind != "orders" && kind != "trades" {
+        return Err(bad("kind 仅支持 orders（历史委托）或 trades（历史成交）"));
+    }
+    let symbol = q.symbol.trim().to_string();
+    if symbol.is_empty() {
+        return Err(bad("交易对不能为空"));
+    }
+    let cfg = PrivateConfig {
+        api_key: cred.api_key,
+        secret: cred.api_secret,
+        base_url: set_exchange::futures::DEFAULT_BASE.to_string(),
+        recv_window_ms: 5000,
+        allow_trading: false,
+    };
+    let client = BinanceFutures::new(cfg);
+    match kind.as_str() {
+        "trades" => {
+            let trades = client
+                .trade_history(&symbol, q.limit)
+                .await
+                .map_err(|e| map_futures_err(e, &ex))?;
+            ok(json!({
+                "exchange": ex,
+                "kind": "trades",
+                "symbol": symbol,
+                "trades": trades,
+            }))
+        }
+        _ => {
+            let orders = client
+                .order_history(&symbol, q.limit)
+                .await
+                .map_err(|e| map_futures_err(e, &ex))?;
+            ok(json!({
+                "exchange": ex,
+                "kind": "orders",
+                "symbol": symbol,
+                "orders": orders,
+            }))
+        }
+    }
 }
 
 /// 撤合约挂单（写操作）：必须凭据开启交易开关；前端二次确认后再调用。
@@ -1737,6 +1823,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/account/balances", get(account_balances))
         .route("/api/account/futures", get(account_futures))
+        .route("/api/account/futures/history", get(account_futures_history))
         .route("/api/account/futures/cancel", post(account_futures_cancel))
         .route("/api/account/futures/order", post(account_futures_order))
         .with_state(state)

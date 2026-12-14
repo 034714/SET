@@ -367,14 +367,26 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
           <div id="futAccount" style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px;margin:8px 0"></div>
           <div style="margin:8px 0 4px;font-size:12px;font-weight:600">持仓</div>
           <div style="overflow-x:auto"><table>
-            <thead><tr><th>交易对</th><th>方向</th><th>数量</th><th>开仓价</th><th>标记价</th><th>未实现盈亏</th><th>杠杆</th><th>保证金模式</th><th>强平价</th></tr></thead>
+            <thead><tr><th>交易对</th><th>方向</th><th>数量</th><th>开仓价</th><th>标记价</th><th>未实现盈亏</th><th>名义价值</th><th>ROE</th><th>逐仓保证金</th><th>杠杆</th><th>保证金模式</th><th>强平价</th></tr></thead>
             <tbody id="futPosBody"></tbody>
           </table></div>
           <div style="margin:10px 0 4px;font-size:12px;font-weight:600">当前挂单</div>
           <div style="overflow-x:auto"><table>
-            <thead><tr><th>交易对</th><th>方向</th><th>持仓方向</th><th>类型</th><th>价格</th><th>数量</th><th>已成交</th><th>状态</th><th>操作</th></tr></thead>
+            <thead><tr><th>交易对</th><th>方向</th><th>持仓方向</th><th>类型</th><th>价格</th><th>数量</th><th>已成交</th><th>时间</th><th>reduceOnly</th><th>状态</th><th>操作</th></tr></thead>
             <tbody id="futOrdBody"></tbody>
           </table></div>
+          <div style="margin:10px 0 4px;font-size:12px;font-weight:600">历史委托 / 成交记录</div>
+          <div style="border:1px solid var(--line);border-radius:10px;padding:10px;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+            <div><label>交易对</label><input id="hsSymbol" value="BTCUSDT" autocomplete="off" /></div>
+            <div><label>条数 limit（1–1000）</label><input id="hsLimit" type="number" min="1" max="1000" step="1" value="100" /></div>
+            <div><label>&nbsp;</label><div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="small" id="hsOrdersBtn">历史委托</button>
+              <button class="small" id="hsTradesBtn">成交记录</button>
+              <button class="primary" id="hsQueryBtn">查询</button>
+            </div></div>
+            <div id="hsStatus" class="mini" style="grid-column:span 3"></div>
+          </div>
+          <div style="overflow-x:auto;margin-top:8px"><table id="hsTable"><thead id="hsHead"></thead><tbody id="hsBody"></tbody></table></div>
           <div style="margin:10px 0 4px;font-size:12px;font-weight:600">合约下单（限价 GTC）</div>
           <div id="futOrderBox" style="border:1px solid var(--line);border-radius:10px;padding:10px;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
             <div><label>交易对</label><input id="foSymbol" value="BTCUSDT" autocomplete="off" /></div>
@@ -464,6 +476,8 @@ const S={
   activeOrderId:null,
   // 账户面板：spot 现货 / futures 合约；合约缓存最近一次只读查询结果；下单防重复提交标志。
   acctMode:'spot', futures:null, futOrderBusy:false,
+  // 合约历史：orders 历史委托 / trades 历史成交；busy 防重复查询。
+  history:{kind:'orders', busy:false},
 };
 const IV_SEC={'1m':60,'5m':300,'15m':900,'30m':1800,'1h':3600,'4h':14400,'1d':86400};
 const WATCH=['BTC/USDT','ETH/USDT','SOL/USDT','BNB/USDT','XRP/USDT','DOGE/USDT','ADA/USDT','LINK/USDT','LTC/USDT','TRX/USDT'];
@@ -492,6 +506,11 @@ function fmtPrice(v){ if(v==null||v===''||isNaN(Number(v)))return '—';
 function tickDec(p){ const a=Math.abs(p||0); return a>=100?2:a>=1?4:a>=0.01?6:8; }
 function roundTick(p){ const d=tickDec(p); return Number(Number(p).toFixed(d)); }
 function fmtNum(v,d=4){ return (v==null||isNaN(v))?'—':Number(v).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}); }
+// Binance 时间戳为毫秒；无效或为空返回 —。
+function fmtTime(ms){ const n=Number(ms); if(!n||isNaN(n))return '—';
+  const d=new Date(n); if(isNaN(d.getTime()))return '—';
+  const p=x=>String(x).padStart(2,'0');
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; }
 function seeded(seed){ let h=1779033703^seed.length; for(let i=0;i<seed.length;i++){h=Math.imul(h^seed.charCodeAt(i),3432918353);h=(h<<13)|(h>>>19);}
   return function(){h=Math.imul(h^(h>>>16),2246822507);h=Math.imul(h^(h>>>13),3266489909);h^=h>>>16;return (h>>>0)/4294967296;}; }
 
@@ -1018,12 +1037,27 @@ function renderFutures(d){
     ['可用保证金', acc.available_balance],
     ['初始保证金', acc.total_initial_margin],
     ['维持保证金', acc.total_maint_margin],
+    ['持仓初始保证金', acc.total_position_initial_margin],
+    ['挂单初始保证金', acc.total_open_order_initial_margin],
+    ['最大可转出', acc.max_withdraw_amount],
   ];
   $('futAccount').innerHTML=accRows.map(([k,v])=>
     `<div class="kv" style="align-items:center"><span class="k">${k}</span><span class="v">${pnlSpan(v)}</span></div>`
   ).join('');
 
   const pos=(d.positions||[]).filter(p=>Math.abs(Number(p.position_amt)||0)>1e-12);
+  const roeSpan=(p)=>{
+    const im=Number(p.isolated_margin)||0, up=Number(p.un_realized_profit)||0;
+    if(!(im>0)||isNaN(up))return '—';
+    const r=up/im*100;
+    const color=r>0?'var(--green)':r<0?'var(--red)':'var(--txt)';
+    return `<span style="color:${color}">${r.toFixed(2)}%</span>`;
+  };
+  const posNotional=(p)=>{
+    const n=Number(p.notional);
+    if(!isNaN(n)&&n!==0)return n;
+    return Math.abs(Number(p.position_amt)||0)*(Number(p.mark_price)||0);
+  };
   $('futPosBody').innerHTML=pos.length?pos.map(p=>`
     <tr>
       <td>${esc(p.symbol)}</td>
@@ -1032,19 +1066,24 @@ function renderFutures(d){
       <td>${fmtPrice(p.entry_price)}</td>
       <td>${fmtPrice(p.mark_price)}</td>
       <td>${pnlSpan(p.un_realized_profit)}</td>
+      <td>${fmtNum(posNotional(p),2)}</td>
+      <td>${roeSpan(p)}</td>
+      <td>${(Number(p.isolated_margin)||0)>0?fmtNum(p.isolated_margin,4):'—'}</td>
       <td>${fmtNum(p.leverage,1)}x</td>
       <td>${esc(p.margin_type)}</td>
       <td>${fmtPrice(p.liquidation_price)}</td>
     </tr>`).join('')
-    : '<tr><td colspan="9" class="empty">当前无持仓。</td></tr>';
+    : '<tr><td colspan="12" class="empty">当前无持仓。</td></tr>';
 
   const ord=d.open_orders||[];
   const canTrade=credAllowsTrading();
   $('futHint').textContent=canTrade
     ? '合约账户、持仓与挂单为只读查询；撤单需点击按钮并在弹窗中二次确认。'
     : '当前为只读：需在凭据中勾选允许真实下单/撤单后，撤单按钮才可用。';
-  $('futOrdBody').innerHTML=ord.length?ord.map(o=>`
-    <tr>
+  $('futOrdBody').innerHTML=ord.length?ord.map(o=>{
+    const tip=`均价 ${fmtPrice(o.avg_price)}；客户端单号 ${esc(o.client_order_id||'—')}`;
+    return `
+    <tr title="${tip}">
       <td>${esc(o.symbol)}</td>
       <td>${o.side==='SELL'?'<span class="tag short">卖</span>':'<span class="tag long">买</span>'}</td>
       <td>${esc(o.position_side)}</td>
@@ -1052,13 +1091,15 @@ function renderFutures(d){
       <td>${fmtPrice(o.price)}</td>
       <td>${fmtNum(o.orig_qty,4)}</td>
       <td>${fmtNum(o.executed_qty,4)}</td>
+      <td>${fmtTime(o.time)}</td>
+      <td>${o.reduce_only?'<span class="tag short">是</span>':'<span class="tag">否</span>'}</td>
       <td>${esc(o.status)}</td>
       <td style="white-space:nowrap">
         <button class="small" ${canTrade?'':'disabled'} title="${canTrade?'撤单':'只读：需开启交易开关'}"
           onclick="cancelFuturesOrder('${esc(o.symbol)}',${o.order_id})">撤单</button>
       </td>
-    </tr>`).join('')
-    : '<tr><td colspan="9" class="empty">当前无挂单。</td></tr>';
+    </tr>`;}).join('')
+    : '<tr><td colspan="11" class="empty">当前无挂单。</td></tr>';
   refreshFutOrderForm();
 }
 async function queryFutures(){
@@ -1084,6 +1125,82 @@ async function cancelFuturesOrder(symbol, orderId){
     queryFutures();
   }catch(e){ notify('撤单失败', e.message, 'err'); }
 }
+
+/* ---------- 合约历史委托 / 成交记录（只读） ---------- */
+const HS_HEAD={
+  orders:['时间','交易对','方向','类型','价格','均价','数量','已成交','状态','reduceOnly'],
+  trades:['时间','交易对','方向','成交价','数量','已实现盈亏','手续费'],
+};
+function renderHistoryHead(){
+  const cols=HS_HEAD[S.history.kind];
+  $('hsHead').innerHTML=`<tr>${cols.map(c=>`<th>${c}</th>`).join('')}</tr>`;
+}
+function setHistoryKind(kind){
+  S.history.kind=kind;
+  $('hsOrdersBtn').classList.toggle('active',kind==='orders');
+  $('hsTradesBtn').classList.toggle('active',kind==='trades');
+  renderHistoryHead();
+  $('hsBody').innerHTML='';
+  $('hsStatus').textContent='';
+}
+function renderHistoryOrders(rows){
+  $('hsBody').innerHTML=rows.length?rows.map(o=>`
+    <tr title="客户端单号 ${esc(o.client_order_id||'—')}">
+      <td>${fmtTime(o.time)}</td>
+      <td>${esc(o.symbol)}</td>
+      <td>${o.side==='SELL'?'<span class="tag short">卖</span>':'<span class="tag long">买</span>'}</td>
+      <td>${esc(o.order_type)}</td>
+      <td>${fmtPrice(o.price)}</td>
+      <td>${fmtPrice(o.avg_price)}</td>
+      <td>${fmtNum(o.orig_qty,4)}</td>
+      <td>${fmtNum(o.executed_qty,4)}</td>
+      <td>${esc(o.status)}</td>
+      <td>${o.reduce_only?'<span class="tag short">是</span>':'<span class="tag">否</span>'}</td>
+    </tr>`).join('')
+    : '<tr><td colspan="10" class="empty">暂无历史委托。</td></tr>';
+}
+function renderHistoryTrades(rows){
+  $('hsBody').innerHTML=rows.length?rows.map(t=>`
+    <tr>
+      <td>${fmtTime(t.time)}</td>
+      <td>${esc(t.symbol)}</td>
+      <td>${t.side==='SELL'?'<span class="tag short">卖</span>':'<span class="tag long">买</span>'}</td>
+      <td>${fmtPrice(t.price)}</td>
+      <td>${fmtNum(t.qty,4)}</td>
+      <td>${pnlSpan(t.realized_pnl)}</td>
+      <td>${fmtNum(t.commission,6)} ${esc(t.commission_asset||'—')}</td>
+    </tr>`).join('')
+    : '<tr><td colspan="7" class="empty">暂无历史成交。</td></tr>';
+}
+async function queryHistory(){
+  if(S.history.busy)return;
+  const ex=$('acctExchange').value;
+  const symbol=$('hsSymbol').value.trim();
+  const limit=parseInt($('hsLimit').value,10);
+  if(!symbol){ $('hsStatus').innerHTML='<span style="color:var(--red)">交易对不能为空</span>'; return; }
+  S.history.busy=true;
+  $('hsQueryBtn').disabled=true;
+  $('hsStatus').innerHTML='<span>查询中…</span>';
+  renderHistoryHead();
+  $('hsBody').innerHTML='';
+  try{
+    const q=new URLSearchParams({exchange:ex,kind:S.history.kind,symbol});
+    if(!isNaN(limit))q.set('limit',String(limit));
+    const d=await api(`/api/account/futures/history?${q}`);
+    const rows=S.history.kind==='trades'?(d.trades||[]):(d.orders||[]);
+    if(S.history.kind==='trades')renderHistoryTrades(rows); else renderHistoryOrders(rows);
+    $('hsStatus').innerHTML=`<span style="color:var(--green)">${esc(symbol)} ${S.history.kind==='trades'?'成交':'委托'} ${rows.length} 条（只读）</span>`;
+  }catch(e){
+    $('hsStatus').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
+  }finally{
+    S.history.busy=false;
+    $('hsQueryBtn').disabled=false;
+  }
+}
+$('hsOrdersBtn').addEventListener('click',()=>setHistoryKind('orders'));
+$('hsTradesBtn').addEventListener('click',()=>setHistoryKind('trades'));
+$('hsQueryBtn').addEventListener('click',queryHistory);
+setHistoryKind('orders');
 
 /* ---------- 合约限价下单（LIMIT/GTC；风控 + 二次确认；不修改杠杆/保证金模式） ---------- */
 function futuresTradingEnabled(){

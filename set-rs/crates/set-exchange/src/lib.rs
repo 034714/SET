@@ -25,7 +25,8 @@ pub mod types;
 pub use binance::BinanceSpot;
 pub use bybit::BybitSpot;
 pub use futures::{
-    BinanceFutures, FuturesAccount, FuturesOrder, FuturesOrderReceipt, FuturesTrading, PositionRisk,
+    BinanceFutures, FuturesAccount, FuturesOrder, FuturesOrderReceipt, FuturesTrade,
+    FuturesTrading, PositionRisk,
 };
 pub use gate::{GatePrivate, GateSpot};
 pub use huobi::{HuobiPrivate, HuobiSpot};

@@ -588,6 +588,49 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   价值校验；二次确认前的订单预览与持仓反向 side 自动建议；风控限额数值与 API Key 交易权限范围
   的上线前核对。
 
+### 合约只读字段补全 + 历史委托/成交（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 本轮补齐 Binance USD-M 永续合约只读模型字段，并新增历史委托 / 历史成交只读查询；全部接口
+  强制 `allow_trading = false`，未新增任何下单、撤单以外的写路径，不调用杠杆/保证金/持仓模式接口。
+- `set-exchange/src/futures.rs` 模型扩展（新增字段一律 `#[serde(default)]`；数值继续走
+  `de::f64_loose`、布尔走 `de::bool_loose`；可选数值新增 `de::f64_loose_opt`，缺失/`null` → `None`）：
+  - `FuturesAccount`：`total_position_initial_margin`、`total_open_order_initial_margin`、
+    `max_withdraw_amount`、`total_cross_wallet_margin`（可选）。
+  - `PositionRisk`：`notional`、`isolated_margin`、`isolated_wallet`（可选）、`update_time`（可选）。
+  - `FuturesOrder`（当前挂单与历史委托共用）：`client_order_id`、`avg_price`、`stop_price`、
+    `close_position`、`update_time`。
+  - 新增 `FuturesTrade`（`GET /fapi/v1/userTrades`）：`id`、`order_id`、`symbol`、`side`、`price`、
+    `qty`、`realized_pnl`、`commission`、`commission_asset`、`time`、`position_side`（可选）。
+  - trait `FuturesTrading` 新增 `order_history(symbol, limit)`（`GET /fapi/v1/allOrders`）与
+    `trade_history(symbol, limit)`（`GET /fapi/v1/userTrades`），均走现有 `signed_request`；
+    `clamp_limit(None)=100`，范围 1..=1000，超限截断。
+- `set-web/src/lib.rs`：新增只读路由 `GET /api/account/futures/history?exchange=&kind=orders|trades
+  &symbol=&limit=`。凭据未配置 409；exchange 仅 binance（gate/huobi 中文不支持）；`kind` 缺省
+  `orders`，非法值 400；`symbol` 必填非空；`limit` 解析 u32 并截断到 1..=1000；错误映射沿用
+  Auth 401 / 限流 429 / 其余 502。响应 `{exchange, kind, symbol, orders:[...]}` 或
+  `{..., trades:[...]}`。现有 `GET /api/account/futures` 因结构扩展自动带出新增字段，handler 未改。
+- `terminal.html` 合约面板：
+  - 账户权益网格新增持仓初始保证金、挂单初始保证金、最大可转出（字段缺失显示 `—`）。
+  - 持仓表新增名义价值（`notional`，缺失时按 `|position_amt*mark_price|` 兜底）、ROE
+    （`un_realized_profit/isolated_margin*100`，逐仓保证金 ≤0 或缺失显示 `—`，正负着色）、
+    逐仓保证金列；表头与空表 colspan 同步更新。
+  - 当前挂单表新增下单时间（本地时区格式化）、reduceOnly 标签；均价与客户端单号放入行 title
+    悬浮提示，避免表格过宽。
+  - 新增「历史委托 / 成交记录」区块：交易对（默认 BTCUSDT）、limit（默认 100）、历史委托 /
+    成交记录切换按钮与查询按钮；委托表列时间/交易对/方向/类型/价格/均价/数量/已成交/状态/
+    reduceOnly；成交表列时间/交易对/方向/成交价/数量/已实现盈亏/手续费（含币种）；加载中、
+    空数据、409/400 错误均有中文提示；时间复用新增的 `fmtTime(ms)` 本地格式化。现货模式、
+    撤单与限价下单表单不受影响。
+- 测试（离线，base `https://example.invalid`）：新增 7 个 exchange 单测——账户新字段与缺失默认、
+  持仓新字段与缺失默认、订单新字段与缺失默认、成交记录反序列化（`commissionAsset`/
+  `realizedPnl`、字符串数字）、`clamp_limit` 截断（None/0/50/5000）。全工作区 **143 通过、
+  0 失败**（set-exchange 47、set-web 12，其余 84）；`cargo fmt --all -- --check` 干净；
+  `cargo build --offline -p set-cli` 通过；`terminal.html` 内联脚本 `node --check` 通过。
+- 本轮未做（留待后续）：杠杆倍数、逐仓/全仓保证金模式、单向/双向持仓模式切换；市价单、
+  止盈止损条件单；用成交历史回填当日已实现盈亏（风控 `realized_pnl_today` 暂仍填 0）；
+  Gate / HTX / OKX 合约适配；真实联网联调与字段口径核对（Binance 部分字段在跨仓/逐仓、
+  零仓位或某些订单类型下可能缺失，前端已按默认 `—` 兜底，真实账户数值仍需联网确认）。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

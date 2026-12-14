@@ -67,6 +67,39 @@ pub struct FuturesAccount {
         deserialize_with = "de::f64_loose"
     )]
     pub total_maint_margin: f64,
+    #[serde(
+        rename(
+            deserialize = "totalPositionInitialMargin",
+            serialize = "total_position_initial_margin"
+        ),
+        deserialize_with = "de::f64_loose",
+        default
+    )]
+    pub total_position_initial_margin: f64,
+    #[serde(
+        rename(
+            deserialize = "totalOpenOrderInitialMargin",
+            serialize = "total_open_order_initial_margin"
+        ),
+        deserialize_with = "de::f64_loose",
+        default
+    )]
+    pub total_open_order_initial_margin: f64,
+    #[serde(
+        rename(deserialize = "maxWithdrawAmount", serialize = "max_withdraw_amount"),
+        deserialize_with = "de::f64_loose",
+        default
+    )]
+    pub max_withdraw_amount: f64,
+    #[serde(
+        rename(
+            deserialize = "totalCrossWalletMargin",
+            serialize = "total_cross_wallet_margin"
+        ),
+        deserialize_with = "de::f64_loose_opt",
+        default
+    )]
+    pub total_cross_wallet_margin: Option<f64>,
     #[serde(rename(deserialize = "canDeposit", serialize = "can_deposit"))]
     pub can_deposit: bool,
     #[serde(rename(deserialize = "canWithdraw", serialize = "can_withdraw"))]
@@ -112,6 +145,26 @@ pub struct PositionRisk {
         deserialize_with = "de::f64_loose"
     )]
     pub liquidation_price: f64,
+    #[serde(
+        rename(deserialize = "notional", serialize = "notional"),
+        deserialize_with = "de::f64_loose",
+        default
+    )]
+    pub notional: f64,
+    #[serde(
+        rename(deserialize = "isolatedMargin", serialize = "isolated_margin"),
+        deserialize_with = "de::f64_loose",
+        default
+    )]
+    pub isolated_margin: f64,
+    #[serde(
+        rename(deserialize = "isolatedWallet", serialize = "isolated_wallet"),
+        deserialize_with = "de::f64_loose_opt",
+        default
+    )]
+    pub isolated_wallet: Option<f64>,
+    #[serde(rename(deserialize = "updateTime", serialize = "update_time"), default)]
+    pub update_time: Option<u64>,
 }
 
 /// 当前挂单（归一化字段，来自 `GET /fapi/v1/openOrders`）。
@@ -151,6 +204,78 @@ pub struct FuturesOrder {
     pub reduce_only: bool,
     #[serde(rename(deserialize = "time", serialize = "time"))]
     pub time: u64,
+    #[serde(
+        rename(deserialize = "clientOrderId", serialize = "client_order_id"),
+        default
+    )]
+    pub client_order_id: String,
+    #[serde(
+        rename(deserialize = "avgPrice", serialize = "avg_price"),
+        deserialize_with = "de::f64_loose",
+        default
+    )]
+    pub avg_price: f64,
+    #[serde(
+        rename(deserialize = "stopPrice", serialize = "stop_price"),
+        deserialize_with = "de::f64_loose",
+        default
+    )]
+    pub stop_price: f64,
+    #[serde(
+        rename(deserialize = "closePosition", serialize = "close_position"),
+        deserialize_with = "de::bool_loose",
+        default
+    )]
+    pub close_position: bool,
+    #[serde(rename(deserialize = "updateTime", serialize = "update_time"), default)]
+    pub update_time: u64,
+}
+
+/// 成交记录（归一化字段，来自 `GET /fapi/v1/userTrades`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FuturesTrade {
+    #[serde(rename(deserialize = "id", serialize = "id"))]
+    pub id: u64,
+    #[serde(rename(deserialize = "orderId", serialize = "order_id"))]
+    pub order_id: u64,
+    #[serde(rename(deserialize = "symbol", serialize = "symbol"))]
+    pub symbol: String,
+    #[serde(rename(deserialize = "side", serialize = "side"))]
+    pub side: String,
+    #[serde(
+        rename(deserialize = "price", serialize = "price"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub price: f64,
+    #[serde(
+        rename(deserialize = "qty", serialize = "qty"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub qty: f64,
+    #[serde(
+        rename(deserialize = "realizedPnl", serialize = "realized_pnl"),
+        deserialize_with = "de::f64_loose",
+        default
+    )]
+    pub realized_pnl: f64,
+    #[serde(
+        rename(deserialize = "commission", serialize = "commission"),
+        deserialize_with = "de::f64_loose",
+        default
+    )]
+    pub commission: f64,
+    #[serde(
+        rename(deserialize = "commissionAsset", serialize = "commission_asset"),
+        default
+    )]
+    pub commission_asset: String,
+    #[serde(rename(deserialize = "time", serialize = "time"))]
+    pub time: u64,
+    #[serde(
+        rename(deserialize = "positionSide", serialize = "position_side"),
+        default
+    )]
+    pub position_side: String,
 }
 
 /// 预留下单回执（仅底层方法使用；Web 本轮不暴露下单接口）。
@@ -173,6 +298,18 @@ pub trait FuturesTrading {
     async fn positions(&self) -> Result<Vec<PositionRisk>, ExchangeError>;
     /// 查询当前挂单。
     async fn open_orders(&self) -> Result<Vec<FuturesOrder>, ExchangeError>;
+    /// 查询历史委托（`GET /fapi/v1/allOrders`）；`limit` 缺省 100，截断到 1..=1000。
+    async fn order_history(
+        &self,
+        symbol: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<FuturesOrder>, ExchangeError>;
+    /// 查询历史成交（`GET /fapi/v1/userTrades`）；`limit` 缺省 100，截断到 1..=1000。
+    async fn trade_history(
+        &self,
+        symbol: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<FuturesTrade>, ExchangeError>;
     /// 按订单号撤单。需开启交易开关。
     async fn cancel_futures_order(&self, symbol: &str, order_id: u64) -> Result<(), ExchangeError>;
 }
@@ -201,6 +338,14 @@ impl BinanceFutures {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
+    }
+
+    /// 历史记录条数：缺省 100，下限 1，上限 1000（Binance `allOrders`/`userTrades` 口径）。
+    pub fn clamp_limit(limit: Option<u32>) -> u32 {
+        match limit {
+            None => 100,
+            Some(n) => n.clamp(1, 1000),
+        }
     }
 
     /// 对查询串做 HMAC-SHA256 签名（小写 hex），与现货签名口径一致。
@@ -391,6 +536,38 @@ impl FuturesTrading for BinanceFutures {
         Ok(orders)
     }
 
+    async fn order_history(
+        &self,
+        symbol: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<FuturesOrder>, ExchangeError> {
+        let params = vec![
+            ("symbol".to_string(), symbol.to_string()),
+            ("limit".to_string(), Self::clamp_limit(limit).to_string()),
+        ];
+        let value = self
+            .signed_request(reqwest::Method::GET, "/fapi/v1/allOrders", params)
+            .await?;
+        let orders: Vec<FuturesOrder> = serde_json::from_value(value)?;
+        Ok(orders)
+    }
+
+    async fn trade_history(
+        &self,
+        symbol: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<FuturesTrade>, ExchangeError> {
+        let params = vec![
+            ("symbol".to_string(), symbol.to_string()),
+            ("limit".to_string(), Self::clamp_limit(limit).to_string()),
+        ];
+        let value = self
+            .signed_request(reqwest::Method::GET, "/fapi/v1/userTrades", params)
+            .await?;
+        let trades: Vec<FuturesTrade> = serde_json::from_value(value)?;
+        Ok(trades)
+    }
+
     async fn cancel_futures_order(&self, symbol: &str, order_id: u64) -> Result<(), ExchangeError> {
         if !self.cfg.allow_trading {
             return Err(ExchangeError::Invalid(
@@ -427,6 +604,19 @@ mod de {
             Value::Null => Ok(0.0),
             other => Err(serde::de::Error::custom(format!(
                 "不支持的数值字段: {other:?}"
+            ))),
+        }
+    }
+
+    /// 可选宽松数值：缺失或 `null` → `None`；数字/字符串数字 → `Some(f64)`。
+    pub fn f64_loose_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+        let v = Value::deserialize(d)?;
+        match v {
+            Value::Null => Ok(None),
+            Value::Number(n) => Ok(n.as_f64()),
+            Value::String(s) => Ok(s.trim().parse::<f64>().ok()),
+            other => Err(serde::de::Error::custom(format!(
+                "不支持的可选数值字段: {other:?}"
             ))),
         }
     }
@@ -555,6 +745,163 @@ mod tests {
         assert_eq!(orders[0].order_id, 123456789);
         assert_eq!(orders[1].executed_qty, 0.4);
         assert_eq!(orders[1].order_type, "LIMIT");
+    }
+
+    #[test]
+    fn account_extra_fields_and_missing_defaults() {
+        let raw = r#"{
+            "totalWalletBalance": "1234.56",
+            "totalUnrealizedProfit": "-12.34",
+            "totalMarginBalance": "1222.22",
+            "availableBalance": "500.00",
+            "totalInitialMargin": "722.22",
+            "totalMaintMargin": "30.00",
+            "totalPositionInitialMargin": "400.50",
+            "totalOpenOrderInitialMargin": "121.72",
+            "maxWithdrawAmount": "490.10",
+            "totalCrossWalletMargin": "88.88",
+            "canDeposit": true,
+            "canWithdraw": true
+        }"#;
+        let acc: FuturesAccount = serde_json::from_str(raw).unwrap();
+        assert_eq!(acc.total_position_initial_margin, 400.50);
+        assert_eq!(acc.total_open_order_initial_margin, 121.72);
+        assert_eq!(acc.max_withdraw_amount, 490.10);
+        assert_eq!(acc.total_cross_wallet_margin, Some(88.88));
+
+        // 新字段全部缺失时使用默认值，不反序列化失败。
+        let bare: FuturesAccount = serde_json::from_str(
+            r#"{"totalWalletBalance":"1","totalUnrealizedProfit":"0","totalMarginBalance":"1",
+            "availableBalance":"1","totalInitialMargin":"1","totalMaintMargin":"0",
+            "canDeposit":true,"canWithdraw":true}"#,
+        )
+        .unwrap();
+        assert_eq!(bare.total_position_initial_margin, 0.0);
+        assert_eq!(bare.total_open_order_initial_margin, 0.0);
+        assert_eq!(bare.max_withdraw_amount, 0.0);
+        assert_eq!(bare.total_cross_wallet_margin, None);
+    }
+
+    #[test]
+    fn position_extra_fields_and_missing_defaults() {
+        let raw = r#"[{
+            "symbol": "BTCUSDT",
+            "positionAmt": "0.5",
+            "entryPrice": "60000",
+            "markPrice": "60100",
+            "unRealizedProfit": "50.0",
+            "leverage": "10",
+            "marginType": "isolated",
+            "positionSide": "LONG",
+            "liquidationPrice": "55000",
+            "notional": "30050.0",
+            "isolatedMargin": "300.50",
+            "isolatedWallet": "300.50",
+            "updateTime": 1700000000000
+        }]"#;
+        let rows: Vec<PositionRisk> = serde_json::from_str(raw).unwrap();
+        assert_eq!(rows[0].notional, 30050.0);
+        assert_eq!(rows[0].isolated_margin, 300.50);
+        assert_eq!(rows[0].isolated_wallet, Some(300.50));
+        assert_eq!(rows[0].update_time, Some(1700000000000));
+
+        let bare: Vec<PositionRisk> = serde_json::from_str(
+            r#"[{"symbol":"ETHUSDT","positionAmt":"-2","entryPrice":"3000","markPrice":"2980",
+            "unRealizedProfit":"40.0","leverage":5,"marginType":"cross","positionSide":"SHORT",
+            "liquidationPrice":"3300"}]"#,
+        )
+        .unwrap();
+        assert_eq!(bare[0].notional, 0.0);
+        assert_eq!(bare[0].isolated_margin, 0.0);
+        assert_eq!(bare[0].isolated_wallet, None);
+        assert_eq!(bare[0].update_time, None);
+    }
+
+    #[test]
+    fn order_extra_fields_and_missing_defaults() {
+        let raw = r#"[{
+            "orderId": 123456789,
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "positionSide": "LONG",
+            "price": "60000.0",
+            "origQty": "0.1",
+            "executedQty": "0.0",
+            "status": "NEW",
+            "type": "LIMIT",
+            "reduceOnly": "false",
+            "time": 1700000000000,
+            "clientOrderId": "my-client-1",
+            "avgPrice": "59999.5",
+            "stopPrice": "0",
+            "closePosition": false,
+            "updateTime": 1700000000500
+        }]"#;
+        let orders: Vec<FuturesOrder> = serde_json::from_str(raw).unwrap();
+        assert_eq!(orders[0].client_order_id, "my-client-1");
+        assert_eq!(orders[0].avg_price, 59999.5);
+        assert_eq!(orders[0].stop_price, 0.0);
+        assert!(!orders[0].close_position);
+        assert_eq!(orders[0].update_time, 1700000000500);
+
+        let bare: Vec<FuturesOrder> = serde_json::from_str(
+            r#"[{"orderId":1,"symbol":"ETHUSDT","side":"SELL","positionSide":"SHORT",
+            "price":"2980","origQty":"1.5","executedQty":"0.4","status":"PARTIALLY_FILLED",
+            "type":"LIMIT","reduceOnly":true,"time":1700000001000}]"#,
+        )
+        .unwrap();
+        assert_eq!(bare[0].client_order_id, "");
+        assert_eq!(bare[0].avg_price, 0.0);
+        assert_eq!(bare[0].stop_price, 0.0);
+        assert!(!bare[0].close_position);
+        assert_eq!(bare[0].update_time, 0);
+    }
+
+    #[test]
+    fn trades_deserialize_realized_pnl_and_commission() {
+        let raw = r#"[{
+            "id": 777001,
+            "orderId": 123456789,
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "price": "60000.0",
+            "qty": "0.1",
+            "realizedPnl": "12.50",
+            "commission": "0.00012",
+            "commissionAsset": "USDT",
+            "time": 1700000002000,
+            "positionSide": "LONG"
+        }, {
+            "id": 777002,
+            "orderId": 123456790,
+            "symbol": "ETHUSDT",
+            "side": "SELL",
+            "price": 2980,
+            "qty": 1.5,
+            "realizedPnl": "-3.20",
+            "commission": 0.0021,
+            "commissionAsset": "BNB",
+            "time": 1700000003000
+        }]"#;
+        let trades: Vec<FuturesTrade> = serde_json::from_str(raw).unwrap();
+        assert_eq!(trades.len(), 2);
+        assert_eq!(trades[0].id, 777001);
+        assert_eq!(trades[0].order_id, 123456789);
+        assert_eq!(trades[0].realized_pnl, 12.50);
+        assert_eq!(trades[0].commission, 0.00012);
+        assert_eq!(trades[0].commission_asset, "USDT");
+        assert_eq!(trades[0].position_side, "LONG");
+        assert_eq!(trades[1].realized_pnl, -3.20);
+        assert_eq!(trades[1].commission_asset, "BNB");
+        assert_eq!(trades[1].position_side, "");
+    }
+
+    #[test]
+    fn history_limit_is_clamped() {
+        assert_eq!(BinanceFutures::clamp_limit(None), 100);
+        assert_eq!(BinanceFutures::clamp_limit(Some(0)), 1);
+        assert_eq!(BinanceFutures::clamp_limit(Some(50)), 50);
+        assert_eq!(BinanceFutures::clamp_limit(Some(5000)), 1000);
     }
 
     #[test]
