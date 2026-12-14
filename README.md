@@ -2,40 +2,6 @@
 
 **交流 QQ 群：1103996979**
 
-## 市场辅助与历史回放
-
-服务环境使用 `python -m pip install "websocket-client>=1.6" httpx`。重启原服务，在设置中使用已有的两个辅助开关。只作用于币安；仍然是模拟交易。`XAUTUSDT` 不代理成 `XAUUSDT`，没有显式映射的衍生品会跳过。
-
-- 订单流开启：后台采集已收盘 1m 成交、aggTrade 和增量盘口；盘口至少预热 60 秒，事件需要完整 5 分钟。断序重同步。OFI 是交易所批量更新近似，吸收和突破是候选而非成交保证。不同期限的期权单独计算；Gamma×OI 不代表做市商净仓位。
-- 热力图开启：保留挂单及静态分布，增加动态 POC、价值区迁移、突破前冻结边界。K 线分布为估算，实时逐价 POC 来自另一路 aggTrade。计划看风险和位置，决策看即时证据，持仓时复核原依据。辅助不可用时不阻断 PA。
-- 服务运行时约每 30 秒保存一次特征而非完整逐笔流。默认 `data/market_snapshots.sqlite3`（可设 `TRADER_SNAPSHOT_DB`），衍生品历史在 `episodes_live/derivatives.sqlite3`。本地持续增长，需自行管理磁盘。关闭 AI 决策不等于关闭辅助采集。
-- `python -m sim.environment_stats` 从原始局生成环境统计。相似卡按决策时的市场特征检索；动作净差是固定后续行情、不再干预直到本局结束的模拟估值，不是因果证明。
-
-历史回放（在项目目录新开 PowerShell，示例文件需自行准备，使用币安原始 K 线 CSV/JSON/ZIP）：
-
-```powershell
-python -m microstructure.replay .\BTCUSDT-15m.zip --source binance_spot --symbol BTCUSDT --interval 15m
-$env:TRADER_REPLAY_SOURCE='binance_spot'
-$env:TRADER_REPLAY_SYMBOL='BTCUSDT'
-python -c "from sim.data import load_m15,load_h1; print(len(load_m15()),len(load_h1()))"
-```
-
-在同一进程环境按原方式运行模拟器（模型调用可能收费，检查采样日期是否覆盖数据）。合约源为 `binance`。默认从完整四根 M15 聚合 H1，也可单独导入 H1。关闭此终端后恢复默认历史源。历史导入按收盘时间加可选 `--delay-ms` 判定特征可用时刻；不从 M15 推造分钟成交、实时盘口或期权。要重放后一类信息，需已有相同市场和周期的时点快照。未配置回放变量时读取原 MT5 数据。
-
-AI 在行情里反复练习价格行为交易，自己积累经验、越练越好。
-
-实战看盘：使用币安现货（默认）、币安合约、MT5 或 TradingView 行情，同样的流程，不真下单，成交和出场按收盘 K 线模拟。
-
-**币安现货**：默认使用 `XAUTUSDT`，直连官方公开市场数据 `https://data-api.binance.vision`，不读取系统代理、无需 API Key。网络环境不同，若默认域名不可用会尝试其他官方现货域名，也可通过环境变量 `BINANCE_API_BASE` 指定可用的现货端点。币安合约仍单独使用 U 本位永续接口，不会用现货数据替代。已保存的数据源选择会保留。
-
-**TradingView**：服务所用的 Python 环境执行 `pip install git+https://github.com/rongardF/tvdatafeed.git`，然后在设置里选择 TradingView。默认匿名读取，输入 `OANDA:XAUUSD`、`NYSE:IBM` 或 `SSE:600519` 等 `交易所:品种`；可用性和延迟取决于 TradingView 的匿名行情权限。
-
-**切换 MT5**：在「设置 → 数据源」选择 MT5，按经纪商终端里的完整名称填写品种（如 `XAUUSDm`）。需要在服务使用的 Python 环境安装 `MetaTrader5`（`pip install MetaTrader5`），并打开、登录本机 MT5 终端。未连接或行情不足时会提示错误，可随时切回币安，不会混用两边的行情。挂单热力图和成交量分布（含图上叠加）只使用当前币安市场自己的数据。币安现货和合约模式都可通过同品种的币安合约及期权接口获取持仓量、多空比及期权等 AI 辅助数据；无数据时跳过，不改变主行情来源。MT5 和 TradingView 均不读取币安辅助数据。
-
-模型：使用 OpenAI 兼容接口，可在设置页配置。
-
-> 本 README 与 `sim/config.py` 为准。改规则先看 config。
-
 ## 一局的流程（回测、实盘一致）
 
 1. **开局 plan**：AI 看最近 200 根（`WARMUP_BARS`）+ 已收盘的大周期，给出：市场周期（五类之一）、上方阻力、下方支撑、可选 `skip`（铁丝网，跳过 5-50 根再重判，一局最多 5 次，超了作废）。
