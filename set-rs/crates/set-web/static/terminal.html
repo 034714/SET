@@ -492,7 +492,7 @@ const S={
   // 当前选中、正在拖拽改止损/止盈的未平仓订单；null 表示表单是"新单草稿"。
   activeOrderId:null,
   // 账户面板：spot 现货 / futures 合约；合约缓存最近一次只读查询结果；下单防重复提交标志。
-  acctMode:'spot', futures:null, futOrderBusy:false,
+  acctMode:'spot', futures:null, futOrderBusy:false, futPendingCid:null,
   // 合约设置：当前全局持仓模式（true=双向对冲）；busy 防重复提交。
   futSettings:{mode:null, busy:false},
   // 合约历史：orders 历史委托 / trades 历史成交；busy 防重复查询。
@@ -1271,6 +1271,11 @@ async function submitFuturesOrder(){
   if(S.futOrderBusy) return;
   const ex=$('acctExchange').value;
   const gate=ex==='gate';
+  // 同一表单重试复用客户端单号（防双击 / 网络重试重复下单）；成功或幂等命中后清空。
+  if(!S.futPendingCid){
+    const raw=genCid();
+    S.futPendingCid=gate?('t-'+raw.slice(0,29)):raw;
+  }
   const body={
     exchange:ex,
     symbol:$('foSymbol').value.trim(),
@@ -1280,6 +1285,7 @@ async function submitFuturesOrder(){
     position_side:gate?'BOTH':$('foPosSide').value,
     reduce_only:$('foReduce').checked,
     confirm:$('foConfirm').checked,
+    client_order_id:S.futPendingCid,
   };
   S.futOrderBusy=true;
   refreshFutOrderForm();
@@ -1287,16 +1293,24 @@ async function submitFuturesOrder(){
   try{
     const d=await api('/api/account/futures/order',{method:'POST',body:JSON.stringify(body)});
     const r=d.receipt||{};
-    let detail=`订单号 ${r.order_id||'—'}；状态 ${r.status||'—'}`;
-    if(d.contract_size!=null){
-      detail+=`；${d.contract_size} 张（乘数 ${fmtNum(d.contract_multiplier,4)}）`;
-    }else if(r.qty!=null){
-      detail+=`；数量 ${fmtNum(r.qty,4)}`;
+    if(d.duplicate){
+      notify('重复提交已拦截', `${body.symbol} ${body.side} 窗口内相同单号，未重复下单`, 'warn');
+      $('foMsg').innerHTML='<span style="color:var(--amber)">重复请求已被幂等拦截，未重复下单</span>';
+      queryFutures();
+    }else{
+      let detail=`订单号 ${r.order_id||'—'}；状态 ${r.status||'—'}`;
+      if(d.contract_size!=null){
+        detail+=`；${d.contract_size} 张（乘数 ${fmtNum(d.contract_multiplier,4)}）`;
+      }else if(r.qty!=null){
+        detail+=`；数量 ${fmtNum(r.qty,4)}`;
+      }
+      if(d.client_order_id) detail+=`；客户端单号 ${esc(d.client_order_id)}`;
+      const note=d.note?'；'+d.note:'';
+      notify('限价单已提交', `${body.symbol} ${body.side} 名义 ${fmtNum(d.order_notional,2)} USDT${note}`, 'ok');
+      $('foMsg').innerHTML=`<span style="color:var(--green)">${esc(detail)}</span>`;
+      queryFutures();
     }
-    const note=d.note?'；'+d.note:'';
-    notify('限价单已提交', `${body.symbol} ${body.side} 名义 ${fmtNum(d.order_notional,2)} USDT${note}`, 'ok');
-    $('foMsg').innerHTML=`<span style="color:var(--green)">${esc(detail)}</span>`;
-    queryFutures();
+    S.futPendingCid=null;
   }catch(e){
     $('foMsg').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
     notify('下单失败', e.message, 'err');

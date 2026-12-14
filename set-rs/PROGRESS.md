@@ -797,6 +797,55 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   `change` 符号口径（正 = 盈利 / 负 = 亏损）、`time` 单位是否始终为秒；两接口当日窗口边界
   （含/不含结束时刻）与分页字段；逐仓 / 全仓账户下盈亏是否跨条目汇总。
 
+### 合约下单幂等与精度/最小名义校验（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 背景：此前合约下单没有客户端订单号，双击或网络重试可能重复下单；下单前也未按交易所
+  规则校验价格 tick、数量 step、数量上下限与最小名义价值，非法单只能提交后被交易所拒绝。
+  本轮在调用交易所前补齐幂等去重与精度/名义拦截。
+- 客户端订单号（幂等键）：
+  - `FuturesTrading::place_limit_order` 签名追加 `client_order_id: Option<&str>`；
+    Binance 映射 `newClientOrderId`，Gate 映射 `text`。
+  - 纯函数 `validate_client_order_id(id, max_len)`：非空、长度 ≤ 上限、字符仅限 ASCII
+    字母数字与 `-` `_`，否则返回中文错误。Binance 上限 36；Gate 上限 32 且必须以 `t-`
+    开头（`validate_gate_client_order_id` 在通用校验之上补前缀要求）。
+- Web 幂等表（`set-web/src/lib.rs`）：
+  - 独立于现货 `ORDER_IDEM`，新增 `FUTURES_IDEM: HashMap<client_order_id, (写入秒级
+    时间戳, 首次成功回执 JSON)>`；窗口 120 秒，仅缓存**成功**请求，失败不缓存以允许重试。
+  - 请求未传单号时后端生成：Binance `set-<unix_secs>-<rand>`，Gate `t-set-<secs>-<rand>`；
+    响应顶层回传 `client_order_id`，重复命中时标记 `duplicate: true` 并直接返回首笔回执，
+    不再调用交易所。
+  - 表仅驻留内存，重启清空，不落盘、不写密钥或订单敏感信息。
+  - 前端 `terminal.html`：同一表单重试复用 `futPendingCid`，成功（含幂等命中）后清空；
+    防重复点击标志 `futOrderBusy` 保持现状。
+- Binance 精度 / 最小名义校验（`set-exchange/src/futures.rs`）：
+  - `exchange_filters(symbol)` 走公共 `GET /fapi/v1/exchangeInfo`（无需签名），解析
+    PRICE_FILTER `tickSize`、LOT_SIZE `stepSize/minQty/maxQty`、MIN_NOTIONAL `notional`
+    （缺失时回退 `minNotional`）；结果带 10 分钟内存缓存，过期可重试拉取。
+  - 纯函数 `validate_order_precision(price, qty, tick, step, min_qty, max_qty,
+    min_notional)`：价格为 tickSize 整数倍（容差 1e-9），数量为 stepSize 整数倍，数量落在
+    [minQty, maxQty]，`qty*price ≥ min_notional`；规则字段为 0 时跳过对应校验；不满足返回
+    带规则数值的中文错误，不静默取整。
+  - handler 在风控前调用；`exchangeInfo` 拉取失败保守阻止下单（502 中文“无法获取交易对
+    精度规则，已阻止下单”），口径与持仓 / 盈亏读取失败的保守策略一致。
+- Gate 口径限制：张数（整数、上下限）与乘数换算沿用既有 `contract_spec` /
+  `gate_size_from_qty`；规格含可靠 `min_notional` 字段时在交易所层补名义价值校验；价格
+  tick 与最小名义字段在离线环境无法核对，未编造规则。
+- 测试（离线 example.invalid）：新增 12 个单测——
+  exchange 9：Binance/Gate 单号字符与长度（36 / 32 + `t-` 前缀、非法字符、超长、缺前缀）；
+  精度校验对齐通过、价格不对齐、数量不对齐、低于 minQty、低于 minNotional、超 maxQty；
+  `exchangeInfo` 嵌套 filters 与字符串数字解析。web 3：生成单号符合两家规则；幂等窗口内
+  命中、超 120 秒过期清理；失败请求不入表。
+  全工作区 **174 通过、0 失败**（broker 36、core 11、data 5、decision 20、engine 12、
+  exchange 75、web 15；基线 162，本轮 +12）；`cargo fmt --all -- --check` 干净；
+  `cargo build --offline -p set-cli` 通过；`terminal.html` 内联脚本 `node --check` 通过。
+- 本轮未做：真实联网核对交易所单号字符集与长度；幂等不跨重启持久化（重启后表清空）；
+  价格滑点保护（限价单未做偏离最新价的拦截）；本地 client id 与交易所侧订单号的对账；
+  Gate 价格 tick 与最小名义字段联网核对。
+- 接口字段 / 口径不确定点（离线无法核对，需真实账户联网确认）：Binance
+  `newClientOrderId` 官方允许字符集是否超出字母数字 / `-` `_`；exchangeInfo MIN_NOTIONAL
+  字段实际名（`notional` vs `minNotional`）；Gate `text` 前缀与长度规则、合约规格中价格
+  精度（如 `order_price_round`）与 `min_notional` 的实际字段名 / 计价单位。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

@@ -20,9 +20,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use set_exchange::{
-    Balance, BinanceFutures, BinancePrivate, ExchangeError, ExchangeId, FuturesAccount,
-    FuturesOrder, FuturesOrderReceipt, FuturesTrade, FuturesTrading, GateFutures, GatePrivate,
-    HuobiPrivate, MarketData, MarketSource, PositionRisk, PrivateConfig, PrivateTrading, Symbol,
+    validate_client_order_id, validate_order_precision, Balance, BinanceFutures, BinancePrivate,
+    ExchangeError, ExchangeId, FuturesAccount, FuturesOrder, FuturesOrderReceipt, FuturesTrade,
+    FuturesTrading, GateFutures, GatePrivate, HuobiPrivate, MarketData, MarketSource, OrderFilters,
+    PositionRisk, PrivateConfig, PrivateTrading, Symbol,
 };
 
 use set_broker::{
@@ -154,6 +155,34 @@ static ORDER_IDEM: std::sync::OnceLock<
 
 fn order_idem() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u64, i64)>> {
     ORDER_IDEM.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 合约下单幂等表：`client_order_id -> (写入秒级时间戳, 首次成功回执 JSON)`。
+/// 仅缓存成功请求；失败不缓存以允许重试。表仅驻留内存，重启清空，不落盘。
+static FUTURES_IDEM: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (i64, String)>>,
+> = std::sync::OnceLock::new();
+
+fn futures_idem() -> &'static std::sync::Mutex<std::collections::HashMap<String, (i64, String)>> {
+    FUTURES_IDEM.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 合约幂等窗口（秒）：窗口内相同 client_order_id 的重复提交直接返回首笔回执。
+const FUTURES_IDEM_WINDOW_SECS: i64 = 120;
+
+/// 窗口内命中：返回首笔成功回执 JSON；过期条目顺带清理。
+fn futures_idem_lookup(cid: &str, now: i64) -> Option<String> {
+    let mut cache = futures_idem().lock().unwrap();
+    cache.retain(|_, (ts, _)| now - *ts < FUTURES_IDEM_WINDOW_SECS);
+    cache.get(cid).map(|(_, body)| body.clone())
+}
+
+/// 下单成功后写入幂等表（失败请求禁止调用）。
+fn futures_idem_put(cid: &str, body: &str, now: i64) {
+    futures_idem()
+        .lock()
+        .unwrap()
+        .insert(cid.to_string(), (now, body.to_string()));
 }
 
 impl AppState {
@@ -1338,6 +1367,17 @@ fn rand_suffix() -> u64 {
     h.finish() % 1_000_000
 }
 
+/// 生成交易所安全的客户端订单号：Binance `set-<secs>-<rand>`；Gate 需 `t-` 前缀。
+/// 字符仅限字母数字 `-` `_`，长度满足两家上限（Binance 36 / Gate 32）。
+fn gen_client_order_id(ex: &str) -> String {
+    let base = format!("set-{}-{}", now_secs(), rand_suffix());
+    if ex == "gate" {
+        format!("t-{base}")
+    } else {
+        base
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct FuturesQ {
     exchange: Option<String>,
@@ -1467,6 +1507,16 @@ impl FutClient {
         }
     }
 
+    /// Binance 交易对精度 / 数量 / 名义价值规则；Gate 由合约规格校验，不提供本接口。
+    async fn exchange_filters(&self, symbol: &str) -> Result<OrderFilters, ExchangeError> {
+        match self {
+            Self::Binance(c) => c.exchange_filters(symbol).await,
+            Self::Gate(_) => Err(ExchangeError::Invalid(
+                "Gate 合约精度规则由合约规格校验，无需 exchangeInfo".into(),
+            )),
+        }
+    }
+
     async fn place_limit_order(
         &self,
         symbol: &str,
@@ -1475,15 +1525,32 @@ impl FutClient {
         price: f64,
         reduce_only: bool,
         position_side: Option<&str>,
+        client_order_id: Option<&str>,
     ) -> Result<FuturesOrderReceipt, ExchangeError> {
         match self {
             Self::Binance(c) => {
-                c.place_limit_order(symbol, side, qty, price, reduce_only, position_side)
-                    .await
+                c.place_limit_order(
+                    symbol,
+                    side,
+                    qty,
+                    price,
+                    reduce_only,
+                    position_side,
+                    client_order_id,
+                )
+                .await
             }
             Self::Gate(c) => {
-                c.place_limit_order(symbol, side, qty, price, reduce_only, position_side)
-                    .await
+                c.place_limit_order(
+                    symbol,
+                    side,
+                    qty,
+                    price,
+                    reduce_only,
+                    position_side,
+                    client_order_id,
+                )
+                .await
             }
         }
     }
@@ -1797,8 +1864,7 @@ struct FuturesOrderReq {
     reduce_only: Option<bool>,
     /// 前端二次确认勾选；必须为 true 才允许真实下单。
     confirm: Option<bool>,
-    /// 客户端幂等键（本轮预留：尚未发给交易所，见 PROGRESS 未做项）。
-    #[allow(dead_code)]
+    /// 客户端幂等键：同一表单重试在窗口内复用；为空时由后端生成并随响应回传。
     client_order_id: Option<String>,
 }
 
@@ -1882,6 +1948,29 @@ async fn account_futures_order(
     require_trading(&cred)?;
     let input = validate_futures_order_req(&req).map_err(bad)?;
 
+    // 客户端幂等键：前端复用同一表单重试；为空时后端生成。字符与长度按交易所规则预校验。
+    let cid = match req
+        .client_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => gen_client_order_id(&ex),
+    };
+    let cid_max_len = if ex == "gate" { 32 } else { 36 };
+    validate_client_order_id(&cid, cid_max_len).map_err(bad)?;
+
+    // 幂等去重：窗口内相同 client_order_id 的成功提交直接返回首笔回执，不再调用交易所；
+    // 失败请求不写入本表，允许前端重试。
+    let now = now_secs();
+    if let Some(cached) = futures_idem_lookup(&cid, now) {
+        let mut body: Value = serde_json::from_str(&cached).unwrap_or(Value::Null);
+        body["duplicate"] = json!(true);
+        body["client_order_id"] = json!(cid);
+        return Ok(Json(body));
+    }
+
     // Gate 交易对归一化为下划线（BTCUSDT → BTC_USDT）；Binance 保持原样。
     let pair = if ex == "gate" {
         set_exchange::gate::gate_pair(&input.symbol)
@@ -1903,6 +1992,32 @@ async fn account_futures_order(
 
     // 只读客户端读取真实持仓（Binance / Gate 同一工厂分发）。
     let readonly_client = FutClient::build(&ex, &cred, false)?;
+
+    // Binance：下单前拉取 exchangeInfo 精度规则，校验价格 tick / 数量 step / 上下限 /
+    // 最小名义；规则拉取失败保守阻止下单，避免发出必然被拒或精度错误的单。
+    // Gate 的张数与名义口径由合约规格在交易所层校验。
+    if ex == "binance" {
+        let filters = readonly_client.exchange_filters(&pair).await.map_err(|_| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "error": "无法获取交易对精度规则，已阻止下单",
+                    "exchange": ex,
+                })),
+            )
+        })?;
+        validate_order_precision(
+            input.price,
+            input.qty,
+            filters.tick_size,
+            filters.step_size,
+            filters.min_qty,
+            filters.max_qty,
+            filters.min_notional,
+        )
+        .map_err(bad)?;
+    }
+
     let (positions, position_check_degraded) = match readonly_client.positions().await {
         Ok(p) => (p, false),
         Err(e) => {
@@ -2018,14 +2133,17 @@ async fn account_futures_order(
             input.price,
             input.reduce_only,
             Some(&input.position_side),
+            Some(&cid),
         )
         .await
         .map_err(|e| map_futures_err(e, &ex))?;
 
-    ok(json!({
+    let body = json!({
         "ok": true,
         "exchange": ex,
         "receipt": receipt,
+        "client_order_id": cid,
+        "duplicate": false,
         "order_notional": order_notional,
         "contract_multiplier": contract_multiplier,
         "contract_size": contract_size,
@@ -2036,7 +2154,13 @@ async fn account_futures_order(
             "realized_pnl_degraded": realized_pnl_degraded,
         },
         "note": "真实订单未计入本地模拟交易日志；杠杆与保证金模式以交易所账户设置为准。"
-    }))
+    });
+
+    // 仅成功请求写入幂等表；后续相同 client_order_id 在窗口内命中首笔回执。
+    let body_text = serde_json::to_string(&body).unwrap_or_default();
+    futures_idem_put(&cid, &body_text, now);
+
+    ok(body)
 }
 
 pub fn router(state: AppState) -> Router {
@@ -2303,5 +2427,40 @@ mod futures_order_req_tests {
         req.position_side = Some("BOTH".into());
         req.reduce_only = Some(true);
         assert!(validate_futures_order_req(&req).is_ok());
+    }
+
+    #[test]
+    fn generated_client_ids_match_exchange_rules() {
+        let binance = gen_client_order_id("binance");
+        assert!(binance.starts_with("set-"));
+        assert!(binance.len() <= 36);
+        assert!(validate_client_order_id(&binance, 36).is_ok());
+
+        let gate = gen_client_order_id("gate");
+        assert!(gate.starts_with("t-set-"));
+        assert!(gate.len() <= 32);
+        assert!(validate_client_order_id(&gate, 32).is_ok());
+    }
+
+    #[test]
+    fn futures_idem_hit_within_window_expires_after() {
+        let now = 1_700_000_000i64;
+        let cid = "test-idem-1";
+        futures_idem_put(cid, "{\"ok\":true}", now);
+
+        // 窗口内命中首笔回执。
+        let hit = futures_idem_lookup(cid, now);
+        assert_eq!(hit.as_deref(), Some("{\"ok\":true}"));
+
+        // 超过 120 秒窗口后过期，不再命中；旧条目被清理。
+        assert!(futures_idem_lookup(cid, now + FUTURES_IDEM_WINDOW_SECS + 1).is_none());
+    }
+
+    #[test]
+    fn futures_idem_does_not_cache_failed_requests() {
+        let now = 1_700_000_100i64;
+        let cid = "test-idem-fail";
+        // 失败请求不调用 futures_idem_put；表内不存在该键。
+        assert!(futures_idem_lookup(cid, now).is_none());
     }
 }

@@ -60,6 +60,94 @@ fn f64_value(v: Option<&Value>) -> Option<f64> {
     }
 }
 
+/// 校验客户端订单号（幂等键）字符与长度：仅字母、数字、`-`、`_`；长度 ≤ `max_len`。
+///
+/// Binance `newClientOrderId` 上限 36；Gate `text` 上限 32（另需 `t-` 前缀，由 Gate 实现追加校验）。
+pub fn validate_client_order_id(id: &str, max_len: usize) -> Result<(), String> {
+    if id.is_empty() {
+        return Err("客户端订单号不能为空".into());
+    }
+    if id.len() > max_len {
+        return Err(format!("客户端订单号长度不能超过 {max_len} 个字符"));
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("客户端订单号仅允许字母、数字、-、_".into());
+    }
+    Ok(())
+}
+
+/// 交易对精度 / 数量 / 名义价值规则（来自 Binance `exchangeInfo` 的 filters）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OrderFilters {
+    /// 价格最小变动（tickSize）；0 表示接口未返回。
+    pub tick_size: f64,
+    /// 数量最小步长（stepSize）；0 表示接口未返回。
+    pub step_size: f64,
+    /// 最小下单数量（minQty）。
+    pub min_qty: f64,
+    /// 最大下单数量（maxQty）；0 表示无上限。
+    pub max_qty: f64,
+    /// 最小名义价值（minNotional / notional）；0 表示接口未返回。
+    pub min_notional: f64,
+}
+
+/// 交易对精度规则内存缓存：`symbol -> (写入秒级时间戳, OrderFilters)`，TTL 10 分钟。
+static FILTER_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (i64, OrderFilters)>>,
+> = std::sync::OnceLock::new();
+
+fn filter_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (i64, OrderFilters)>> {
+    FILTER_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 下单前纯精度 / 数量 / 名义价值校验；不满足返回中文错误（带交易所规则数值），不静默取整。
+///
+/// 价格须为 `tick_size` 整数倍、数量须为 `step_size` 整数倍（容差 1e-9）；数量落在
+/// `[min_qty, max_qty]`；`qty * price ≥ min_notional`。规则字段为 0 时跳过对应校验。
+pub fn validate_order_precision(
+    price: f64,
+    qty: f64,
+    tick_size: f64,
+    step_size: f64,
+    min_qty: f64,
+    max_qty: f64,
+    min_notional: f64,
+) -> Result<(), String> {
+    if tick_size > 0.0 {
+        let rem = price / tick_size;
+        if (rem - rem.round()).abs() > 1e-9 {
+            return Err(format!(
+                "价格 {price} 不是最小价格变动 tickSize {tick_size} 的整数倍"
+            ));
+        }
+    }
+    if step_size > 0.0 {
+        let rem = qty / step_size;
+        if (rem - rem.round()).abs() > 1e-9 {
+            return Err(format!(
+                "数量 {qty} 不是最小数量步长 stepSize {step_size} 的整数倍"
+            ));
+        }
+    }
+    if qty < min_qty - 1e-12 {
+        return Err(format!("数量 {qty} 低于最小下单量 minQty {min_qty}"));
+    }
+    if max_qty > 0.0 && qty > max_qty + 1e-12 {
+        return Err(format!("数量 {qty} 超过最大下单量 maxQty {max_qty}"));
+    }
+    let notional = qty * price;
+    if min_notional > 0.0 && notional < min_notional - 1e-12 {
+        return Err(format!(
+            "订单名义价值 {notional:.2} 低于最小名义价值 minNotional {min_notional}"
+        ));
+    }
+    Ok(())
+}
+
 /// 币安合约 REST 默认域名（公开行情与私有签名同域）。
 pub const DEFAULT_BASE: &str = "https://fapi.binance.com";
 
@@ -366,7 +454,8 @@ pub trait FuturesTrading {
     async fn cancel_futures_order(&self, symbol: &str, order_id: &str)
         -> Result<(), ExchangeError>;
     /// 限价下单（统一入口）。`position_side` 仅 Binance 双向持仓使用；Gate 单向持仓忽略。
-    /// 需开启交易开关；风控与二次确认由 Web 层在调用前完成。
+    /// `client_order_id` 为客户端幂等键（Binance `newClientOrderId` / Gate `text`）；
+    /// `None` 时由交易所生成。需开启交易开关；风控与二次确认由 Web 层在调用前完成。
     async fn place_limit_order(
         &self,
         symbol: &str,
@@ -375,6 +464,7 @@ pub trait FuturesTrading {
         price: f64,
         reduce_only: bool,
         position_side: Option<&str>,
+        client_order_id: Option<&str>,
     ) -> Result<FuturesOrderReceipt, ExchangeError>;
     /// 查询合约账户当日（UTC 日界）已实现盈亏（报价币种，通常 USDT）。
     /// 只读接口：交易开关关闭也可调用；失败由上层风控决定阻止或降级。
@@ -405,6 +495,78 @@ impl BinanceFutures {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
+    }
+
+    const FILTER_TTL_SECS: i64 = 600;
+
+    /// 公共行情 GET（无需签名）；用于 `exchangeInfo` 精度规则拉取。
+    async fn public_get(&self, path: &str) -> Result<Value, ExchangeError> {
+        let url = format!("{}{}", self.cfg.base_url.trim_end_matches('/'), path);
+        let resp = self.http.get(&url).send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if status.is_success() {
+            Ok(serde_json::from_str(&text)?)
+        } else {
+            Err(map_api_error(status.as_u16(), &text))
+        }
+    }
+
+    /// 解析 `exchangeInfo` 中指定 symbol 的 PRICE_FILTER / LOT_SIZE / MIN_NOTIONAL。
+    fn parse_filters(symbol: &str, value: &Value) -> Result<OrderFilters, ExchangeError> {
+        let symbols = value
+            .get("symbols")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| ExchangeError::Invalid("exchangeInfo 响应缺少 symbols 数组".into()))?;
+        let sym = symbols
+            .iter()
+            .find(|s| s.get("symbol").and_then(|v| v.as_str()) == Some(symbol))
+            .ok_or_else(|| {
+                ExchangeError::Invalid(format!("exchangeInfo 未返回交易对 {symbol} 的规则"))
+            })?;
+        let mut filters = OrderFilters::default();
+        if let Some(arr) = sym.get("filters").and_then(|v| v.as_array()) {
+            for f in arr {
+                let ft = f.get("filterType").and_then(|v| v.as_str()).unwrap_or("");
+                match ft {
+                    "PRICE_FILTER" => {
+                        filters.tick_size = f64_value(f.get("tickSize")).unwrap_or(0.0);
+                    }
+                    "LOT_SIZE" => {
+                        filters.step_size = f64_value(f.get("stepSize")).unwrap_or(0.0);
+                        filters.min_qty = f64_value(f.get("minQty")).unwrap_or(0.0);
+                        filters.max_qty = f64_value(f.get("maxQty")).unwrap_or(0.0);
+                    }
+                    "MIN_NOTIONAL" => {
+                        filters.min_notional = f64_value(f.get("notional"))
+                            .or_else(|| f64_value(f.get("minNotional")))
+                            .unwrap_or(0.0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(filters)
+    }
+
+    /// 查询交易对精度 / 数量 / 名义价值规则（带 10 分钟内存缓存；缓存过期可重试拉取）。
+    pub async fn exchange_filters(&self, symbol: &str) -> Result<OrderFilters, ExchangeError> {
+        let now = Self::now_ms() as i64 / 1000;
+        {
+            let cache = filter_cache().lock().unwrap();
+            if let Some((ts, filters)) = cache.get(symbol) {
+                if now - ts < Self::FILTER_TTL_SECS {
+                    return Ok(filters.clone());
+                }
+            }
+        }
+        let value = self.public_get("/fapi/v1/exchangeInfo").await?;
+        let filters = Self::parse_filters(symbol, &value)?;
+        filter_cache()
+            .lock()
+            .unwrap()
+            .insert(symbol.to_string(), (now, filters.clone()));
+        Ok(filters)
     }
 
     /// 历史记录条数：缺省 100，下限 1，上限 1000（Binance `allOrders`/`userTrades` 口径）。
@@ -526,7 +688,8 @@ impl BinanceFutures {
     /// 预留：下限价合约单。本轮不被 Web 路由调用，仅完成参数构造与校验。
     ///
     /// `position_side` ∈ `BOTH`（单向持仓）/`LONG`/`SHORT`（双向持仓）；
-    /// `reduce_only` 标记是否为平仓单。真实提交仍需 `allow_trading = true`。
+    /// `reduce_only` 标记是否为平仓单；`client_order_id` 为可选幂等键（`newClientOrderId`）。
+    /// 真实提交仍需 `allow_trading = true`。
     pub async fn place_futures_order(
         &self,
         symbol: &str,
@@ -535,6 +698,7 @@ impl BinanceFutures {
         qty: f64,
         price: f64,
         reduce_only: bool,
+        client_order_id: Option<&str>,
     ) -> Result<FuturesOrderReceipt, ExchangeError> {
         if !self.cfg.allow_trading {
             return Err(ExchangeError::Invalid(
@@ -542,10 +706,17 @@ impl BinanceFutures {
             ));
         }
         Self::validate_order(side, position_side, qty, price, reduce_only)?;
+        let cid = match client_order_id {
+            Some(id) => {
+                validate_client_order_id(id, 36).map_err(ExchangeError::Invalid)?;
+                Some(id.to_string())
+            }
+            None => None,
+        };
 
         let side = side.to_uppercase();
         let position_side = position_side.to_uppercase();
-        let params = vec![
+        let mut params = vec![
             ("symbol".to_string(), symbol.to_string()),
             ("side".to_string(), side.clone()),
             ("positionSide".to_string(), position_side.clone()),
@@ -558,6 +729,9 @@ impl BinanceFutures {
                 if reduce_only { "true" } else { "false" }.to_string(),
             ),
         ];
+        if let Some(id) = &cid {
+            params.push(("newClientOrderId".to_string(), id.clone()));
+        }
         let value = self
             .signed_request(reqwest::Method::POST, "/fapi/v1/order", params)
             .await?;
@@ -796,9 +970,10 @@ impl FuturesTrading for BinanceFutures {
         price: f64,
         reduce_only: bool,
         position_side: Option<&str>,
+        client_order_id: Option<&str>,
     ) -> Result<FuturesOrderReceipt, ExchangeError> {
         let ps = position_side.unwrap_or("BOTH");
-        self.place_futures_order(symbol, side, ps, qty, price, reduce_only)
+        self.place_futures_order(symbol, side, ps, qty, price, reduce_only, client_order_id)
             .await
     }
 
@@ -1185,7 +1360,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ExchangeError::Invalid(_)));
         let err = rt
-            .block_on(c.place_futures_order("BTCUSDT", "BUY", "LONG", 0.1, 60000.0, false))
+            .block_on(c.place_futures_order("BTCUSDT", "BUY", "LONG", 0.1, 60000.0, false, None))
             .unwrap_err();
         assert!(matches!(err, ExchangeError::Invalid(_)));
     }
@@ -1360,5 +1535,84 @@ mod tests {
             .block_on(c.realized_pnl_today(1_700_000_000_000))
             .unwrap_err();
         assert!(!matches!(err, ExchangeError::Invalid(_)));
+    }
+
+    #[test]
+    fn client_order_id_validation_rules() {
+        // 合法字符与长度（Binance 上限 36）。
+        assert!(validate_client_order_id("set-1700000000000-a1b2", 36).is_ok());
+        assert!(validate_client_order_id("abcDEF_0-9", 36).is_ok());
+        // 超长。
+        assert!(validate_client_order_id("a".repeat(37).as_str(), 36).is_err());
+        // 非法字符。
+        assert!(validate_client_order_id("bad id!", 36).is_err());
+        assert!(validate_client_order_id("x@y", 36).is_err());
+        // 空。
+        assert!(validate_client_order_id("", 36).is_err());
+    }
+
+    #[test]
+    fn precision_validation_accepts_aligned_order() {
+        assert!(
+            validate_order_precision(60_000.0, 0.1, 0.01, 0.001, 0.001, 1_000.0, 100.0).is_ok()
+        );
+    }
+
+    #[test]
+    fn precision_rejects_bad_price_tick() {
+        let err = validate_order_precision(60_000.001, 0.1, 0.01, 0.001, 0.001, 1_000.0, 100.0)
+            .unwrap_err();
+        assert!(err.contains("tickSize"));
+    }
+
+    #[test]
+    fn precision_rejects_bad_qty_step() {
+        let err = validate_order_precision(60_000.0, 0.1005, 0.01, 0.001, 0.001, 1_000.0, 100.0)
+            .unwrap_err();
+        assert!(err.contains("stepSize"));
+    }
+
+    #[test]
+    fn precision_rejects_below_min_qty() {
+        let err = validate_order_precision(60_000.0, 0.0005, 0.01, 0.0001, 0.001, 1_000.0, 100.0)
+            .unwrap_err();
+        assert!(err.contains("minQty"));
+    }
+
+    #[test]
+    fn precision_rejects_below_min_notional() {
+        let err = validate_order_precision(6_000.0, 0.001, 0.01, 0.001, 0.001, 1_000.0, 100.0)
+            .unwrap_err();
+        assert!(err.contains("minNotional"));
+    }
+
+    #[test]
+    fn precision_rejects_over_max_qty() {
+        let err = validate_order_precision(60_000.0, 2_000.0, 0.01, 0.001, 0.001, 1_000.0, 100.0)
+            .unwrap_err();
+        assert!(err.contains("maxQty"));
+    }
+
+    #[test]
+    fn exchange_info_parses_filters_string_numbers() {
+        let raw = r#"{
+            "symbols": [{
+                "symbol": "BTCUSDT",
+                "filters": [
+                    {"filterType":"PRICE_FILTER","tickSize":"0.01","minPrice":"100","maxPrice":"1000000"},
+                    {"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"1000"},
+                    {"filterType":"MIN_NOTIONAL","notional":"100"}
+                ]
+            }]
+        }"#;
+        let v: Value = serde_json::from_str(raw).unwrap();
+        let f = BinanceFutures::parse_filters("BTCUSDT", &v).unwrap();
+        assert_eq!(f.tick_size, 0.01);
+        assert_eq!(f.step_size, 0.001);
+        assert_eq!(f.min_qty, 0.001);
+        assert_eq!(f.max_qty, 1_000.0);
+        assert_eq!(f.min_notional, 100.0);
+        // 缺失 symbol 返回错误，不静默给空规则。
+        assert!(BinanceFutures::parse_filters("ETHUSDT", &v).is_err());
     }
 }

@@ -18,8 +18,8 @@ use crate::private::PrivateConfig;
 use crate::types::ExchangeError;
 
 use super::futures::{
-    sum_realized_pnl, utc_day_start_ms, FuturesAccount, FuturesOrder, FuturesOrderReceipt,
-    FuturesTrade, FuturesTrading, PositionRisk,
+    sum_realized_pnl, utc_day_start_ms, validate_client_order_id, FuturesAccount, FuturesOrder,
+    FuturesOrderReceipt, FuturesTrade, FuturesTrading, PositionRisk,
 };
 
 pub const DEFAULT_BASE: &str = "https://api.gateio.ws/api/v4";
@@ -41,6 +41,9 @@ pub struct GateContractSpec {
     /// 最大杠杆（可选，接口未返回时为 None）。
     #[serde(default)]
     pub leverage_max: Option<f64>,
+    /// 最小名义价值（可选；接口未返回时为 None，不做名义校验）。
+    #[serde(default)]
+    pub min_notional: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +85,10 @@ impl GateFutures {
             order_size_min: f64_of(value.get("order_size_min")),
             order_size_max: f64_of(value.get("order_size_max")),
             leverage_max: match value.get("leverage_max") {
+                Some(v) if !v.is_null() => Some(f64_of(Some(v))),
+                _ => None,
+            },
+            min_notional: match value.get("min_notional") {
                 Some(v) if !v.is_null() => Some(f64_of(Some(v))),
                 _ => None,
             },
@@ -198,15 +205,36 @@ pub fn gate_size_from_qty(qty: f64, multiplier: f64, min: f64, max: f64) -> Resu
 }
 
 /// 构造 Gate 限价单 JSON body。`size` 已带符号：BUY/做多为正，SELL/做空为负。
-/// Gate 单向持仓，不发送 positionSide；双向持仓模式下的下单本轮不支持。
-pub fn gate_order_body(contract: &str, size: i64, price: f64, reduce_only: bool) -> Value {
-    json!({
+/// Gate 单向持仓，不发送 positionSide；`client_order_id` 映射为 Gate `text`（需 `t-` 前缀）。
+pub fn gate_order_body(
+    contract: &str,
+    size: i64,
+    price: f64,
+    reduce_only: bool,
+    client_order_id: Option<&str>,
+) -> Value {
+    let mut body = json!({
         "contract": contract,
         "size": size,
         "price": format!("{price}"),
         "tif": "gtc",
         "reduce_only": reduce_only,
-    })
+    });
+    if let Some(id) = client_order_id {
+        body["text"] = Value::String(id.to_string());
+    }
+    body
+}
+
+/// Gate 客户端订单号校验：字符同通用规则（字母数字 -_），长度 ≤ 32，且需 `t-` 前缀。
+fn validate_gate_client_order_id(id: &str) -> Result<(), ExchangeError> {
+    validate_client_order_id(id, 32).map_err(ExchangeError::Invalid)?;
+    if !id.starts_with("t-") {
+        return Err(ExchangeError::Invalid(
+            "Gate 客户端订单号（text）需以 t- 开头".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// 解析 `/futures/usdt/account_book` 返回的 realised_pnl 条目为 `(time_ms, change)`。
@@ -448,6 +476,7 @@ impl FuturesTrading for GateFutures {
         price: f64,
         reduce_only: bool,
         _position_side: Option<&str>,
+        client_order_id: Option<&str>,
     ) -> Result<FuturesOrderReceipt, ExchangeError> {
         if !self.cfg.allow_trading {
             return Err(ExchangeError::Invalid(
@@ -464,6 +493,13 @@ impl FuturesTrading for GateFutures {
         if !(qty > 0.0) {
             return Err(ExchangeError::Invalid("数量必须大于 0".into()));
         }
+        let cid = match client_order_id {
+            Some(id) => {
+                validate_gate_client_order_id(id)?;
+                Some(id.to_string())
+            }
+            None => None,
+        };
         // 先取合约规格；取不到规格（网络/解析失败）则阻止下单，不猜测乘数。
         let spec = self.contract_spec(symbol).await?;
         let size = gate_size_from_qty(
@@ -473,8 +509,17 @@ impl FuturesTrading for GateFutures {
             spec.order_size_max,
         )
         .map_err(ExchangeError::Invalid)?;
+        // 规格含最小名义价值时补充名义校验；字段缺失则跳过，不编造规则。
+        if let Some(min_notional) = spec.min_notional {
+            let notional = qty * price;
+            if min_notional > 0.0 && notional < min_notional - 1e-12 {
+                return Err(ExchangeError::Invalid(format!(
+                    "订单名义价值 {notional:.2} 低于最小名义价值 {min_notional}"
+                )));
+            }
+        }
         let signed_size = if side == "BUY" { size } else { -size };
-        let body = gate_order_body(symbol, signed_size, price, reduce_only);
+        let body = gate_order_body(symbol, signed_size, price, reduce_only, cid.as_deref());
         let value = self
             .signed(
                 reqwest::Method::POST,
@@ -734,16 +779,18 @@ mod tests {
 
     #[test]
     fn gate_order_body_signed_size_and_price_string() {
-        let buy = gate_order_body("BTC_USDT", 50, 60000.0, false);
+        let buy = gate_order_body("BTC_USDT", 50, 60000.0, false, None);
         assert_eq!(buy["size"], json!(50));
         assert_eq!(buy["contract"], json!("BTC_USDT"));
         assert_eq!(buy["price"], json!("60000"));
         assert_eq!(buy["tif"], json!("gtc"));
         assert_eq!(buy["reduce_only"], json!(false));
+        assert!(buy.get("text").is_none());
 
-        let sell = gate_order_body("BTC_USDT", -50, 60000.0, true);
+        let sell = gate_order_body("BTC_USDT", -50, 60000.0, true, Some("t-set-1"));
         assert_eq!(sell["size"], json!(-50));
         assert_eq!(sell["reduce_only"], json!(true));
+        assert_eq!(sell["text"], json!("t-set-1"));
     }
 
     #[test]
@@ -754,7 +801,7 @@ mod tests {
             .build()
             .unwrap();
         let err = rt
-            .block_on(c.place_limit_order("BTC_USDT", "BUY", 0.5, 60000.0, false, None))
+            .block_on(c.place_limit_order("BTC_USDT", "BUY", 0.5, 60000.0, false, None, None))
             .unwrap_err();
         assert!(matches!(err, ExchangeError::Invalid(_)));
     }
@@ -796,5 +843,25 @@ mod tests {
             .block_on(c.realized_pnl_today(1_700_000_000_000))
             .unwrap_err();
         assert!(!matches!(err, ExchangeError::Invalid(_)));
+    }
+
+    #[test]
+    fn gate_client_order_id_requires_t_prefix_and_rules() {
+        assert!(validate_gate_client_order_id("t-set-1").is_ok());
+        // 缺 t- 前缀。
+        assert!(matches!(
+            validate_gate_client_order_id("set-1"),
+            Err(ExchangeError::Invalid(_))
+        ));
+        // 非法字符。
+        assert!(matches!(
+            validate_gate_client_order_id("t-bad id!"),
+            Err(ExchangeError::Invalid(_))
+        ));
+        // 超长（t- + 31 字符 = 33 > 32）。
+        assert!(matches!(
+            validate_gate_client_order_id(&format!("t-{}", "a".repeat(31))),
+            Err(ExchangeError::Invalid(_))
+        ));
     }
 }
