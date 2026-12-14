@@ -749,6 +749,54 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   `reduce_only` 字段组合要求；历史订单 `left` 与成交数量、`fill_price` 在不同订单类型下的
   存在性。
 
+### 合约当日已实现盈亏接入日亏风控（Binance income / Gate account_book）（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 背景：`RiskManager::approve` 在 `account.realized_pnl_today <= -max_daily_loss` 时返回
+  `DailyLossExceeded`；此前合约下单 handler 把 `realized_pnl_today` 写死为 0，合约日亏限额
+  不生效。本轮把交易所合约口径的当日已实现盈亏接入下单前风控。
+- Exchange 层（`set-exchange/src/futures.rs`、`gate_futures.rs`）：
+  - `FuturesTrading` trait 新增只读方法 `realized_pnl_today(now_ms: u64) -> Result<f64,
+    ExchangeError>`；交易开关关闭也可调用（不经过 `allow_trading` 闸门）。
+  - 纯函数 `utc_day_start_ms(now_ms)`：`now_ms - now_ms % 86_400_000`，与本地 journal 的
+    UTC 日界（`now_secs.rem_euclid(86_400)`）口径一致，仅单位换成毫秒。
+  - 纯函数 `sum_realized_pnl(entries: &[(u64, f64)], start_ms, end_ms)`：只累加时间落在
+    `[start_ms, end_ms)` 区间内的盈亏；区间外、时间缺失为 0 的条目不计入。
+  - Binance：`GET /fapi/v1/income?incomeType=REALIZED_PNL&startTime=<ms>&endTime=<ms>`；
+    条目 `time`(ms) 与 `income`（字符串数字）；解析后按当日窗口累加。查询参数已过滤
+    REALIZED_PNL，代码内再防御性跳过 `COMMISSION` / `FUNDING_FEE` 等其它类型，手续费与
+    资金费不计入已实现盈亏。
+  - Gate：`GET /futures/usdt/account_book?type=realised_pnl&from=<sec>&to=<sec>`；Gate 时间
+    为秒，统一换算成毫秒后走同一 `sum_realized_pnl`；`change` / `time` 缺失或非法时返回
+    明确 `ExchangeError::Invalid`，不静默记 0 伪装成功。
+- Web 风控接入（`set-web/src/lib.rs` `account_futures_order`）：
+  - 先从 `st.risk` 读取 `is_enabled()`、`max_position_notional`、`max_daily_loss` 并释放锁，
+    再发网络请求，避免持锁等待 IO；随后再次加锁调用 `approve`。
+  - 只读客户端调用 `realized_pnl_today(now_ms)`（`now_secs()*1000`）：成功填入真实值；
+    风控开启且 `max_daily_loss > 0` 时读取失败 → 502 中文错误“无法读取当日已实现盈亏以校验
+    日亏限额，已阻止下单”，带 `realized_pnl_degraded: true`；日亏限额关闭则降级为 0 并打
+    降级标记。风控错误映射保持现状（`DailyLossExceeded` → 403“当日已实现亏损达到上限，禁止
+    新开仓”）；风控拦截响应与下单成功响应的 `risk` 块均带 `realized_pnl_today` 与
+    `realized_pnl_degraded`。
+  - `GET /api/account/futures` 聚合响应 best-effort 附带 `realized_pnl_today`（失败为 `null`
+    且 `realized_pnl_degraded: true`）；本轮选择在概览接口也读取一次，便于前端展示当日盈亏，
+    代价是每次刷新合约面板多一次签名只读请求。
+- 前端 `terminal.html`：账户网格新增“今日已实现盈亏（合约）”一行，正绿负红、失败显示 `—`；
+  降级时有 tooltip 说明口径降级。
+- 测试（离线 example.invalid）：新增 7 个 exchange 单测——`utc_day_start_ms` 跨日边界；
+  `sum_realized_pnl` 区间过滤 / 空数组 / 负盈亏；Binance income 字符串 income + time 反序列化
+  并求和；Gate account_book `change` 字符串 + 秒级 time 反序列化并求和；Gate 缺 `change`
+  返回错误；两个客户端 `allow_trading=false` 时盈亏查询仍走到网络层（不被交易开关拦截）。全
+  工作区 **162 通过、0 失败**（broker 36、core 11、data 5、decision 20、engine 12、
+  exchange 66、web 12）；`cargo fmt --all -- --check` 干净；`cargo build --offline -p set-cli`
+  通过；`terminal.html` 内联脚本 `node --check` 通过。
+- 口径限制（本轮未做）：合约下单的日亏限额只计交易所合约已实现盈亏，**不与现货本地 journal
+  盈亏合并**；资金费、手续费未从已实现盈亏中拆分展示；未做跨交易所盈亏合并；income /
+  account_book 未分页（当日窗口通常条目有限，历史区间分页留待后续）。
+- 接口字段 / 口径不确定点（离线无法核对，需真实账户联网确认）：Binance `income` 条目在
+  `REALIZED_PNL` 之外是否还会返回需过滤的类型；Gate `account_book` 的 `type` 取值集合、
+  `change` 符号口径（正 = 盈利 / 负 = 亏损）、`time` 单位是否始终为秒；两接口当日窗口边界
+  （含/不含结束时刻）与分页字段；逐仓 / 全仓账户下盈亏是否跨条目汇总。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

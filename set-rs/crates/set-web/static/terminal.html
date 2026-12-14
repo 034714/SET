@@ -1061,9 +1061,10 @@ function renderFutures(d){
     ['挂单初始保证金', acc.total_open_order_initial_margin],
     ['最大可转出', acc.max_withdraw_amount],
   ];
-  $('futAccount').innerHTML=accRows.map(([k,v])=>
+  const pnlRow = `<div class="kv" style="align-items:center" title="${d.realized_pnl_degraded ? '当日已实现盈亏读取失败，日亏限额口径降级为 0' : '交易所合约当日已实现盈亏（UTC 日界，不含现货本地 journal）'}"><span class="k">今日已实现盈亏（合约）</span><span class="v">${pnlSpan(d.realized_pnl_today)}</span></div>`;
+  $('futAccount').innerHTML = accRows.map(([k,v])=>
     `<div class="kv" style="align-items:center"><span class="k">${k}</span><span class="v">${pnlSpan(v)}</span></div>`
-  ).join('');
+  ).join('') + pnlRow;
 
   const pos=(d.positions||[]).filter(p=>Math.abs(Number(p.position_amt)||0)>1e-12);
   const roeSpan=(p)=>{

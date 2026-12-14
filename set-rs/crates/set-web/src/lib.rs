@@ -1487,6 +1487,13 @@ impl FutClient {
             }
         }
     }
+
+    async fn realized_pnl_today(&self, now_ms: u64) -> Result<f64, ExchangeError> {
+        match self {
+            Self::Binance(c) => c.realized_pnl_today(now_ms).await,
+            Self::Gate(c) => c.realized_pnl_today(now_ms).await,
+        }
+    }
 }
 
 /// 凭据闸门：未配置 → 409。
@@ -1552,6 +1559,12 @@ async fn account_futures(State(st): State<AppState>, Query(q): Query<FuturesQ>) 
         .open_orders()
         .await
         .map_err(|e| map_futures_err(e, &ex))?;
+    // 当日已实现盈亏：best-effort 只读查询；失败返回 null 并打降级标记，不阻断账户概览。
+    let now_ms = now_secs() as u64 * 1000;
+    let (realized_pnl_today, pnl_degraded) = match client.realized_pnl_today(now_ms).await {
+        Ok(p) => (Some(p), false),
+        Err(_) => (None, true),
+    };
     ok(json!({
         "exchange": ex,
         "read_only": true,
@@ -1559,6 +1572,8 @@ async fn account_futures(State(st): State<AppState>, Query(q): Query<FuturesQ>) 
         "account": account,
         "positions": positions,
         "open_orders": open_orders,
+        "realized_pnl_today": realized_pnl_today,
+        "realized_pnl_degraded": pnl_degraded,
     }))
 }
 
@@ -1876,6 +1891,16 @@ async fn account_futures_order(
 
     let order_notional = input.qty * input.price;
 
+    // 先读取风控配置，释放锁后再发网络请求，避免持锁等待 IO。
+    let (risk_enabled, max_position_notional, daily_limit) = {
+        let rm = st.risk.lock().unwrap();
+        (
+            rm.is_enabled(),
+            rm.limits().max_position_notional,
+            rm.limits().max_daily_loss,
+        )
+    };
+
     // 只读客户端读取真实持仓（Binance / Gate 同一工厂分发）。
     let readonly_client = FutClient::build(&ex, &cred, false)?;
     let (positions, position_check_degraded) = match readonly_client.positions().await {
@@ -1883,8 +1908,7 @@ async fn account_futures_order(
         Err(e) => {
             // 风控开启且配置了持仓限额时，读不到持仓就保守阻止下单；风控关闭持仓限额
             // 时降级为持仓名义按 0 处理并打标记，避免静默放过持仓限额口径。
-            let rm = st.risk.lock().unwrap();
-            if rm.is_enabled() && rm.limits().max_position_notional > 0.0 {
+            if risk_enabled && max_position_notional > 0.0 {
                 return Err((
                     StatusCode::BAD_GATEWAY,
                     Json(json!({
@@ -1894,7 +1918,6 @@ async fn account_futures_order(
                     })),
                 ));
             }
-            drop(rm);
             let _ = e;
             (Vec::new(), true)
         }
@@ -1904,11 +1927,32 @@ async fn account_futures_order(
         .map(|p| p.position_amt.abs() * p.mark_price)
         .sum();
 
-    // 当日已实现盈亏本轮无成交历史接口，先填 0（见 PROGRESS 限制说明）。
+    // 当日已实现盈亏（交易所合约口径，UTC 日界）。风控开启且配置了日亏限额时，
+    // 读取失败保守阻止下单；限额关闭则降级为 0 并打标记，不静默掩盖口径。
+    let now_ms = now_secs() as u64 * 1000;
+    let (realized_pnl_today, realized_pnl_degraded) =
+        match readonly_client.realized_pnl_today(now_ms).await {
+            Ok(p) => (p, false),
+            Err(e) => {
+                if risk_enabled && daily_limit > 0.0 {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({
+                            "error": "无法读取当日已实现盈亏以校验日亏限额，已阻止下单",
+                            "realized_pnl_degraded": true,
+                            "exchange": ex,
+                        })),
+                    ));
+                }
+                let _ = e;
+                (0.0, true)
+            }
+        };
+
     let account = Account {
         cash: 0.0,
         equity: 0.0,
-        realized_pnl_today: 0.0,
+        realized_pnl_today,
         position_notional,
     };
     if let Err(e) = st.risk.lock().unwrap().approve(order_notional, &account) {
@@ -1937,6 +1981,7 @@ async fn account_futures_order(
                 "risk_error": format!("{e:?}"),
                 "order_notional": order_notional,
                 "position_notional": position_notional,
+                "realized_pnl_today": realized_pnl_today,
             })),
         ));
     }
@@ -1986,8 +2031,9 @@ async fn account_futures_order(
         "contract_size": contract_size,
         "risk": {
             "position_notional": position_notional,
-            "realized_pnl_today": 0.0,
+            "realized_pnl_today": realized_pnl_today,
             "position_check_degraded": position_check_degraded,
+            "realized_pnl_degraded": realized_pnl_degraded,
         },
         "note": "真实订单未计入本地模拟交易日志；杠杆与保证金模式以交易所账户设置为准。"
     }))

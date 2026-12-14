@@ -33,6 +33,33 @@ pub(crate) fn de_id_to_string(v: &Value) -> String {
     de::id_value_to_string(v)
 }
 
+/// UTC 当日 00:00 的毫秒时间戳：`now_ms - now_ms % 86_400_000`。
+///
+/// 与本地 journal 的 UTC 日界（`now_secs.rem_euclid(86_400)`）口径一致，只是单位换成毫秒。
+pub fn utc_day_start_ms(now_ms: u64) -> u64 {
+    now_ms - now_ms % 86_400_000
+}
+
+/// 累加时间落在 `[start_ms, end_ms)` 区间内的已实现盈亏；条目为 `(time_ms, pnl)`。
+///
+/// 区间左闭右开；区间外、时间缺失为 0 的条目不会被计入。
+pub fn sum_realized_pnl(entries: &[(u64, f64)], start_ms: u64, end_ms: u64) -> f64 {
+    entries
+        .iter()
+        .filter(|(t, _)| *t >= start_ms && *t < end_ms)
+        .map(|(_, p)| p)
+        .sum()
+}
+
+/// 宽松解析 JSON 值为 f64；缺失 / 非法返回 `None`（与 `de::f64_loose` 口径一致，但面向 `Value`）。
+fn f64_value(v: Option<&Value>) -> Option<f64> {
+    match v {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 /// 币安合约 REST 默认域名（公开行情与私有签名同域）。
 pub const DEFAULT_BASE: &str = "https://fapi.binance.com";
 
@@ -349,6 +376,9 @@ pub trait FuturesTrading {
         reduce_only: bool,
         position_side: Option<&str>,
     ) -> Result<FuturesOrderReceipt, ExchangeError>;
+    /// 查询合约账户当日（UTC 日界）已实现盈亏（报价币种，通常 USDT）。
+    /// 只读接口：交易开关关闭也可调用；失败由上层风控决定阻止或降级。
+    async fn realized_pnl_today(&self, now_ms: u64) -> Result<f64, ExchangeError>;
 }
 
 /// 币安 USD-M 永续合约私有客户端。
@@ -656,6 +686,30 @@ impl BinanceFutures {
             .await?;
         Ok(())
     }
+
+    /// 解析 `/fapi/v1/income` 返回的 REALIZED_PNL 条目为 `(time_ms, income)`。
+    ///
+    /// 查询参数已按 `incomeType=REALIZED_PNL` 过滤；此处再防御性跳过手续费 / 资金费等其它类型。
+    fn parse_income(arr: &[Value]) -> Result<Vec<(u64, f64)>, ExchangeError> {
+        let mut entries = Vec::with_capacity(arr.len());
+        for item in arr {
+            if let Some(typ) = item.get("incomeType").and_then(|v| v.as_str()) {
+                if typ != "REALIZED_PNL" {
+                    continue;
+                }
+            }
+            let time = match item.get("time") {
+                Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
+                Some(Value::String(s)) => s.parse().unwrap_or(0),
+                _ => 0,
+            };
+            let income = f64_value(item.get("income")).ok_or_else(|| {
+                ExchangeError::Invalid("Binance income 条目缺少可解析的 income 字段".into())
+            })?;
+            entries.push((time, income));
+        }
+        Ok(entries)
+    }
 }
 
 impl FuturesTrading for BinanceFutures {
@@ -746,6 +800,23 @@ impl FuturesTrading for BinanceFutures {
         let ps = position_side.unwrap_or("BOTH");
         self.place_futures_order(symbol, side, ps, qty, price, reduce_only)
             .await
+    }
+
+    async fn realized_pnl_today(&self, now_ms: u64) -> Result<f64, ExchangeError> {
+        let start_ms = utc_day_start_ms(now_ms);
+        let params = vec![
+            ("incomeType".to_string(), "REALIZED_PNL".to_string()),
+            ("startTime".to_string(), start_ms.to_string()),
+            ("endTime".to_string(), now_ms.to_string()),
+        ];
+        let value = self
+            .signed_request(reqwest::Method::GET, "/fapi/v1/income", params)
+            .await?;
+        let arr = value
+            .as_array()
+            .ok_or_else(|| ExchangeError::Invalid("Binance income 响应不是数组".into()))?;
+        let entries = Self::parse_income(arr)?;
+        Ok(sum_realized_pnl(&entries, start_ms, now_ms))
     }
 }
 
@@ -1237,5 +1308,57 @@ mod tests {
         let trade: FuturesTrade = serde_json::from_str(trade_raw).unwrap();
         assert_eq!(trade.id, "777001");
         assert_eq!(trade.order_id, "123456789");
+    }
+
+    #[test]
+    fn utc_day_start_ms_midnight_boundary() {
+        let day = 86_400_000u64;
+        assert_eq!(utc_day_start_ms(0), 0);
+        assert_eq!(utc_day_start_ms(day), day);
+        assert_eq!(utc_day_start_ms(day - 1), 0);
+        let now = 1_700_000_000_000u64;
+        assert_eq!(utc_day_start_ms(now), now - now % day);
+    }
+
+    #[test]
+    fn sum_realized_pnl_filters_window_and_handles_negative() {
+        let start = 1_700_000_000_000u64;
+        let end = start + 86_400_000;
+        let entries = vec![
+            (start, 10.0),
+            (start + 1_000, -3.5),
+            (start - 1, 99.0), // 区间之前，不计
+            (end, 99.0),       // 区间右端，不计
+            (end - 1, 5.0),
+        ];
+        assert_eq!(sum_realized_pnl(&entries, start, end), 11.5);
+        assert_eq!(sum_realized_pnl(&[], start, end), 0.0);
+    }
+
+    #[test]
+    fn binance_income_deserializes_string_income_and_sums() {
+        let raw = r#"[
+            {"incomeType":"REALIZED_PNL","time":1700000000000,"income":"12.50"},
+            {"incomeType":"REALIZED_PNL","time":1700000001000,"income":"-3.20"},
+            {"incomeType":"COMMISSION","time":1700000002000,"income":"-0.01"}
+        ]"#;
+        let v: Value = serde_json::from_str(raw).unwrap();
+        let entries = BinanceFutures::parse_income(v.as_array().unwrap()).unwrap();
+        assert_eq!(entries.len(), 2);
+        let start = 1_700_000_000_000u64;
+        let end = start + 86_400_000;
+        assert_eq!(sum_realized_pnl(&entries, start, end), 9.30);
+    }
+
+    #[test]
+    fn realized_pnl_readable_when_trading_disabled() {
+        let c = test_client(false);
+        let rt = rt();
+        // 只读盈亏查询不经过交易开关；离线环境应走到网络层（Http/Json 错误），
+        // 而不是被 `Invalid("...未启用...")` 拦截。
+        let err = rt
+            .block_on(c.realized_pnl_today(1_700_000_000_000))
+            .unwrap_err();
+        assert!(!matches!(err, ExchangeError::Invalid(_)));
     }
 }

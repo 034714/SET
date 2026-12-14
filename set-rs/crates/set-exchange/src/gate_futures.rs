@@ -18,7 +18,8 @@ use crate::private::PrivateConfig;
 use crate::types::ExchangeError;
 
 use super::futures::{
-    FuturesAccount, FuturesOrder, FuturesOrderReceipt, FuturesTrade, FuturesTrading, PositionRisk,
+    sum_realized_pnl, utc_day_start_ms, FuturesAccount, FuturesOrder, FuturesOrderReceipt,
+    FuturesTrade, FuturesTrading, PositionRisk,
 };
 
 pub const DEFAULT_BASE: &str = "https://api.gateio.ws/api/v4";
@@ -206,6 +207,52 @@ pub fn gate_order_body(contract: &str, size: i64, price: f64, reduce_only: bool)
         "tif": "gtc",
         "reduce_only": reduce_only,
     })
+}
+
+/// 解析 `/futures/usdt/account_book` 返回的 realised_pnl 条目为 `(time_ms, change)`。
+///
+/// Gate 时间为秒，统一换算成毫秒；`change` / `time` 缺失或非法时返回明确错误，不静默记 0。
+fn parse_account_book(arr: &[Value]) -> Result<Vec<(u64, f64)>, ExchangeError> {
+    let mut entries = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(typ) = item.get("type").and_then(|v| v.as_str()) {
+            if typ != "realised_pnl" {
+                continue;
+            }
+        }
+        let change = match item.get("change") {
+            Some(Value::Number(n)) => n.as_f64().ok_or_else(|| {
+                ExchangeError::Invalid("Gate account_book change 字段无法解析".into())
+            })?,
+            Some(Value::String(s)) => s.trim().parse().map_err(|_| {
+                ExchangeError::Invalid("Gate account_book change 字段无法解析".into())
+            })?,
+            other => {
+                return Err(ExchangeError::Invalid(format!(
+                    "Gate account_book 缺少 change 字段: {other:?}"
+                )))
+            }
+        };
+        let time_ms = match item.get("time") {
+            Some(Value::Number(n)) => {
+                n.as_u64().ok_or_else(|| {
+                    ExchangeError::Invalid("Gate account_book time 字段无法解析".into())
+                })? * 1000
+            }
+            Some(Value::String(s)) => {
+                s.parse::<u64>().map_err(|_| {
+                    ExchangeError::Invalid("Gate account_book time 字段无法解析".into())
+                })? * 1000
+            }
+            other => {
+                return Err(ExchangeError::Invalid(format!(
+                    "Gate account_book 缺少 time 字段: {other:?}"
+                )))
+            }
+        };
+        entries.push((time_ms, change));
+    }
+    Ok(entries)
 }
 
 impl FuturesTrading for GateFutures {
@@ -462,6 +509,26 @@ impl FuturesTrading for GateFutures {
                 .to_string(),
         })
     }
+
+    async fn realized_pnl_today(&self, now_ms: u64) -> Result<f64, ExchangeError> {
+        let start_ms = utc_day_start_ms(now_ms);
+        let from = start_ms / 1000;
+        let to = now_ms / 1000;
+        let query = format!("type=realised_pnl&from={from}&to={to}");
+        let value = self
+            .signed(
+                reqwest::Method::GET,
+                "/futures/usdt/account_book",
+                &query,
+                None,
+            )
+            .await?;
+        let arr = value
+            .as_array()
+            .ok_or_else(|| ExchangeError::Invalid("Gate account_book 响应不是数组".into()))?;
+        let entries = parse_account_book(arr)?;
+        Ok(sum_realized_pnl(&entries, start_ms, now_ms))
+    }
 }
 
 /// Gate 订单（当前挂单 / 历史委托共用）字段归一化。
@@ -690,5 +757,44 @@ mod tests {
             .block_on(c.place_limit_order("BTC_USDT", "BUY", 0.5, 60000.0, false, None))
             .unwrap_err();
         assert!(matches!(err, ExchangeError::Invalid(_)));
+    }
+
+    #[test]
+    fn gate_account_book_deserializes_change_and_seconds_time() {
+        let raw = r#"[
+            {"type":"realised_pnl","time":1700000000,"change":"8.00"},
+            {"type":"realised_pnl","time":1700000001,"change":"-2.50"},
+            {"type":"fee","time":1700000002,"change":"-0.01"}
+        ]"#;
+        let v: Value = serde_json::from_str(raw).unwrap();
+        let entries = parse_account_book(v.as_array().unwrap()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, 1_700_000_000_000);
+        let start = 1_700_000_000_000u64;
+        let end = start + 86_400_000;
+        assert_eq!(sum_realized_pnl(&entries, start, end), 5.50);
+    }
+
+    #[test]
+    fn gate_account_book_missing_change_is_an_error() {
+        let raw = r#"[{"type":"realised_pnl","time":1700000000}]"#;
+        let v: Value = serde_json::from_str(raw).unwrap();
+        assert!(matches!(
+            parse_account_book(v.as_array().unwrap()),
+            Err(ExchangeError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn gate_realized_pnl_readable_when_trading_disabled() {
+        let c = test_client(false);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(c.realized_pnl_today(1_700_000_000_000))
+            .unwrap_err();
+        assert!(!matches!(err, ExchangeError::Invalid(_)));
     }
 }
