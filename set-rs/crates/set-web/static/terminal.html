@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>SET 交易终端</title>
 <script src="/static/vendor/lightweight-charts.js"></script>
+<script src="/static/cond_orders_ui.js"></script>
 <style>
 :root{
   --bg:#0b0f14; --panel:#111821; --panel2:#16202b; --line:#23303c;
@@ -1208,8 +1209,6 @@ async function cancelFuturesOrder(symbol, orderId){
 
 /* ---------- 条件单本地列表 / 状态机 / 对账 ---------- */
 const TRIGGER_KIND_LABEL={stop_market:'止损市价单',take_profit_market:'止盈市价单',stop_limit:'止损限价单',take_profit_limit:'止盈限价单'};
-const TRIGGER_STATUS_STYLE={pending:['var(--txt)','待触发'],triggered:['var(--amber)','已触发'],partially_filled:['var(--amber)','部分成交'],filled:['var(--green)','已成交'],cancel_pending:['var(--amber)','撤单中'],canceled:['var(--muted)','已撤单'],cancel_failed:['var(--red)','撤单失败'],rejected:['var(--red)','已拒绝'],unknown:['var(--red)','状态未知']};
-const TRIGGER_ACTIVE=['pending','triggered','partially_filled','cancel_pending','unknown'];
 
 function renderTriggers(){
   const rows=S.triggers.rows||[];
@@ -1222,15 +1221,25 @@ function renderTriggers(){
     body.innerHTML='<tr><td colspan="13" class="empty">暂无条件单。</td></tr>';
     return;
   }
+  const ui=CondOrdersUI;
   const canTrade=credAllowsTrading();
   body.innerHTML=rows.map(r=>{
-    const st=r.status||'unknown';
-    const [color,label]=TRIGGER_STATUS_STYLE[st]||['var(--txt)',st];
-    const active=TRIGGER_ACTIVE.includes(st);
+    const st=ui.normalizeStatus(r.status);
+    const meta=ui.statusMeta(st);
     const oid=r.exchange_order_id||'';
-    const canCancel=active&&!!oid&&canTrade;
+    const canCancel=ui.cancellable(st)&&!!oid&&canTrade;
     const reason=r.failure_reason||r.last_error||'';
     const sideTag=r.side==='SELL'?'<span class="tag short">卖</span>':'<span class="tag long">买</span>';
+    const pct=ui.fillPercent(r.qty, r.filled_qty);
+    const showBar=(st==='partially_filled'||st==='filled');
+    const fillCell=showBar
+      ? `<div style="display:flex;align-items:center;gap:6px;min-width:96px">
+          <div style="flex:1;height:5px;background:var(--line);border-radius:3px;overflow:hidden">
+            <div style="width:${pct}%;height:100%;background:${meta.color}"></div>
+          </div><span class="mini">${pct}%</span>
+        </div><div class="mini">${fmtNum(r.filled_qty,4)} / ${fmtNum(r.qty,4)}</div>`
+      : fmtNum(r.filled_qty,4);
+    const statusCell=`<span style="color:${meta.color}">${meta.label}</span>${meta.hint?`<div class="mini" style="color:${meta.color}">${esc(meta.hint)}</div>`:''}`;
     return `<tr title="客户端单号 ${esc(r.client_order_id||'—')}">
       <td>${esc(r.symbol)}</td>
       <td>${sideTag}</td>
@@ -1238,15 +1247,15 @@ function renderTriggers(){
       <td>${fmtPrice(r.trigger_price)}</td>
       <td>${r.limit_price!=null?fmtPrice(r.limit_price):'—'}</td>
       <td>${fmtNum(r.qty,4)}</td>
-      <td>${fmtNum(r.filled_qty,4)}</td>
+      <td>${fillCell}</td>
       <td>${r.avg_fill_price!=null?fmtPrice(r.avg_fill_price):'—'}</td>
       <td>${r.fee!=null?fmtNum(r.fee,4):'—'}</td>
       <td>${r.realized_pnl!=null?fmtNum(r.realized_pnl,4):'—'}</td>
-      <td><span style="color:${color}">${label}</span>${st==='unknown'?' <span class="mini">（需到交易所核对）</span>':''}</td>
+      <td>${statusCell}</td>
       <td class="mini" style="max-width:160px">${esc(reason)||'—'}</td>
       <td style="white-space:nowrap">
-        <button class="small" ${canCancel?'':'disabled'} title="${oid?(canTrade?'撤单':'只读：需开启交易开关'):'等待交易所回执单号'}" onclick="cancelTrigger('${esc(r.symbol)}','${esc(oid)}')">撤单</button>
-        <button class="small" disabled title="条件单在线改单本轮未开放；如需调整请撤旧单后重新提交">改单</button>
+        <button class="small" ${canCancel?'':'disabled'} title="${ui.cancelTitle(st, !!oid, canTrade)}" onclick="cancelTrigger('${esc(r.symbol)}','${esc(oid)}')">撤单</button>
+        <button class="small" disabled title="${ui.amendTitle()}">改单</button>
       </td></tr>`;
   }).join('');
 }

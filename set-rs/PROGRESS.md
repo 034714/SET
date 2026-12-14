@@ -1188,6 +1188,19 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - 测试（离线）：开关关闭后 sink 不收到记录；开关设置跨进程重载保持；no-op sink 正常丢弃通知。
   - 全工作区 **252 通过、0 失败**（broker 49、core 11、data 5、decision 20、engine 13、exchange 115、web 39；上一轮 249，本轮 +3：web +3，其余不变）；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace` 计数 62，与基线持平；两个 HTML 内联脚本 `node --check` 通过；`cargo check --offline -p set-desktop --features desktop` 通过。
 
+### 条件单前端进度展示与撤单 / 改单状态门控（2026-12-15，分支 feat/rust-full-rewrite）
+
+- 范围：仅前端纯展示与交互门控，不新增真实下单 / 改单网络行为；后端 `CondStatus` 九态（`pending / triggered / partially_filled / filled / cancel_pending / canceled / cancel_failed / rejected / unknown`，serde snake_case）字段与前端映射逐一对齐。
+- 改动文件：
+  - `crates/set-web/static/cond_orders_ui.js`（新建，UMD 纯函数，无 DOM / 网络依赖）：状态元数据（中文标签 / 颜色 / hint）、`fillProgress` / `fillPercent`（0..1 与 0..100 钳制，数量非正为 0，超填截断 1，负数截断 0）、`cancellable`、`amendable`、`cancelTitle`、`amendTitle`。浏览器挂 `window.CondOrdersUI`，Node 走 `module.exports` 供测试复用。
+  - `crates/set-web/tests/cond_orders_ui.test.js`（新建，`node:test` + `assert/strict`，7 个断言）：部分成交 / 全成 / 零数量进度、超填与负数截断、Unknown hint 必须含「人工」与「不自动推进」、未知字符串回退、撤单门控矩阵、改单恒禁用、撤单 title 优先级（状态不可撤 > 无单号 > 只读 > 可撤）。
+  - `crates/set-web/static/terminal.html`：引入 `cond_orders_ui.js`；`renderTriggers()` 改为 CondOrdersUI 驱动；`partially_filled` / `filled` 行渲染进度条、百分比与 `filled/qty`；`unknown / cancel_failed / rejected` 显示克制红色 / 提示文案；撤单仅 `pending / triggered / partially_filled` 且有交易所单号、开启交易开关时启用；改单按钮保持禁用（后端未开放条件单在线改单），title 提示撤旧单后重新提交，不伪造成功。
+  - `.github/workflows/ci.yml`：`node --check` 覆盖外部 `static/*.js`；ubuntu 步骤新增 `node --test crates/set-web/tests/*.test.js`。
+- 口径与未建模项：
+  - 撤单门控不含 `unknown`（需人工核对，前端不自动推进）、`cancel_pending`（撤单已在途）及各终态；改单后端无 amend 路由，前端不调用任何改单接口。
+  - 条件单在线改单、成交明细 fee / realized_pnl 聚合展示、超时自动撤单 / 补单、真实联网与交易所联调不在本轮范围；状态数值以交易所回报对账为准。
+- 测试（离线）：`node --test crates/set-web/tests/*.test.js` 7 pass / 0 fail；Rust 测试总数保持 **252 通过、0 失败**（本轮未改 Rust 文件）；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace --all-targets` 历史 warning 计数与基线持平，本轮无新增。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

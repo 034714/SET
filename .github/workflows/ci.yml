@@ -46,8 +46,14 @@ jobs:
                   p = pathlib.Path("/tmp") / f"{f.name}.{i}.js"
                   p.write_text(s, encoding="utf-8")
                   failures += subprocess.run(["node", "--check", str(p)]).returncode
+          for f in sorted(pathlib.Path("crates/set-web/static").glob("*.js")):
+              failures += subprocess.run(["node", "--check", str(f)]).returncode
           sys.exit(failures)
           PY
+      - name: Run frontend unit tests
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: set-rs
+        run: node --test crates/set-web/tests/*.test.js
 
   clippy:
     name: Clippy (advisory)
