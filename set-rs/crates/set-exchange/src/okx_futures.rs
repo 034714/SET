@@ -1,11 +1,11 @@
-//! OKX v5 USDT 永续合约（SWAP）接入：账户 / 持仓 / 当前挂单 / 历史委托 / 历史成交 / 撤单。
+//! OKX v5 USDT 永续合约（SWAP）接入：账户 / 持仓 / 挂单 / 历史委托 / 历史成交 / 撤单 / 限价下单。
 //!
-//! # 本轮范围（只读 + 撤单）
+//! # 本轮范围
 //!
-//! - 实现 [`FuturesTrading`] 的账户、持仓、挂单、历史委托、历史成交与撤单；
-//! - **不实现**限价/市价下单、杠杆、保证金模式、持仓模式切换；`place_limit_order` 返回
-//!   [`ExchangeError::Unsupported`]，避免误接真实下单；
-//! - 默认 `allow_trading = false`：撤单同样需要显式交易开关 + Web 层风控与二次确认。
+//! - 实现 [`FuturesTrading`] 的账户、持仓、挂单、历史委托、历史成交、撤单与限价下单；
+//! - **不实现**市价 / 条件单、杠杆、保证金模式、持仓模式切换；tdMode 沿用账户既有设置，
+//!   无法判断时返回错误，不猜测或自动切换；
+//! - 默认 `allow_trading = false`：下单 / 撤单同样需要显式交易开关 + Web 层风控与二次确认。
 //!
 //! # 签名口径（v5 私有接口）
 //!
@@ -28,10 +28,32 @@ use crate::private::PrivateConfig;
 use crate::types::ExchangeError;
 
 use super::futures::{
-    FuturesAccount, FuturesOrder, FuturesOrderReceipt, FuturesTrade, FuturesTrading, PositionRisk,
+    utc_day_start_ms, validate_order_precision, FuturesAccount, FuturesOrder, FuturesOrderReceipt,
+    FuturesTrade, FuturesTrading, OrderFilters, PositionRisk,
 };
 
 pub const DEFAULT_BASE: &str = "https://www.okx.com";
+
+/// OKX SWAP 合约规格（`GET /api/v5/public/instruments`）。字段宽松解析，缺失默认 0 / None。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OkxContractSpec {
+    /// 合约 instId（如 `BTC-USDT-SWAP`）。
+    pub inst_id: String,
+    /// 每张面值（标的币数量，`ctVal`）。
+    pub ct_val: f64,
+    /// 面值币种（`ctValCcy`）。
+    pub ct_val_ccy: String,
+    /// 最小下单张数（`minSz`）。
+    pub min_sz: f64,
+    /// 张数步长（`lotSz`）。
+    pub lot_sz: f64,
+    /// 价格步长（`tickSz`）。
+    pub tick_sz: f64,
+    /// 最大下单张数（`maxSz`）；0 表示接口未返回上限。
+    pub max_sz: f64,
+    /// 最小名义价值；`None` 表示接口未提供，不做名义校验（离线无法核对字段是否存在）。
+    pub min_notional: Option<f64>,
+}
 
 /// 前端扁平符号（`BTCUSDT` / `btcusdt`）→ OKX 基础交易对（`BTC-USDT`）。
 ///
@@ -60,6 +82,124 @@ pub fn okx_swap_inst_id(flat: &str) -> String {
     } else {
         format!("{base}-SWAP")
     }
+}
+
+/// OKX 客户端订单号（`clOrdId`）校验：仅字母数字，长度 ≤ 32，不能以 `-` 开头。
+/// 与 Binance（允许 `-` `_`、≤36）/ Gate（`t-` 前缀、≤32）规则分开。
+pub fn validate_okx_client_order_id(id: &str) -> Result<(), ExchangeError> {
+    if id.is_empty() {
+        return Err(ExchangeError::Invalid("客户端订单号不能为空".into()));
+    }
+    if id.len() > 32 {
+        return Err(ExchangeError::Invalid(
+            "OKX 客户端订单号长度不能超过 32 个字符".into(),
+        ));
+    }
+    if id.starts_with('-') {
+        return Err(ExchangeError::Invalid(
+            "OKX 客户端订单号不能以 - 开头".into(),
+        ));
+    }
+    if !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(ExchangeError::Invalid(
+            "OKX 客户端订单号仅允许字母与数字".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 标的币数量 `qty` → 下单张数 `sz`：`sz = qty / ctVal`。
+///
+/// 张数必须为 `lotSz` 整数倍（容差 1e-9），且落在 `[minSz, maxSz]` 内；不满足返回中文错误，
+/// 不静默四舍五入。`max_sz` 为 0 表示接口未返回上限。
+pub fn okx_size_from_qty(
+    qty: f64,
+    ct_val: f64,
+    lot_sz: f64,
+    min_sz: f64,
+    max_sz: f64,
+) -> Result<f64, String> {
+    if !(ct_val > 0.0) {
+        return Err("合约面值 ctVal 非法（≤ 0），无法换算张数".into());
+    }
+    if !(qty > 0.0) {
+        return Err("数量必须大于 0".into());
+    }
+    let raw = qty / ct_val;
+    let size = if lot_sz > 0.0 {
+        let rem = raw / lot_sz;
+        if (rem - rem.round()).abs() > 1e-9 {
+            return Err(format!(
+                "换算张数 {raw} 不是张数步长 lotSz {lot_sz} 的整数倍"
+            ));
+        }
+        rem.round() * lot_sz
+    } else {
+        raw
+    };
+    if size < min_sz - 1e-12 {
+        return Err(format!("张数 {size} 低于最小下单量 minSz {min_sz}"));
+    }
+    if max_sz > 0.0 && size > max_sz + 1e-12 {
+        return Err(format!("张数 {size} 超过最大下单量 maxSz {max_sz}"));
+    }
+    Ok(size)
+}
+
+/// 规格条目 → 归一化合约规格；宽松字符串数值解析。
+fn parse_spec(item: &Value, inst: &str) -> OkxContractSpec {
+    OkxContractSpec {
+        inst_id: {
+            let s = str_of(item.get("instId"));
+            if s.is_empty() {
+                inst.to_string()
+            } else {
+                s
+            }
+        },
+        ct_val: f64_of(item.get("ctVal")),
+        ct_val_ccy: str_of(item.get("ctValCcy")),
+        min_sz: f64_of(item.get("minSz")),
+        lot_sz: f64_of(item.get("lotSz")),
+        tick_sz: f64_of(item.get("tickSz")),
+        max_sz: f64_of(item.get("maxSz")),
+        min_notional: match item.get("minNotional").or(item.get("minNominal")) {
+            Some(v) if !v.is_null() => Some(f64_of(Some(v))),
+            _ => None,
+        },
+    }
+}
+
+/// 构造 OKX 限价单 JSON body。`side` 已归一为 `buy` / `sell`；`position_side` 为
+/// `LONG` / `SHORT` 时映射 `posSide`，`BOTH`（净模式）不传该字段。
+pub fn okx_order_body(
+    inst: &str,
+    td_mode: &str,
+    side: &str,
+    size: f64,
+    price: f64,
+    reduce_only: bool,
+    position_side: Option<&str>,
+    client_order_id: Option<&str>,
+) -> Value {
+    let mut body = json!({
+        "instId": inst,
+        "tdMode": td_mode,
+        "side": side,
+        "ordType": "limit",
+        "px": format!("{price}"),
+        "sz": format!("{size}"),
+        "reduceOnly": reduce_only,
+    });
+    match position_side {
+        Some("LONG") => body["posSide"] = json!("long"),
+        Some("SHORT") => body["posSide"] = json!("short"),
+        _ => {}
+    }
+    if let Some(cid) = client_order_id {
+        body["clOrdId"] = json!(cid);
+    }
+    body
 }
 
 /// 宽松解析字符串数字 / 数字；缺失或非法返回 0.0。
@@ -150,6 +290,54 @@ impl OkxFutures {
 
     pub fn config(&self) -> &PrivateConfig {
         &self.cfg
+    }
+
+    /// 拉取 SWAP 合约规格（公共接口）；规格拉取失败由上层保守阻止下单，不猜测乘数 / 步长。
+    pub async fn contract_spec(&self, symbol: &str) -> Result<OkxContractSpec, ExchangeError> {
+        let inst = okx_swap_inst_id(symbol);
+        let query = format!("instType=SWAP&instId={inst}");
+        let value = self
+            .signed(
+                reqwest::Method::GET,
+                "/api/v5/public/instruments",
+                &query,
+                None,
+            )
+            .await?;
+        let arr = Self::data_array(&value)?;
+        let item = arr
+            .first()
+            .ok_or_else(|| ExchangeError::Invalid(format!("OKX 未返回合约规格 {inst}")))?;
+        Ok(parse_spec(item, &inst))
+    }
+
+    /// 规格 → 通用精度规则（价格 tick / 张数步长 / 上下限 / 最小名义）。
+    pub async fn order_filters(&self, symbol: &str) -> Result<OrderFilters, ExchangeError> {
+        let spec = self.contract_spec(symbol).await?;
+        Ok(OrderFilters {
+            tick_size: spec.tick_sz,
+            step_size: spec.lot_sz,
+            min_qty: spec.min_sz,
+            max_qty: spec.max_sz,
+            min_notional: spec.min_notional.unwrap_or(0.0),
+        })
+    }
+
+    /// 解析当前保证金模式（tdMode）：沿用既有持仓的 `mgnMode`；无持仓条目时不猜测、
+    /// 不自动切换，返回中文错误要求用户先在交易所账户确认逐仓 / 全仓设置。
+    async fn resolve_td_mode(&self, inst: &str) -> Result<String, ExchangeError> {
+        let positions = self.positions().await?;
+        let mgn = positions
+            .iter()
+            .find(|p| p.symbol == inst)
+            .map(|p| p.margin_type.as_str());
+        match mgn {
+            Some("isolated") => Ok("isolated".to_string()),
+            Some("cross") => Ok("cross".to_string()),
+            _ => Err(ExchangeError::Invalid(
+                "无法确定该合约的保证金模式（tdMode）：请先在 OKX 账户确认逐仓 / 全仓持仓设置后再下单；本轮不自动猜测或切换模式。".into(),
+            )),
+        }
     }
 
     fn now_ms() -> u64 {
@@ -511,23 +699,155 @@ impl FuturesTrading for OkxFutures {
 
     async fn place_limit_order(
         &self,
-        _symbol: &str,
-        _side: &str,
-        _qty: f64,
-        _price: f64,
-        _reduce_only: bool,
-        _position_side: Option<&str>,
-        _client_order_id: Option<&str>,
+        symbol: &str,
+        side: &str,
+        qty: f64,
+        price: f64,
+        reduce_only: bool,
+        position_side: Option<&str>,
+        client_order_id: Option<&str>,
     ) -> Result<FuturesOrderReceipt, ExchangeError> {
-        Err(ExchangeError::Unsupported(
-            "OKX 合约下单本轮暂未开放（仅支持只读查询与撤单）".into(),
-        ))
+        if !self.cfg.allow_trading {
+            return Err(ExchangeError::Invalid(
+                "真实合约下单未启用：需显式 allow_trading 并通过风控/二次确认".into(),
+            ));
+        }
+        let side = side.trim().to_lowercase();
+        if side != "buy" && side != "sell" {
+            return Err(ExchangeError::Invalid("side 仅支持 BUY/SELL".into()));
+        }
+        if !(price > 0.0) {
+            return Err(ExchangeError::Invalid("限价价格必须大于 0".into()));
+        }
+        if !(qty > 0.0) {
+            return Err(ExchangeError::Invalid("数量必须大于 0".into()));
+        }
+
+        let inst = okx_swap_inst_id(symbol);
+        // 先取合约规格；拉取失败保守阻止下单，不猜测 ctVal / lotSz / tickSz。
+        let spec = self.contract_spec(&inst).await?;
+        let size = okx_size_from_qty(qty, spec.ct_val, spec.lot_sz, spec.min_sz, spec.max_sz)
+            .map_err(ExchangeError::Invalid)?;
+        validate_order_precision(
+            price,
+            size,
+            spec.tick_sz,
+            spec.lot_sz,
+            spec.min_sz,
+            spec.max_sz,
+            spec.min_notional.unwrap_or(0.0),
+        )
+        .map_err(ExchangeError::Invalid)?;
+        let td_mode = self.resolve_td_mode(&inst).await?;
+        if let Some(cid) = client_order_id {
+            validate_okx_client_order_id(cid)?;
+        }
+        let pos_side = match position_side {
+            Some("LONG") => Some("long"),
+            Some("SHORT") => Some("short"),
+            _ => None,
+        };
+        let body = okx_order_body(
+            &inst,
+            &td_mode,
+            &side,
+            size,
+            price,
+            reduce_only,
+            position_side,
+            client_order_id,
+        );
+        let value = self
+            .signed(
+                reqwest::Method::POST,
+                "/api/v5/trade/order",
+                "",
+                Some(body.to_string()),
+            )
+            .await?;
+        let arr = Self::data_array(&value)?;
+        let item = arr
+            .first()
+            .ok_or_else(|| ExchangeError::Invalid("OKX 下单响应 data 为空".into()))?;
+        let s_code = item.get("sCode").and_then(|v| v.as_str()).unwrap_or("0");
+        if s_code != "0" {
+            let s_msg = item
+                .get("sMsg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("OKX 下单失败")
+                .to_string();
+            return Err(map_order_error(s_code, &s_msg));
+        }
+        let coins_qty = size * spec.ct_val;
+        Ok(parse_order_receipt(item, &side, pos_side, price, coins_qty))
     }
 
-    async fn realized_pnl_today(&self, _now_ms: u64) -> Result<f64, ExchangeError> {
-        Err(ExchangeError::Unsupported(
-            "OKX 当日已实现盈亏暂未开放".into(),
-        ))
+    async fn realized_pnl_today(&self, now_ms: u64) -> Result<f64, ExchangeError> {
+        let start_ms = utc_day_start_ms(now_ms);
+        let value = self
+            .signed(
+                reqwest::Method::GET,
+                "/api/v5/account/account-bills",
+                "instType=SWAP&limit=100",
+                None,
+            )
+            .await?;
+        let arr = Self::data_array(&value)?;
+        Ok(sum_bills_pnl(arr, start_ms, now_ms))
+    }
+}
+
+/// 汇总 UTC 日界内账单条目的 `pnl`（平仓已实现盈亏口径，字段口径离线未联网核对）。
+fn sum_bills_pnl(arr: &[Value], start_ms: u64, now_ms: u64) -> f64 {
+    arr.iter()
+        .filter(|b| {
+            let t = ms_of(b.get("time"));
+            t >= start_ms && t <= now_ms
+        })
+        .map(|b| f64_of(b.get("pnl")))
+        .sum()
+}
+
+/// 下单响应 `sCode` → 统一错误；非 0 视为失败。认证类码映射 Auth，其余 Api（原样 code/msg）。
+fn map_order_error(s_code: &str, s_msg: &str) -> ExchangeError {
+    match s_code {
+        "50111" | "50113" => ExchangeError::Auth(s_msg.to_string()),
+        _ => ExchangeError::Api {
+            code: s_code.parse().unwrap_or(-1),
+            msg: s_msg.to_string(),
+        },
+    }
+}
+
+/// 成功回执条目 → 统一订单回执（`qty` 为换算回的标的币数量）。
+fn parse_order_receipt(
+    item: &Value,
+    side: &str,
+    position_side: Option<&str>,
+    price: f64,
+    coins_qty: f64,
+) -> FuturesOrderReceipt {
+    let receipt_pos = match position_side {
+        Some("long") => "LONG",
+        Some("short") => "SHORT",
+        _ => "BOTH",
+    };
+    let status = {
+        let s = str_of(item.get("state"));
+        if s.is_empty() {
+            "new".to_string()
+        } else {
+            s
+        }
+    };
+    FuturesOrderReceipt {
+        order_id: str_of(item.get("ordId")),
+        symbol: str_of(item.get("instId")),
+        side: if side == "buy" { "BUY" } else { "SELL" }.to_string(),
+        position_side: receipt_pos.to_string(),
+        price: Some(price),
+        qty: coins_qty,
+        status,
     }
 }
 
@@ -758,7 +1078,170 @@ mod tests {
     }
 
     #[test]
-    fn place_and_realized_pnl_unsupported() {
+    fn contract_spec_parses_fields_loosely() {
+        let raw = r#"{
+            "instId": "BTC-USDT-SWAP",
+            "ctVal": "0.01",
+            "ctValCcy": "BTC",
+            "minSz": "1",
+            "lotSz": "1",
+            "tickSz": "0.1",
+            "maxSz": "1000",
+            "minNotional": "10"
+        }"#;
+        let item: Value = serde_json::from_str(raw).unwrap();
+        let spec = parse_spec(&item, "BTC-USDT-SWAP");
+        assert_eq!(spec.inst_id, "BTC-USDT-SWAP");
+        assert_eq!(spec.ct_val, 0.01);
+        assert_eq!(spec.ct_val_ccy, "BTC");
+        assert_eq!(spec.min_sz, 1.0);
+        assert_eq!(spec.lot_sz, 1.0);
+        assert_eq!(spec.tick_sz, 0.1);
+        assert_eq!(spec.max_sz, 1000.0);
+        assert_eq!(spec.min_notional, Some(10.0));
+
+        let bare: Value = serde_json::from_str("{}").unwrap();
+        let bare_spec = parse_spec(&bare, "ETH-USDT-SWAP");
+        assert_eq!(bare_spec.inst_id, "ETH-USDT-SWAP");
+        assert_eq!(bare_spec.min_notional, None);
+        assert_eq!(bare_spec.ct_val, 0.0);
+    }
+
+    #[test]
+    fn size_from_qty_validates_step_and_bounds() {
+        // ctVal 0.01 BTC/张；lotSz 1 张；minSz 1；maxSz 1000。
+        let ok = okx_size_from_qty(0.1, 0.01, 1.0, 1.0, 1000.0);
+        assert_eq!(ok.unwrap(), 10.0);
+        // 非 lotSz 整数倍：raw 1.5 张 → 拒绝，不四舍五入。
+        assert!(okx_size_from_qty(0.015, 0.01, 1.0, 1.0, 1000.0).is_err());
+        // 低于最小张数。
+        assert!(okx_size_from_qty(0.005, 0.01, 1.0, 1.0, 1000.0).is_err());
+        // 超过最大张数。
+        assert!(okx_size_from_qty(20.0, 0.01, 1.0, 1.0, 1000.0).is_err());
+        // ctVal 非法。
+        assert!(okx_size_from_qty(1.0, 0.0, 1.0, 1.0, 1000.0).is_err());
+    }
+
+    #[test]
+    fn precision_checks_tick_and_lot() {
+        // 价格非 tickSz 整数倍。
+        assert!(validate_order_precision(60000.05, 10.0, 0.1, 1.0, 1.0, 1000.0, 0.0).is_err());
+        // 张数非 lotSz 整数倍。
+        assert!(validate_order_precision(60000.0, 10.5, 0.1, 1.0, 1.0, 1000.0, 0.0).is_err());
+        assert!(validate_order_precision(60000.0, 10.0, 0.1, 1.0, 1.0, 1000.0, 0.0).is_ok());
+    }
+
+    #[test]
+    fn okx_client_order_id_rules() {
+        assert!(validate_okx_client_order_id("SET123abc").is_ok());
+        assert!(validate_okx_client_order_id(&"a".repeat(32)).is_ok());
+        assert!(validate_okx_client_order_id("").is_err());
+        assert!(validate_okx_client_order_id(&"a".repeat(33)).is_err());
+        assert!(validate_okx_client_order_id("-abc123").is_err());
+        assert!(validate_okx_client_order_id("ab_cd").is_err());
+        assert!(validate_okx_client_order_id("ab-cd").is_err());
+    }
+
+    #[test]
+    fn order_body_serialization() {
+        let body = okx_order_body(
+            "BTC-USDT-SWAP",
+            "cross",
+            "buy",
+            10.0,
+            60000.5,
+            false,
+            Some("LONG"),
+            Some("SET123"),
+        );
+        assert_eq!(body["instId"], "BTC-USDT-SWAP");
+        assert_eq!(body["tdMode"], "cross");
+        assert_eq!(body["side"], "buy");
+        assert_eq!(body["ordType"], "limit");
+        assert_eq!(body["px"], "60000.5");
+        assert_eq!(body["sz"], "10");
+        assert_eq!(body["reduceOnly"], false);
+        assert_eq!(body["posSide"], "long");
+        assert_eq!(body["clOrdId"], "SET123");
+
+        let net = okx_order_body(
+            "ETH-USDT-SWAP",
+            "isolated",
+            "sell",
+            4.0,
+            2980.0,
+            true,
+            None,
+            None,
+        );
+        assert!(net.get("posSide").is_none());
+        assert!(net.get("clOrdId").is_none());
+        assert_eq!(net["tdMode"], "isolated");
+        assert_eq!(net["reduceOnly"], true);
+
+        let short = okx_order_body(
+            "ETH-USDT-SWAP",
+            "cross",
+            "sell",
+            4.0,
+            2980.0,
+            false,
+            Some("SHORT"),
+            None,
+        );
+        assert_eq!(short["posSide"], "short");
+    }
+
+    #[test]
+    fn s_code_error_mapping() {
+        match map_order_error("51008", "insufficient balance") {
+            ExchangeError::Api { code, msg } => {
+                assert_eq!(code, 51008);
+                assert_eq!(msg, "insufficient balance");
+            }
+            other => panic!("expected Api, got {other:?}"),
+        }
+        assert!(matches!(
+            map_order_error("50111", "Invalid sign"),
+            ExchangeError::Auth(_)
+        ));
+    }
+
+    #[test]
+    fn receipt_maps_order_fields() {
+        let item: Value =
+            serde_json::from_str(r#"{"ordId": "o-9", "instId": "BTC-USDT-SWAP", "state": "live"}"#)
+                .unwrap();
+        let receipt = parse_order_receipt(&item, "sell", Some("short"), 60000.0, 0.1);
+        assert_eq!(receipt.order_id, "o-9");
+        assert_eq!(receipt.symbol, "BTC-USDT-SWAP");
+        assert_eq!(receipt.side, "SELL");
+        assert_eq!(receipt.position_side, "SHORT");
+        assert_eq!(receipt.price, Some(60000.0));
+        assert_eq!(receipt.qty, 0.1);
+        assert_eq!(receipt.status, "live");
+
+        let bare: Value = serde_json::from_str(r#"{"ordId": "o-10"}"#).unwrap();
+        let bare_receipt = parse_order_receipt(&bare, "buy", None, 1.0, 0.01);
+        assert_eq!(bare_receipt.status, "new");
+        assert_eq!(bare_receipt.position_side, "BOTH");
+    }
+
+    #[test]
+    fn bills_pnl_summed_within_utc_day() {
+        let raw = r#"[
+            {"time": "1700000000000", "pnl": "1.5"},
+            {"time": "1700000000000", "pnl": "-0.5"},
+            {"time": "1000", "pnl": "9.9"}
+        ]"#;
+        let arr: Value = serde_json::from_str(raw).unwrap();
+        let start = 1_700_000_000_000 - 3_600_000;
+        let total = sum_bills_pnl(arr.as_array().unwrap(), start, 1_700_000_000_000);
+        assert_eq!(total, 1.0);
+    }
+
+    #[test]
+    fn trading_disabled_blocks_place_order() {
         let c = test_client(false);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -767,11 +1250,7 @@ mod tests {
         let err = rt
             .block_on(c.place_limit_order("BTCUSDT", "BUY", 1.0, 60000.0, false, None, None))
             .unwrap_err();
-        assert!(matches!(err, ExchangeError::Unsupported(_)));
-        let err = rt
-            .block_on(c.realized_pnl_today(1_700_000_000_000))
-            .unwrap_err();
-        assert!(matches!(err, ExchangeError::Unsupported(_)));
+        assert!(matches!(err, ExchangeError::Invalid(_)));
     }
 
     #[test]

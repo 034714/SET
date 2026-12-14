@@ -36,7 +36,7 @@ pub use gate_futures::{GateContractSpec, GateFutures};
 pub use huobi::{HuobiPrivate, HuobiSpot};
 pub use market::MarketData;
 pub use okx::OkxSpot;
-pub use okx_futures::{okx_inst_id, OkxFutures};
+pub use okx_futures::{okx_inst_id, okx_swap_inst_id, OkxContractSpec, OkxFutures};
 pub use private::{Balance, BinancePrivate, OrderReceipt, PrivateConfig, PrivateTrading};
 pub use source::MarketSource;
 pub use types::{ExchangeError, ExchangeId, Symbol};

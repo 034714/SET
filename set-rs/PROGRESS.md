@@ -910,6 +910,75 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   - 签名时间戳精确格式（毫秒位数、小数分隔、`Z` 后缀）与 OKX 服务端容忍窗口；限流业务
     错误码（当前仅按 HTTP 429 判定）；鉴权错误码完整集合（当前覆盖 50111 / 50113）。
 
+### OKX 合约限价下单与规格 / 张数换算（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 背景：上一轮 OKX 仅只读 / 撤单 / 历史 / 成交，`place_limit_order` 与 `realized_pnl_today`
+  返回 `Unsupported`；本轮补齐 **SWAP 限价单**，口径与 Binance / Gate 同一套保守策略：
+  凭据 → 交易开关 `allow_trading` → 二次确认 `confirm` → 风控（持仓名义 / 当日盈亏 /
+  `risk.approve`）→ 交易所下单；成功回执才写入幂等表，失败请求不入表。
+- 合约规格（`set-exchange/src/okx_futures.rs`，`GET /api/v5/public/instruments?instType=SWAP&instId=<INST>`）：
+  - 解析 `ctVal`（每张面值，标的币数量）、`ctValCcy`、`minSz`（最小张数）、`lotSz`（张数步长）、
+    `tickSz`（价格步长）、`maxSz`（最大张数，缺失记 0 表示无上限）；最小名义字段
+    `minNotional` / `minNominal` 仅在接口返回时解析，缺失记 `None`，不编造默认名义。
+  - 规格拉取失败（网络 / 信封 / data 为空）在下单前保守阻止，不猜测乘数、步长或上下限；
+    本轮未做内存缓存（与 Gate 一致，每次下单前取规格；后续可参照 Binance `FILTER_CACHE`
+    加 10 分钟 TTL）。
+- 张数换算纯函数 `okx_size_from_qty(qty, ct_val, lot_sz, min_sz, max_sz)`：
+  - **口径固定为「用户输入 qty = 标的币数量」，OKX 下单 `sz` = 张数，`sz = qty / ctVal`**；
+    前端文案已注明“标的币数量；OKX 自动换算张数”。若后续确认 OKX 表单应直接输入张数，
+    需调整该换算与标签，不能混用口径。
+  - 张数必须为 `lotSz` 整数倍（容差 1e-9），且落在 `[minSz, maxSz]`；不满足返回中文错误，
+    不静默四舍五入。价格按 `tickSz` 校验、张数按 `lotSz` 校验，复用
+    `futures::validate_order_precision`（此处 `qty` 参数语义为张数）。
+- 下单请求 `POST /api/v5/trade/order`，body 字段：`instId`（`okx_swap_inst_id` 归一）、
+  `tdMode`、`side`（buy / sell）、`ordType:"limit"`、`px`（字符串）、`sz`（字符串）、
+  `reduceOnly`（布尔）、`clOrdId`；`posSide` 仅双向持仓方向时携带。
+  - **tdMode 保守策略（不猜测、不自动切换）**：优先从既有持仓 `positions()` 的 `mgnMode`
+    沿用为 `isolated` / `cross`；当前合约无持仓条目、无法判断账户保证金模式时，返回中文
+    错误，要求用户先在交易所账户确认逐仓 / 全仓设置；本轮不默认填 `cross` 或 `isolated`，
+    也不调用模式切换接口。
+  - **posSide 映射**：`LONG` → `long`、`SHORT` → `short`；`BOTH`（净模式）不传 `posSide`。
+    `reduceOnly` 与双向方向冲突由 Web `validate_futures_order_req` 既有规则拒绝（仅 BOTH
+    允许 reduce-only）。
+  - 客户端单号 `clOrdId` 规则与 Binance / Gate 分开：`validate_okx_client_order_id`
+    要求仅字母数字、长度 ≤ 32、不能以 `-` 开头；Web 生成的 OKX 单号去掉连字符。
+  - 响应解析 `data[0].ordId` / `clOrdId` / `sCode` / `sMsg`；`sCode != "0"` 视为失败，
+    `50111` / `50113` → Auth，其余 → `Api{code, msg}`；成功条目映射 `FuturesOrderReceipt`
+    （order_id、symbol、side、position_side、price、qty=张数×ctVal、status；缺 `state` 记
+    `new`）。
+- 当日已实现盈亏：本轮一并实现 `GET /api/v5/account/account-bills?instType=SWAP&limit=100`，
+  按 UTC 日界过滤 `time`，汇总条目 `pnl`；风控开启且配置日亏限额时读取失败仍保守阻止下单，
+  限额关闭则降级为 0 并打标记（沿用既有 Web 行为）。
+- Web 接线（`set-web/src/lib.rs`）：
+  - `FutClient::Okx` 的 `exchange_filters` 改为拉取合约规格生成 `OrderFilters`；下单前的
+    精度 / 张数 / 上下限校验在交易所客户端层完成（与 Gate 同模式，不走 Binance 通用
+    exchangeInfo 块）。
+  - 下单成功回填 `contract_multiplier = ctVal`；OKX 张数可能为小数，不回填整数
+    `contract_size`。幂等表 `FUTURES_IDEM`、四道闸门、风控与回执展示沿用既有逻辑。
+- 前端（`terminal.html`）：解除上一轮对 OKX 下单表单与标题的隐藏；数量标签注明标的币数量
+  自动换算张数；新增 OKX 换算提示行；持仓方向下拉保留可选，实际模式由后端按账户持仓校验；
+  成功回执展示每张面值 `ctVal`。
+- 测试（离线 `https://example.invalid`，不联网）：exchange 新增 8 个单测——规格字段宽松解析
+  （含裸对象 `min_notional=None`）；qty→张数整除 / 非 lotSz 整数倍 / 低于最小 / 超上限 /
+  ctVal 非法；价格 tick 与张数 lot 精度校验；`clOrdId` 合法 / 空 / 超长 / 前导 `-` / 下划线 /
+  连字符；下单 body 字段名、字符串数值、reduceOnly、posSide long/short/省略、tdMode、cid；
+  `sCode` 51008 → Api、50111 → Auth；回执字段映射（含缺 state → new、净模式 BOTH）；账单
+  pnl 按 UTC 日界汇总；交易开关关闭拦截下单。Web 补 OKX 生成单号规则断言。
+  全工作区 **193 通过、0 失败**（broker 36、core 11、data 5、decision 20、engine 12、
+  exchange 94、web 15；上一轮 185，本轮 +8）；`cargo fmt --all -- --check` 干净；
+  `cargo build --offline -p set-cli` 通过；`terminal.html` 内联脚本 `node --check` 通过。
+- 本轮未做：市价单 / 条件单（止盈止损、跟踪等）；杠杆倍数、逐仓 / 全仓保证金模式、单向 /
+  双向持仓模式切换；规格接口内存缓存；历史 / 成交 / 账单分页拉取；真实账户联网核对字段名
+  与数值口径；统一回执结构体暂未携带 `client_order_id` 回显字段。
+- 接口字段 / 口径不确定点（离线无法核对，需真实账户联网确认）：
+  - `ctVal` 单位（标的币还是报价币）与 `ctValCcy` 口径；`minSz` / `lotSz` / `tickSz` 实际
+    字段名与小数位；是否存在最小名义字段及其计价单位。
+  - `account-bills` 条目类型与 `pnl` 字段：平仓已实现盈亏、资金费用、手续费条目如何区分；
+    当前直接汇总日界内全部 `pnl`，可能混入非平仓条目。
+  - `clOrdId` 官方字符集是否允许 `_`；本轮按任务书限定为字母数字，联网复核。
+  - `tdMode` 可选值（`cross` / `isolated` / `cash`）与账户 / 持仓读取字段；双向持仓下
+    `posSide` 是否必传；`sz` 张数是否允许小数；规格公共接口是否需要签名。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

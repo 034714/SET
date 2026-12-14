@@ -1372,14 +1372,15 @@ fn rand_suffix() -> u64 {
     h.finish() % 1_000_000
 }
 
-/// 生成交易所安全的客户端订单号：Binance `set-<secs>-<rand>`；Gate 需 `t-` 前缀。
-/// 字符仅限字母数字 `-` `_`，长度满足两家上限（Binance 36 / Gate 32）。
+/// 生成交易所安全的客户端订单号：Binance `set-<secs>-<rand>`；Gate 需 `t-` 前缀；
+/// OKX 仅字母数字、长度 ≤ 32，不能以 `-` 开头，因此不带连字符。
 fn gen_client_order_id(ex: &str) -> String {
-    let base = format!("set-{}-{}", now_secs(), rand_suffix());
-    if ex == "gate" {
-        format!("t-{base}")
-    } else {
-        base
+    let secs = now_secs();
+    let rand = rand_suffix();
+    match ex {
+        "gate" => format!("t-set-{secs}-{rand}"),
+        "okx" => format!("set{secs}{rand}"),
+        _ => format!("set-{secs}-{rand}"),
     }
 }
 
@@ -1543,16 +1544,14 @@ impl FutClient {
         }
     }
 
-    /// Binance 交易对精度 / 数量 / 名义价值规则；Gate / OKX 由各自规格或暂不提供。
+    /// 合约精度 / 数量 / 名义价值规则；Binance 走 exchangeInfo，Gate / OKX 由各自合约规格校验。
     async fn exchange_filters(&self, symbol: &str) -> Result<OrderFilters, ExchangeError> {
         match self {
             Self::Binance(c) => c.exchange_filters(symbol).await,
             Self::Gate(_) => Err(ExchangeError::Invalid(
                 "Gate 合约精度规则由合约规格校验，无需 exchangeInfo".into(),
             )),
-            Self::Okx(_) => Err(ExchangeError::Invalid(
-                "OKX 合约精度规则本轮暂未开放".into(),
-            )),
+            Self::Okx(c) => c.order_filters(symbol).await,
         }
     }
 
@@ -2012,8 +2011,13 @@ async fn account_futures_order(
         Some(id) => id.to_string(),
         None => gen_client_order_id(&ex),
     };
-    let cid_max_len = if ex == "gate" { 32 } else { 36 };
-    validate_client_order_id(&cid, cid_max_len).map_err(bad)?;
+    if ex == "okx" {
+        set_exchange::okx_futures::validate_okx_client_order_id(&cid)
+            .map_err(|e| bad(e.to_string()))?;
+    } else {
+        let cid_max_len = if ex == "gate" { 32 } else { 36 };
+        validate_client_order_id(&cid, cid_max_len).map_err(bad)?;
+    }
 
     // 幂等去重：窗口内相同 client_order_id 的成功提交直接返回首笔回执，不再调用交易所；
     // 失败请求不写入本表，允许前端重试。
@@ -2158,6 +2162,7 @@ async fn account_futures_order(
     let trade_client = FutClient::build(&ex, &cred, true)?;
 
     // Gate：下单前取合约规格，回填乘数与实际提交张数，便于前端 / 日志核对。
+    // OKX：回填每张面值 ctVal（标的币/张）；张数可能为小数，不回填整数 contract_size。
     let mut contract_multiplier: Option<f64> = None;
     let mut contract_size: Option<i64> = None;
     if ex == "gate" {
@@ -2176,6 +2181,14 @@ async fn account_futures_order(
                 )
                 .map_err(|msg| bad(msg))?,
             );
+        }
+    } else if ex == "okx" {
+        if let FutClient::Okx(c) = &trade_client {
+            let spec = c
+                .contract_spec(&input.symbol)
+                .await
+                .map_err(|e| map_futures_err(e, &ex))?;
+            contract_multiplier = Some(spec.ct_val);
         }
     }
 
@@ -2494,6 +2507,11 @@ mod futures_order_req_tests {
         assert!(gate.starts_with("t-set-"));
         assert!(gate.len() <= 32);
         assert!(validate_client_order_id(&gate, 32).is_ok());
+
+        let okx = gen_client_order_id("okx");
+        assert!(okx.len() <= 32);
+        assert!(!okx.contains('-'));
+        assert!(set_exchange::okx_futures::validate_okx_client_order_id(&okx).is_ok());
     }
 
     #[test]
