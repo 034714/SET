@@ -81,6 +81,12 @@ pub struct LiveEngine {
     risk_rejections: u64,
     /// 最近一次拦截原因（Debug 形式）。
     last_risk_block: Option<String>,
+    /// 已平仓交易累计净 R（逐根盯市用，避免每根重算日志）。
+    closed_running: f64,
+    /// 是否记录逐根盯市权益（回测开启；实时会话默认关闭以省内存）。
+    record_mtm: bool,
+    /// 逐根盯市权益曲线（每根收盘一个点）。
+    mtm_curve: Vec<set_broker::EquityPoint>,
 }
 
 impl LiveEngine {
@@ -104,7 +110,20 @@ impl LiveEngine {
             risk_gate: None,
             risk_rejections: 0,
             last_risk_block: None,
+            closed_running: 0.0,
+            record_mtm: false,
+            mtm_curve: Vec::new(),
         }
+    }
+
+    /// 开启/关闭逐根盯市权益记录（回测时开启）。
+    pub fn set_mtm_recording(&mut self, on: bool) {
+        self.record_mtm = on;
+    }
+
+    /// 逐根盯市权益曲线。
+    pub fn mtm_curve(&self) -> &[set_broker::EquityPoint] {
+        &self.mtm_curve
     }
 
     /// 注入开仓风控闸门。入参为该笔订单名义价值（qty×entry），
@@ -159,6 +178,12 @@ impl LiveEngine {
             strategy_name: snap.strategy_name,
             ..EngineConfig::default()
         };
+        let closed_running: f64 = snap
+            .journal_records
+            .iter()
+            .filter(|r| r.is_closed())
+            .map(|r| r.net_r.unwrap_or(0.0))
+            .sum();
         let mut engine = Self {
             cfg,
             strategy,
@@ -178,6 +203,10 @@ impl LiveEngine {
             risk_gate: None,
             risk_rejections: 0,
             last_risk_block: None,
+            // 已实现 R 从快照日志还原；盯市曲线不持久化（实时会话默认不记录）。
+            closed_running,
+            record_mtm: false,
+            mtm_curve: Vec::new(),
         };
         engine.strategy.prepare(&engine.bars);
         engine
@@ -380,6 +409,7 @@ impl LiveEngine {
             if let Some(id) = self.open_id {
                 if id == ex.order_id {
                     exited.push(ex.clone());
+                    self.closed_running += ex.net_r;
                     super::close_and_card(
                         &mut self.journal,
                         &mut self.cards,
@@ -407,6 +437,7 @@ impl LiveEngine {
                         if let Some(id) = self.open_id {
                             if id == ex.order_id {
                                 exited.push(ex.clone());
+                                self.closed_running += ex.net_r;
                                 super::close_and_card(
                                     &mut self.journal,
                                     &mut self.cards,
@@ -427,7 +458,33 @@ impl LiveEngine {
             }
         }
 
+        self.record_mtm(self.bars[i].time, self.bars[i].close);
         exited
+    }
+
+    /// 记录一根 K 线收盘时的盯市权益：已实现累计 R + 持仓浮动 R（含估算成本）。
+    fn record_mtm(&mut self, time: i64, close: f64) {
+        if !self.record_mtm {
+            return;
+        }
+        let equity = if self.broker.has_position() {
+            self.closed_running + self.broker.net_r(Some(close)).unwrap_or(0.0)
+        } else {
+            self.closed_running
+        };
+        let point = set_broker::EquityPoint {
+            time,
+            order_id: self.open_id.unwrap_or(0),
+            equity_r: equity,
+        };
+        // 同一根 K 线（如末尾强平）覆盖先前的浮动估值点，避免重复。
+        if let Some(last) = self.mtm_curve.last_mut() {
+            if last.time == time {
+                *last = point;
+                return;
+            }
+        }
+        self.mtm_curve.push(point);
     }
 
     /// 本根收盘后评估信号；若空仓且在预热期之后，返回并暂存待下一根成交的信号。
@@ -455,6 +512,7 @@ impl LiveEngine {
                     if let Some(id) = self.open_id {
                         if id == ex.order_id {
                             exited.push(ex.clone());
+                            self.closed_running += ex.net_r;
                             super::close_and_card(
                                 &mut self.journal,
                                 &mut self.cards,
@@ -469,6 +527,10 @@ impl LiveEngine {
                         }
                     }
                 }
+            }
+            // 末尾强平后补一个已实现口径的盯市点，使曲线终点等于最终净 R。
+            if let Some(last) = self.bars.last() {
+                self.record_mtm(last.time, last.close);
             }
         }
         exited
@@ -544,6 +606,44 @@ mod tests {
             assert_eq!(a.order_id, b.order_id);
             assert!((a.net_r.unwrap_or(0.0) - b.net_r.unwrap_or(0.0)).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn mtm_curve_tracks_equity_and_final_matches() {
+        let bars = synth();
+        let mut live = LiveEngine::new(
+            EngineConfig::default(),
+            Box::new(EmaStrategy::new(9, 21, 14)),
+        );
+        live.set_mtm_recording(true);
+        live.feed(&bars);
+        live.finalize();
+
+        let curve = live.mtm_curve();
+        assert_eq!(curve.len(), bars.len());
+        // 末尾强平后盯市权益等于已实现累计净 R。
+        let final_eq = curve.last().unwrap().equity_r;
+        assert!((final_eq - live.summary().total_net_r).abs() < 1e-9);
+
+        let mut peak = f64::NEG_INFINITY;
+        let mut dd: f64 = 0.0;
+        for p in curve {
+            peak = peak.max(p.equity_r);
+            dd = dd.max(peak - p.equity_r);
+        }
+        assert!(dd >= 0.0);
+    }
+
+    #[test]
+    fn higher_costs_do_not_increase_net_r() {
+        let bars = synth();
+        let zero = BacktestRunner::new(EngineConfig::default()).run(&bars);
+
+        let mut cfg = EngineConfig::default();
+        cfg.costs = set_broker::ExecutionCosts::new(0.0, 10.0, 10.0);
+        let costly = BacktestRunner::new(cfg).run(&bars);
+
+        assert!(costly.total_net_r <= zero.total_net_r + 1e-9);
     }
 
     #[test]

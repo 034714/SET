@@ -481,6 +481,30 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   实时循环依赖公共行情，沙箱无外网，未做真实联网端到端；闸门逻辑由单测覆盖，
   Web 注入与状态字段经编译/JS 校验。
 
+### 回测逐根盯市（MTM）+ 成本参数暴露（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 此前绩效只有「已平仓交易级」R 回撤与权益曲线，持仓浮动盈亏不计入，且滑点/佣金/
+  点差成本在 Web 回测中无法配置（`ExecutionCosts` 默认全 0）。本轮补齐：
+  - `Performance` 新增 `mtm_equity_curve: Vec<EquityPoint>`、`max_drawdown_mtm_r: f64`、
+    `sharpe_annualized: Option<f64>`；`performance()` 初始化为空/0/None。
+  - `LiveEngine` 新增 `closed_running`（每次平仓累加 `ExitRecord.net_r`，覆盖正常止盈止损、
+    超时强平、`finalize` 末尾强平三条路径）与 `record_mtm` 开关；每根收盘用
+    「已实现累计 + 持仓浮动（`broker.net_r(close)`，含估算成本）」记一个点，按 time upsert，
+    末尾强平覆盖当根浮动点；`restore()` 从已平仓日志还原 `closed_running`、默认不记录。
+  - `run()` 开启 MTM 记录并计算逐根回撤与年化夏普：逐根收益样本标准差 × √(年化 K 线数)，
+    周期解析失败或样本不足返回 `None`；新增 `max_drawdown_r`、`sharpe_annualized_r`、
+    `interval_seconds`（支持 m/h/d/w）自由函数。
+  - Web `BacktestReq` 新增 `spread_bps/slippage_bps/commission_bps`（可选，默认 0），
+    构造 `ExecutionCosts` 写入 `EngineConfig.costs`；前端回测表单加三个 bps 输入，
+    结果区分「交易级最大回撤（仅已平仓）」与「逐根盯市最大回撤/年化夏普」，
+    并用内联 SVG 绘制 MTM 权益迷你曲线（含 0 轴）。
+- 口径：MTM 权益 = 累计已平仓净 R（已扣成本）+ 当前持仓按当根收盘价的浮动 R（含估算成本）；
+  夏普基于逐根权益差分（非成交笔），年化系数按 K 线周期换算，仅作参考。
+- 验证：新增 `mtm_curve_tracks_equity_and_final_matches`（曲线末值=最终净 R）、
+  `higher_costs_do_not_increase_net_r`（成本越高净 R 不增）2 个单测；全工作区 **124 通过**。
+  合成 300 根 15m CSV 端到端：300 个盯市点、末值 0.303R 与累计净 R 一致、
+  MTM 回撤 1.559R、年化夏普约 0.95；`node --check` 通过。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

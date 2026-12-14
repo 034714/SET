@@ -158,6 +158,9 @@
         <div style="width:110px"><label>数量</label><input id="btQty" type="number" step="any" value="0.1"></div>
         <div style="width:90px"><label>快 EMA</label><input id="btFast" type="number" value="9"></div>
         <div style="width:90px"><label>慢 EMA</label><input id="btSlow" type="number" value="21"></div>
+        <div style="width:100px"><label>滑点 bps</label><input id="btSlippage" type="number" step="any" value="0"></div>
+        <div style="width:100px"><label>佣金 bps</label><input id="btCommission" type="number" step="any" value="0"></div>
+        <div style="width:100px"><label>点差 bps</label><input id="btSpread" type="number" step="any" value="0"></div>
         <button class="primary" onclick="runBacktest()">运行并写入日志</button>
         <button onclick="aiDecide()">AI 分析当前数据</button>
       </div>
@@ -593,6 +596,25 @@ async function resetRules(){
   await loadRules(); toast('已恢复默认规则');
 }
 
+function mtmSparkline(curve){
+  if(!curve||curve.length<2) return '';
+  const w=560,h=96,pad=8;
+  const vals=curve.map(p=>p.equity_r);
+  let mn=Math.min(...vals), mx=Math.max(...vals);
+  if(mx-mn<1e-9){ mx=mn+1; }
+  const x=i=>pad+(w-2*pad)*i/(curve.length-1);
+  const y=v=>h-pad-(h-2*pad)*(v-mn)/(mx-mn);
+  const pts=curve.map((p,i)=>`${x(i).toFixed(1)},${y(p.equity_r).toFixed(1)}`).join(' ');
+  const zeroY=(mn<0&&mx>0)?y(0):null;
+  return `<div style="margin-top:8px">
+    <svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" preserveAspectRatio="none" style="background:#0e161c;border:1px solid #22303a;border-radius:6px">
+      ${zeroY!=null?`<line x1="${pad}" y1="${zeroY.toFixed(1)}" x2="${w-pad}" y2="${zeroY.toFixed(1)}" stroke="#3a4a55" stroke-dasharray="3 3"/>`:''}
+      <polyline points="${pts}" fill="none" stroke="#4cc2ff" stroke-width="1.5"/>
+    </svg>
+    <div class="hint">逐根盯市权益（R），共 ${curve.length} 个收盘点；虚线为 0 轴。</div>
+  </div>`;
+}
+
 async function runBacktest(){
   const path=$('btPath').value.trim();
   if(!path){ toast('请填写 CSV 路径',true); return; }
@@ -600,18 +622,27 @@ async function runBacktest(){
   try{
     const d=await api('/api/backtest',{method:'POST',body:JSON.stringify({
       path, qty:parseFloat($('btQty').value),
-      fast:parseInt($('btFast').value), slow:parseInt($('btSlow').value)
+      fast:parseInt($('btFast').value), slow:parseInt($('btSlow').value),
+      slippage_bps:parseFloat($('btSlippage').value)||0,
+      commission_bps:parseFloat($('btCommission').value)||0,
+      spread_bps:parseFloat($('btSpread').value)||0
     })});
     const p=d.performance||{};
     const pf=(p.profit_factor==null)?'—':Number(p.profit_factor).toFixed(2);
     const r2=(v)=> (v==null||isNaN(v))?'—':Number(v).toFixed(2);
+    const sharpe=(p.sharpe_annualized==null)?'—':Number(p.sharpe_annualized).toFixed(2);
     $('btResult').innerHTML=`完成：K线 ${d.bars}，信号 ${d.signals}，平仓 ${d.closed}，
       胜率 ${(d.win_rate*100).toFixed(1)}%，累计净 R <b class="${d.total_net_r>=0?'pos':'neg'}">${d.total_net_r.toFixed(2)}</b>。
       <div class="hint" style="margin-top:6px">
         盈利 ${p.wins??0} / 亏损 ${p.losses??0} 笔；平均盈利 ${r2(p.avg_win_r)}R、平均亏损 ${r2(p.avg_loss_r)}R；
-        盈亏比（毛利/毛损）<b>${pf}</b>；最大回撤 <b class="neg">${r2(p.max_drawdown_r)}R</b>
-        （已实现 R 口径，不含持仓浮动盈亏）。
+        盈亏比（毛利/毛损）<b>${pf}</b>；交易级最大回撤 <b class="neg">${r2(p.max_drawdown_r)}R</b>
+        （仅已平仓）。
       </div>
+      <div class="hint" style="margin-top:4px">
+        逐根盯市（含持仓浮动与估算成本）：最大回撤 <b class="neg">${r2(p.max_drawdown_mtm_r)}R</b>；
+        年化夏普 <b>${sharpe}</b>。
+      </div>
+      ${mtmSparkline(p.mtm_equity_curve)}
       已写入交易日志，并自动沉淀 ${d.cards_added||0} 张经验卡（可在「经验卡」页备注/删除）。`;
     toast('回测完成');
     loadTrades();

@@ -9,7 +9,9 @@
 
 use serde::Serialize;
 
-use set_broker::{ExecutionCosts, Performance, RulePolicy, Side, TradeJournal, TradeRecord};
+use set_broker::{
+    EquityPoint, ExecutionCosts, Performance, RulePolicy, Side, TradeJournal, TradeRecord,
+};
 use set_core::model::Bar;
 use set_decision::{CardDecision, CardResult, ExperienceCard};
 
@@ -115,6 +117,55 @@ fn card_from_record(r: &TradeRecord, cycle: &str, strategy: &str) -> ExperienceC
     card
 }
 
+/// 逐根权益曲线的最大回撤（R，非负）。
+fn max_drawdown_r(curve: &[EquityPoint]) -> f64 {
+    let mut peak = f64::NEG_INFINITY;
+    let mut dd: f64 = 0.0;
+    for p in curve {
+        peak = peak.max(p.equity_r);
+        dd = dd.max(peak - p.equity_r);
+    }
+    dd
+}
+
+/// 由逐根权益的差分收益计算年化夏普（样本标准差）。
+/// 周期无法解析或有效样本不足时返回 None。
+fn sharpe_annualized_r(curve: &[EquityPoint], cycle: &str) -> Option<f64> {
+    if curve.len() < 3 {
+        return None;
+    }
+    let rets: Vec<f64> = curve
+        .windows(2)
+        .map(|w| w[1].equity_r - w[0].equity_r)
+        .collect();
+    let n = rets.len() as f64;
+    let mean = rets.iter().sum::<f64>() / n;
+    let var = rets.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    let sd = var.sqrt();
+    if sd <= 0.0 {
+        return None;
+    }
+    let per_bar = mean / sd;
+    let secs = interval_seconds(cycle)?;
+    let bars_per_year = (365.0 * 24.0 * 3600.0) / secs as f64;
+    Some(per_bar * bars_per_year.sqrt())
+}
+
+/// 解析 `1m/5m/15m/1h/4h/1d/1w` 等周期为秒数。
+fn interval_seconds(cycle: &str) -> Option<i64> {
+    let s = cycle.trim().to_ascii_lowercase();
+    let unit = s.chars().last()?;
+    let num: i64 = s[..s.len().checked_sub(1)?].parse().ok()?;
+    let mult = match unit {
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86400,
+        'w' => 604_800,
+        _ => return None,
+    };
+    Some(num * mult)
+}
+
 /// 回测结果。
 #[derive(Debug, Clone, Serialize)]
 pub struct BacktestResult {
@@ -153,12 +204,19 @@ impl BacktestRunner {
         let n = bars.len();
         // 复用状态化增量引擎，保证实时模拟与批量回测逐根口径一致。
         let mut eng = LiveEngine::new(self.cfg.clone(), self.strategy.clone_box());
+        eng.set_mtm_recording(true);
         eng.feed(bars);
         eng.finalize();
 
         let summary = eng.summary();
         let records = eng.records().to_vec();
-        let performance = TradeJournal::from_records(records.clone()).performance();
+        let mut performance = TradeJournal::from_records(records.clone()).performance();
+
+        // 逐根盯市指标：权益曲线含持仓浮动盈亏与估算成本。
+        let mtm = eng.mtm_curve();
+        performance.mtm_equity_curve = mtm.to_vec();
+        performance.max_drawdown_mtm_r = max_drawdown_r(mtm);
+        performance.sharpe_annualized = sharpe_annualized_r(mtm, &self.cfg.cycle);
         BacktestResult {
             bars: n,
             signals: eng.signals_count(),

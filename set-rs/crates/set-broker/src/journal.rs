@@ -124,6 +124,13 @@ pub struct Performance {
     /// 累计 R 权益曲线的最大回撤（非负）。
     pub max_drawdown_r: f64,
     pub equity_curve: Vec<EquityPoint>,
+    /// 逐根盯市（mark-to-market）权益曲线：每根 K 线收盘一个点，
+    /// 含持仓浮动盈亏与估算成本；由回测引擎填充，交易级口径下为空。
+    pub mtm_equity_curve: Vec<EquityPoint>,
+    /// 逐根盯市权益的最大回撤（非负），区别于已实现交易级回撤。
+    pub max_drawdown_mtm_r: f64,
+    /// 逐根盯市权益的年化夏普（按 K 线周期年化）；周期无法解析或样本不足时为 None。
+    pub sharpe_annualized: Option<f64>,
 }
 
 /// 交易日志。
@@ -308,6 +315,10 @@ impl TradeJournal {
             },
             max_drawdown_r,
             equity_curve,
+            // 逐根盯市指标由回测引擎在拿到每根权益后填充。
+            mtm_equity_curve: Vec::new(),
+            max_drawdown_mtm_r: 0.0,
+            sharpe_annualized: None,
         }
     }
 

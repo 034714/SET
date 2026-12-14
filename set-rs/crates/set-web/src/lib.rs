@@ -25,8 +25,8 @@ use set_exchange::{
 };
 
 use set_broker::{
-    AmendError, CloseError, LiveConfirm, OrderKind, RiskError, RiskLimits, RiskManager, RulePolicy,
-    Side, TradeJournal, TradeRecord, TradingMode,
+    AmendError, CloseError, ExecutionCosts, LiveConfirm, OrderKind, RiskError, RiskLimits,
+    RiskManager, RulePolicy, Side, TradeJournal, TradeRecord, TradingMode,
 };
 use set_data::{BarSource, CsvBarSource};
 use set_decision::{
@@ -625,6 +625,10 @@ struct BacktestReq {
     qty: Option<f64>,
     fast: Option<usize>,
     slow: Option<usize>,
+    /// 单边摩擦成本（基点 bps）：点差、滑点、佣金；默认全 0。
+    spread_bps: Option<f64>,
+    slippage_bps: Option<f64>,
+    commission_bps: Option<f64>,
 }
 
 async fn run_backtest(State(st): State<AppState>, Json(req): Json<BacktestReq>) -> ApiResult {
@@ -638,10 +642,16 @@ async fn run_backtest(State(st): State<AppState>, Json(req): Json<BacktestReq>) 
         )));
     }
 
+    let costs = ExecutionCosts::new(
+        req.spread_bps.unwrap_or(0.0),
+        req.slippage_bps.unwrap_or(0.0),
+        req.commission_bps.unwrap_or(0.0),
+    );
     let cfg = EngineConfig {
         qty: req.qty.unwrap_or(0.1),
         fast: req.fast.unwrap_or(9),
         slow: req.slow.unwrap_or(21),
+        costs,
         ..EngineConfig::default()
     };
     let result = BacktestRunner::new(cfg).run(&bars);
