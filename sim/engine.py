@@ -31,7 +31,7 @@ class ZonePlan:
 class BarDecision:
     """逐根决策。action 之一：
     hold（不动）/ place_stop（挂突破单）/ place_limit（挂限价单）/
-    cancel（撤单）/ modify（改止损止盈）/ close（平仓）。
+    cancel（撤单）/ modify（仅延伸未触发的止盈）。
     下单必须给 tp1 和 tp2（tp1 可等于 tp2）；盈亏比由 rules 锁在 [1.0,1.5]。
     """
     action: str
@@ -73,7 +73,7 @@ class Position:
     tp2: float
     half_closed: bool = False   # tp1 是否已平掉一半
     realized_R: float = 0.0     # 已平部分贡献的 R（半仓口径）
-    initial_risk: float = 0.0   # 修改止损不改变 R 的分母
+    initial_risk: float = 0.0   # 入场风险，延伸目标不改变 R 的分母
 
 
 @dataclass
@@ -665,19 +665,38 @@ def _apply_decision(dec: BarDecision, state: EpisodeState):
         state.pending = Order(kind, dec.side, dec.entry, sl, tp1, tp2)
     elif a == "cancel":
         state.pending = None
-    elif a == "modify" and state.position is not None:
-        # 改止损止盈也要过规则（未平半仓时）
+    elif a == "modify":
+        # 不再调用开仓的盈亏比修正，否则延伸 TP1 会连带移动止损。
         p = state.position
-        if not p.half_closed:
-            new_sl = dec.sl or p.sl
-            new_tp1 = dec.tp1 or p.tp1
-            new_tp2 = dec.tp2 or p.tp2
-            try:
-                from . import rules as _r
-                sl, tp1, tp2 = _r.enforce(p.side, p.entry, new_sl, new_tp1, new_tp2)
-                p.sl, p.tp1, p.tp2 = sl, tp1, tp2
-            except rules.RuleError:
-                pass
+        requested = {'tp1': dec.tp1, 'tp2': dec.tp2}
+        notes = []
+        if p and dec.sl and dec.sl != p.sl:
+            notes.append('止损已锁定')
+        # 快照和经验卡只记录实际变更；模型原始请求另存在 trace 中。
+        dec.entry = dec.sl = dec.tp1 = dec.tp2 = 0.0
+        if p is None:
+            dec.reason = '未持仓，不能延伸止盈。' + dec.reason
+            return
+        dec.side = p.side
+        direction = 1 if p.side == 'buy' else -1
+        # 先处理远端，允许一次将两个目标一起外移，但不自动移动未指定的目标。
+        for field in ('tp2', 'tp1'):
+            price = requested[field]
+            old = getattr(p, field)
+            if not price or price == old:
+                continue
+            label = field.upper()
+            if field == 'tp1' and p.half_closed:
+                notes.append('TP1 已触发')
+            elif not math.isfinite(price) or price <= 0 or direction * (price - old) <= 0:
+                notes.append(f'{label} 只能向盈利方向延伸')
+            elif field == 'tp1' and direction * (price - p.tp2) > 0:
+                notes.append('TP1 不可越过 TP2')
+            else:
+                setattr(p, field, price)
+                setattr(dec, field, price)
+                notes.append(f'{label} {old} → {price}')
+        dec.reason = ('；'.join(notes) or '未提供更远的止盈目标') + '。' + dec.reason
     # close / hold: close 的即时平仓先不支持（用 auto_exit 出场），hold 不动
 
 

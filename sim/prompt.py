@@ -135,15 +135,17 @@ ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信
 - place_stop：挂突破单（价格突破某价才成交）。
 - place_limit：挂限价单（价格回到某价才成交）。
 - cancel：撤掉当前挂单。
-- modify：改持仓的止损或止盈。
+- modify：仅持仓时可用，只能将尚未触发的止盈目标向盈利方向延伸。
 
 震荡区间里尽量别用突破单：震荡区的突破多是假突破，冲一下就回来扫止损。
 震荡区优先用限价单，在区间下沿接多、上沿接空；只有明确趋势里的顺势突破才考虑突破单。
 
 注意：你不能主动平仓。有持仓时，出场只靠止盈(tp1/tp2)、止损、或到时间自动平仓。
-如果你觉得该走了，就用 modify 把止损/止盈改到你想出场的结构位，让价格自己触发，不要想着手动平。
+成交后止损永久锁定，不得移动、保本或追踪。即使历史案例做过，也不能照做。
+多单新目标必须高于该目标当前价，空单必须低于该目标当前价；TP1 不得比 TP2 更远。
+TP1 平半仓后只能延伸 TP2。没有更远且合理的结构目标就 hold，禁止拉近止盈。
 
-下单死规则（必须遵守）：
+开仓规则（仅 place_stop / place_limit，持仓后延伸止盈不重新调整盈亏比）：
 1. 必须给 entry、sl、tp1、tp2 四个价。tp1 可以等于 tp2。
 2. 买单：tp1>entry 且 sl<entry；卖单：tp1<entry 且 sl>entry。
 3. tp1 的盈亏比会被程序锁在 1.0 到 1.5 之间，你不用自己卡。
@@ -176,6 +178,7 @@ upper 与 lower 的距离至少要 {MIN_TP1_ATR} 个 ATR（太窄的区间不会
 只输出一个 JSON，不要任何别的文字：
 {"action":"上面五选一","side":"buy或sell(下单才填)","entry":数字,"sl":数字,"tp1":数字,"tp2":数字,"upper":当前阻力价,"lower":当前支撑价,"cycle":"当前你判断的周期","reason":"理由"}
 不下单的动作(hold/cancel)把 entry/sl/tp1/tp2 填 0，但 upper/lower 每根都要给真实价位。
+modify 时 entry 和 sl 必须填 0，只填要延伸的 tp1 或 tp2 的新价格，未改动的目标填 0。
 """
 
 
@@ -212,7 +215,7 @@ def state_to_text(state) -> str:
         p = state.position
         return (f"持仓: {p.side} 入场{p.entry:.2f} 止损{p.sl:.2f} "
                 f"tp1={p.tp1:.2f} tp2={p.tp2:.2f} "
-                f"{'(tp1已平半仓,剩半仓用原止损扛向tp2)' if p.half_closed else ''}")
+                f"{'(TP1已平半仓，止损锁定，只能延伸TP2)' if p.half_closed else '(止损锁定，只能延伸TP1或TP2)'}")
     if state.pending is not None:
         o = state.pending
         return (f"挂单: {o.kind} {o.side} 入场{o.entry:.2f} 止损{o.sl:.2f} "

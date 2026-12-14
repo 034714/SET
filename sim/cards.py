@@ -148,6 +148,8 @@ def _after_text(steps: list, idx: int, j: int, ep: dict) -> str:
         a = d.get("action")
         k = s.get("bar_index", j) - j
         ex = s.get("extra") or {}
+        if ex.get('applied') is False:
+            continue
         if a in ("place_stop", "place_limit"):
             items.append(f"第{k}根挂{'多' if d.get('side') == 'buy' else '空'}"
                          f"{'突破' if a == 'place_stop' else '限价'}单@{d.get('entry')}")

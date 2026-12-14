@@ -46,8 +46,17 @@ class ExecutionReviewTests(unittest.TestCase):
         self.assertEqual(step['decision']['market_context'], {'delta': 10})
         self.assertEqual(step['extra']['counterfactual']['delta_R'], ep.net_R)
 
-    def test_modify_without_future_intervention(self):
+    def test_stop_only_is_rejected_without_review(self):
         ep = replay([place(), E.BarDecision('modify', sl=96)],
+                    [(99, 101, 98, 100), (100, 102, 99, 101), (101, 102, 95.5, 101)])
+        self.assertEqual(ep.net_R, .2)
+        step = ep.steps[3]
+        self.assertEqual(step['position']['sl'], 95)
+        self.assertFalse(step['extra']['applied'])
+        self.assertNotIn('counterfactual', step['extra'])
+
+    def test_modify_without_future_intervention(self):
+        ep = replay([place(), E.BarDecision('modify', tp2=110)],
                     [(99, 101, 98, 100), (100, 102, 99, 101), (101, 102, 95.5, 96)])
         self.assertAlmostEqual(ep.net_R, -.8)
         mod = ep.steps[3]['extra']['counterfactual']
@@ -56,14 +65,39 @@ class ExecutionReviewTests(unittest.TestCase):
         self.assertAlmostEqual(mod['delta_R'], 0)
 
     def test_modify_preserves_initial_risk_for_tp1(self):
-        ep = replay([place(), E.BarDecision('modify', sl=96)],
+        ep = replay([place(), E.BarDecision('modify', sl=96, tp1=107)],
                     [(99, 101, 98, 100), (100, 102, 99, 101), (101, 106, 99, 105),
                      (105, 105, 95.5, 99)])
-        self.assertAlmostEqual(ep.gross_R, .1)
+        self.assertAlmostEqual(ep.gross_R, -.2)
         self.assertAlmostEqual(ep.steps[1]['extra']['counterfactual']['action_R'], .4)
-        self.assertAlmostEqual(ep.steps[3]['extra']['counterfactual']['delta_R'], -.3)
-        self.assertEqual(ep.steps[3]['extra']['counterfactual']['changes'], {'sl': [95, 96]})
+        self.assertAlmostEqual(ep.steps[3]['extra']['counterfactual']['delta_R'], -.6)
+        self.assertEqual(ep.steps[3]['extra']['counterfactual']['changes'], {'tp1': [105, 107]})
         self.assertEqual(ep.steps[3]['extra']['reaction']['next_close_change'], 4)
+
+    def test_outward_only_for_both_sides(self):
+        for side, sign in [('buy', 1), ('sell', -1)]:
+            sl = 100 - sign*5
+            p = E.Position(side, 100, sl, 100+sign*5, 100+sign*7)
+            st = E.EpisodeState(position=p, risk=5)
+            def move(a, b):
+                E._apply_decision(E.BarDecision('modify', sl=100, tp1=a, tp2=b), st)
+                self.assertEqual((p.sl, st.risk), (sl, 5))
+            move(100+sign*9, 100+sign*11)
+            expected = (100+sign*9, 100+sign*11)
+            for targets in [(100+sign*8, 100+sign*10), (100+sign*12, 0),
+                            (float('nan'), float('inf')), (-1, -2)]:
+                move(*targets)
+                self.assertEqual((p.tp1, p.tp2), expected)
+
+    def test_only_tp2_can_move_after_half_exit(self):
+        ep = replay([place(), E.BarDecision('modify', sl=100, tp1=106, tp2=110)],
+                    [(99, 101, 98, 100), (100, 106, 99, 105), (105, 108, 99, 107), (107, 111, 99, 110)])
+        step = ep.steps[3]
+        self.assertTrue(step['position']['half_closed'])
+        self.assertEqual(step['position']['tp1'], 105)
+        self.assertEqual(step['position']['sl'], 95)
+        self.assertEqual(step['extra']['counterfactual']['changes'], {'tp2': [107, 110]})
+        self.assertEqual(ep.gross_R, 1.5)
 
     def test_delay_one_bar_misses_fill(self):
         ep = replay([place()], [(99, 101, 98, 99), (99, 99, 93, 94)])
