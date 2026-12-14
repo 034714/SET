@@ -84,6 +84,10 @@ pub struct LiveStatus {
     pub ai_calls: usize,
     pub ai_last_at: Option<i64>,
     pub recent_records: Vec<TradeRecord>,
+    /// 自动交易被风控拦截的累计开仓次数。
+    pub risk_rejections: u64,
+    /// 最近一次风控拦截原因（Debug）。
+    pub last_risk_block: Option<String>,
 }
 
 struct Running {
@@ -261,6 +265,19 @@ async fn run_loop(
     // 连续失败计数：用于指数退避（10s→20s→40s→60s 封顶），成功后立即复位。
     let mut fail_streak: u32 = 0;
 
+    // 自动开仓也走共享风控：熔断/单笔/持仓/当日亏损与手动下单同一套口径。
+    // 账户快照取共享交易日志（含手动单与已同步的自动单）；同一轮批量内刚成交、
+    // 尚未同步的持仓至多滞后一根 K 线（轮询 10s、周期通常 ≥1m，影响可忽略）。
+    let risk_handle = state.risk.clone();
+    let journal_handle = state.journal.clone();
+    engine.set_risk_gate(Box::new(move |order_notional: f64| {
+        let account = journal_handle.lock().unwrap().account_snapshot(now_secs());
+        risk_handle
+            .lock()
+            .unwrap()
+            .approve(order_notional, &account)
+    }));
+
     while !stop.load(Ordering::Relaxed) {
         // 健康时每 10s 轮询；断线时指数退避，避免对交易所造成压力。
         let delay_secs = if fail_streak == 0 {
@@ -408,6 +425,8 @@ async fn run_loop(
         st.last_signal_reason = engine.last_signal_reason().map(str::to_string);
         st.ai_calls = ai_calls;
         st.ai_last_at = ai_last_at;
+        st.risk_rejections = engine.risk_rejections();
+        st.last_risk_block = engine.last_risk_block().map(str::to_string);
         st.error = None;
         st.updated_at = now;
     }

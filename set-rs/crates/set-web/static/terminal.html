@@ -296,6 +296,7 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
       </div>
       <!-- 持仓 -->
       <div class="rpane" id="rp-pos">
+        <div id="liveRiskLine"></div>
         <div id="posList"></div>
       </div>
       <!-- 委托 -->
@@ -1047,6 +1048,9 @@ function detectLiveTransitions(prev,next){
   }else if(prev.position_open===true && next.position_open===false){
     notify('持仓已平仓', `最新净 R：${next.total_net_r!=null?next.total_net_r.toFixed(2):'—'}（本地模拟）。`,'warn');
   }
+  if((next.risk_rejections||0)>(prev.risk_rejections||0)){
+    notify('自动开仓被风控拦截', riskReasonText(next.last_risk_block), 'err');
+  }
 }
 function notify(title,body,kind){
   const wrap=$('toastWrap'); if(!wrap) return;
@@ -1068,7 +1072,29 @@ function requestNotifyPermission(){
     else notify('未授予通知权限','仍会在页面内显示 toast 告警。','warn');
   });
 }
+function renderLiveRisk(){
+  const el=$('liveRiskLine'); if(!el) return;
+  const st=S.live||{};
+  const n=Number(st.risk_rejections||0);
+  if(n>0 && st.last_risk_block){
+    el.innerHTML=`<div class="sim-banner" style="border-color:#5a2b2b;color:#ffb3b3;margin-bottom:8px">
+      自动开仓已被风控拦截 <b>${n}</b> 次：${esc(riskReasonText(st.last_risk_block))}
+      <div class="mini" style="margin-top:4px">风控与手动下单共用同一套限额/熔断；可在「下单」页风控条调整或解除熔断。</div>
+    </div>`;
+  }else{
+    el.innerHTML='';
+  }
+}
+function riskReasonText(code){
+  return ({
+    KillSwitchActive:'一键熔断已开启',
+    OrderNotionalTooLarge:'单笔名义价值超限',
+    PositionNotionalTooLarge:'累计持仓名义价值超限',
+    DailyLossExceeded:'当日已实现亏损达上限',
+  })[code]||code;
+}
 function renderPositions(){
+  renderLiveRisk();
   const box=$('posList'); const st=S.live||{};
   if(st.position_open){
     const rec=(st.recent_records||[]).slice().reverse().find(t=>!t.closed_time)||{};

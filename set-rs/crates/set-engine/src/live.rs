@@ -13,7 +13,8 @@
 use std::collections::{HashMap, HashSet};
 
 use set_broker::{
-    enforce_levels, ExitReason, ExitRecord, Order, OrderKind, PaperBroker, Side, TradeJournal,
+    enforce_levels, ExitReason, ExitRecord, Order, OrderKind, PaperBroker, RiskError, Side,
+    TradeJournal,
 };
 use set_core::model::Bar;
 use set_decision::ExperienceCard;
@@ -73,6 +74,13 @@ pub struct LiveEngine {
     pending: Option<StrategySignal>,
     signals: usize,
     last_reason: Option<String>,
+    /// 可选开仓风控闸门：在订单提交前调用，返回 Err 则放弃本笔开仓。
+    /// 由 Web 层注入共享 RiskManager；回测/未注入时为 None（不拦截）。
+    risk_gate: Option<Box<dyn FnMut(f64) -> Result<(), RiskError> + Send>>,
+    /// 被风控拦截的开仓次数。
+    risk_rejections: u64,
+    /// 最近一次拦截原因（Debug 形式）。
+    last_risk_block: Option<String>,
 }
 
 impl LiveEngine {
@@ -93,7 +101,26 @@ impl LiveEngine {
             pending: None,
             signals: 0,
             last_reason: None,
+            risk_gate: None,
+            risk_rejections: 0,
+            last_risk_block: None,
         }
+    }
+
+    /// 注入开仓风控闸门。入参为该笔订单名义价值（qty×entry），
+    /// 返回 `Err` 时本根不提交订单，并累计拦截计数。
+    pub fn set_risk_gate(&mut self, gate: Box<dyn FnMut(f64) -> Result<(), RiskError> + Send>) {
+        self.risk_gate = Some(gate);
+    }
+
+    /// 累计被风控拦截的开仓次数。
+    pub fn risk_rejections(&self) -> u64 {
+        self.risk_rejections
+    }
+
+    /// 最近一次风控拦截原因。
+    pub fn last_risk_block(&self) -> Option<&str> {
+        self.last_risk_block.as_deref()
     }
 
     /// 导出可落盘的完整状态快照。
@@ -147,6 +174,10 @@ impl LiveEngine {
             pending: snap.pending,
             signals: snap.signals,
             last_reason: snap.last_reason,
+            // 风控闸门是运行期注入的，不进快照；恢复后由 Web 层重新挂载。
+            risk_gate: None,
+            risk_rejections: 0,
+            last_risk_block: None,
         };
         engine.strategy.prepare(&engine.bars);
         engine
@@ -299,8 +330,20 @@ impl LiveEngine {
                         Some(tp2),
                         self.bars[i].time,
                     );
-                    let id = self.broker.submit(order.clone());
-                    self.orders.insert(id, order);
+                    // 风控前置：熔断/单笔/持仓/当日亏损。拦截则丢弃本笔待成交信号，
+                    // 不提交订单；信号已在上方 take 消费，不会反复重试。
+                    let order_notional = self.cfg.qty * entry;
+                    let block = match self.risk_gate.as_mut() {
+                        Some(gate) => gate(order_notional).err(),
+                        None => None,
+                    };
+                    if let Some(e) = block {
+                        self.risk_rejections += 1;
+                        self.last_risk_block = Some(format!("{e:?}"));
+                    } else {
+                        let id = self.broker.submit(order.clone());
+                        self.orders.insert(id, order);
+                    }
                 }
             }
         }
@@ -545,6 +588,64 @@ mod tests {
         let sig2 = StrategySignal::market(Side::Short, 1.0, "AI做空");
         assert!(!live.inject_signal(sig2));
         assert_eq!(live.signals_count(), 1);
+    }
+
+    #[test]
+    fn risk_gate_blocks_new_open() {
+        let bars = synth();
+        let mut live = LiveEngine::new(
+            EngineConfig::default(),
+            Box::new(EmaStrategy::new(9, 21, 14)),
+        );
+        live.warmup_history(&bars);
+        assert!(live.inject_signal(StrategySignal::market(Side::Long, 1.0, "AI做多")));
+
+        // 熔断闸门：提交前拦截。
+        live.set_risk_gate(Box::new(|_notional| Err(RiskError::KillSwitchActive)));
+        let next = Bar::new(
+            bars.last().unwrap().time + 900,
+            bars.last().unwrap().close,
+            bars.last().unwrap().close * 1.01,
+            bars.last().unwrap().close * 0.99,
+            bars.last().unwrap().close,
+            10.0,
+        );
+        live.process_bar(next);
+
+        assert_eq!(live.risk_rejections(), 1);
+        assert!(live
+            .last_risk_block()
+            .unwrap_or("")
+            .contains("KillSwitchActive"));
+        // 信号被消费且没有挂单/持仓，引擎回到空闲。
+        assert!(live.is_idle());
+    }
+
+    #[test]
+    fn risk_gate_allows_when_ok() {
+        let bars = synth();
+        let mut live = LiveEngine::new(
+            EngineConfig::default(),
+            Box::new(EmaStrategy::new(9, 21, 14)),
+        );
+        live.warmup_history(&bars);
+        assert!(live.inject_signal(StrategySignal::market(Side::Long, 1.0, "AI做多")));
+        live.set_risk_gate(Box::new(|_notional| Ok(())));
+
+        let next = Bar::new(
+            bars.last().unwrap().time + 900,
+            bars.last().unwrap().close,
+            bars.last().unwrap().close * 1.01,
+            bars.last().unwrap().close * 0.99,
+            bars.last().unwrap().close,
+            10.0,
+        );
+        live.process_bar(next);
+
+        assert_eq!(live.risk_rejections(), 0);
+        assert!(live.last_risk_block().is_none());
+        // 订单已提交（挂单或成交），不再空闲。
+        assert!(!live.is_idle());
     }
 
     #[test]
