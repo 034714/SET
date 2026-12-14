@@ -43,9 +43,13 @@ use set_engine::{BacktestRunner, EngineConfig};
 mod credentials;
 mod idem_store;
 mod live;
+mod trigger_store;
 use credentials::{CredMask, CredentialStore, StoredCred};
 use idem_store::{decide, IdemDecision, IdemRecord, IdemStatus, IdemStore};
 use live::{LiveManager, LiveStartReq};
+use trigger_store::{
+    transition, CondEvent, CondStatus, ConditionalOrder, TriggerFilter, TriggerStore,
+};
 
 #[derive(RustEmbed)]
 #[folder = "static"]
@@ -70,6 +74,8 @@ pub struct AppState {
     pub credentials: Arc<Mutex<CredentialStore>>,
     /// 合约下单幂等记录（磁盘权威持久层 + 内存热缓存；不保存密钥）。
     pub idem: Arc<Mutex<IdemStore>>,
+    /// 合约条件单本地记录与状态机（`conditional_orders.json`；不保存密钥）。
+    pub triggers: Arc<Mutex<TriggerStore>>,
 }
 
 /// 持久化的 AI 模型配置。
@@ -240,6 +246,10 @@ impl AppState {
         let mut idem = IdemStore::load(idem_path);
         idem.prune(now_secs());
 
+        // 条件单本地记录：启动加载磁盘快照；损坏文件备份后重建空表。
+        let triggers_path = data_dir.join("conditional_orders.json");
+        let triggers = TriggerStore::load(triggers_path);
+
         Self {
             cards,
             journal: Arc::new(Mutex::new(journal)),
@@ -253,6 +263,7 @@ impl AppState {
             ai_history: Arc::new(Mutex::new(ai_history)),
             credentials,
             idem: Arc::new(Mutex::new(idem)),
+            triggers: Arc::new(Mutex::new(triggers)),
         }
     }
 
@@ -363,6 +374,14 @@ impl AppState {
         let store = self.idem.lock().unwrap();
         if let Err(e) = store.save() {
             eprintln!("合约幂等记录写入失败（不阻断下单）: {e}");
+        }
+    }
+
+    /// 持久化条件单本地记录；写盘失败只记录日志，不阻断主流程。
+    fn save_triggers(&self) {
+        let store = self.triggers.lock().unwrap();
+        if let Err(e) = store.save() {
+            eprintln!("条件单记录写入失败（不阻断下单）: {e}");
         }
     }
 }
@@ -1906,10 +1925,24 @@ async fn account_futures_cancel(
     let cred = require_cred(&st, &ex)?;
     require_trading(&cred)?;
     let client = FutClient::build(&ex, &cred, true)?;
+    let oid = req.order_id.trim().to_string();
     client
-        .cancel(&symbol, req.order_id.trim())
+        .cancel(&symbol, &oid)
         .await
         .map_err(|e| map_futures_err(e, &ex))?;
+    // 回写条件单记录（按交易所订单号匹配）；普通限价挂单无本地记录则跳过。
+    {
+        let mut tstore = st.triggers.lock().unwrap();
+        if let Some(mut rec) = tstore.get_by_order_id(&ex, &oid).cloned() {
+            if let Ok(pending) = transition(rec.status, CondEvent::CancelRequested) {
+                rec.status = pending;
+            }
+            rec.status = transition(rec.status, CondEvent::CancelOk).unwrap_or(rec.status);
+            rec.updated_at = now_secs();
+            tstore.upsert(rec);
+        }
+    }
+    st.save_triggers();
     ok(json!({ "ok": true }))
 }
 
@@ -3204,6 +3237,28 @@ async fn account_futures_trigger(
     }
     st.save_idem();
 
+    // 条件单本地记录：先落 Pending；提交结果通过状态机迁移，失败 / 超时不臆造成交。
+    let mut cond = ConditionalOrder::new(
+        cid.clone(),
+        ex.clone(),
+        order.symbol.clone(),
+        order.side.clone(),
+        order.kind.as_str().to_string(),
+        order.trigger_price,
+        order.limit_price,
+        order.qty,
+        CondStatus::Pending,
+        Some(cid.clone()),
+        order.reduce_only,
+        order.position_side.clone(),
+        now,
+    );
+    {
+        let mut tstore = st.triggers.lock().unwrap();
+        tstore.upsert(cond.clone());
+    }
+    st.save_triggers();
+
     let mut order_with_cid = order.clone();
     order_with_cid.client_order_id = Some(cid.clone());
     let receipt = match trade_client.place_trigger_order(&order_with_cid).await {
@@ -3214,23 +3269,60 @@ async fn account_futures_trigger(
                 store.set_status(&ex, &cid, IdemStatus::Failed, now);
             }
             st.save_idem();
+            cond.status =
+                transition(cond.status, CondEvent::Reject).unwrap_or(CondStatus::Rejected);
+            cond.failure_reason = Some("该交易所条件单暂未适配（触发单字段需联网核对）".into());
+            cond.updated_at = now;
+            {
+                let mut tstore = st.triggers.lock().unwrap();
+                tstore.upsert(cond);
+            }
+            st.save_triggers();
             return Err(trigger_unsupported(&ex));
         }
         Err(e) => {
-            // 交易所明确拒绝 / 本地校验失败 → Failed；超时 / 连接 / 鉴权 / 限流等结果未知
-            // 保持 InFlight，留给下次对账，不盲目重发。
-            let status = match &e {
-                ExchangeError::Api { .. } | ExchangeError::Invalid(_) => IdemStatus::Failed,
-                _ => IdemStatus::InFlight,
+            // 交易所明确拒绝 / 本地校验失败 → Rejected；超时 / 连接 / 鉴权 / 限流等结果未知
+            // 保持 Unknown，留给下次对账，不盲目重发。
+            let rejected = matches!(&e, ExchangeError::Api { .. } | ExchangeError::Invalid(_));
+            let ev = if rejected {
+                CondEvent::Reject
+            } else {
+                CondEvent::Timeout
             };
+            let next = transition(cond.status, ev).unwrap_or(if rejected {
+                CondStatus::Rejected
+            } else {
+                CondStatus::Unknown
+            });
+            cond.status = next;
+            cond.last_error = Some(e.to_string());
+            cond.updated_at = now;
+            {
+                let mut tstore = st.triggers.lock().unwrap();
+                tstore.upsert(cond);
+            }
+            st.save_triggers();
             {
                 let mut store = st.idem.lock().unwrap();
+                let status = match &e {
+                    ExchangeError::Api { .. } | ExchangeError::Invalid(_) => IdemStatus::Failed,
+                    _ => IdemStatus::InFlight,
+                };
                 store.set_status(&ex, &cid, status, now);
             }
             st.save_idem();
             return Err(map_futures_err(e, &ex));
         }
     };
+
+    cond.status = transition(cond.status, CondEvent::SubmitOk).unwrap_or(CondStatus::Pending);
+    cond.exchange_order_id = Some(receipt.order_id.clone());
+    cond.updated_at = now;
+    {
+        let mut tstore = st.triggers.lock().unwrap();
+        tstore.upsert(cond);
+    }
+    st.save_triggers();
 
     let body = json!({
         "ok": true,
@@ -3249,6 +3341,100 @@ async fn account_futures_trigger(
     }
     st.save_idem();
     ok(body)
+}
+
+#[derive(Deserialize, Default)]
+struct TriggerListQ {
+    exchange: Option<String>,
+    symbol: Option<String>,
+    status: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+    /// 是否对活跃 / 未知记录发起 best-effort 对账（只读反查交易所委托）。
+    reconcile: Option<bool>,
+}
+
+/// 条件单本地列表：按交易所 / 交易对 / 状态过滤 + 分页；`reconcile=true` 时 best-effort
+/// 反查交易所委托并更新状态与成交汇总。Gate / OKX 返回 `supports_trigger:false` 与空列表，
+/// 不产生任何下单 / 撤单请求。
+async fn account_futures_triggers(
+    State(st): State<AppState>,
+    Query(q): Query<TriggerListQ>,
+) -> ApiResult {
+    let ex = q
+        .exchange
+        .clone()
+        .unwrap_or_else(|| "binance".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    let cred = require_cred(&st, &ex)?;
+    let supported = ex == "binance";
+    let status = q.status.as_deref().and_then(CondStatus::parse);
+    let filter = TriggerFilter {
+        exchange: Some(ex.clone()),
+        symbol: q.symbol.clone(),
+        status,
+        limit: q.limit.unwrap_or(0),
+        cursor: q.cursor.clone(),
+    };
+
+    let mut degraded = false;
+    let want_reconcile = supported && q.reconcile.unwrap_or(false);
+    if want_reconcile {
+        let readonly_client = FutClient::build(&ex, &cred, false)?;
+        let now = now_secs();
+        let active = {
+            let tstore = st.triggers.lock().unwrap();
+            tstore.active_records()
+        };
+        for mut rec in active {
+            let cid = match rec.client_order_id.as_deref() {
+                Some(c) if !c.is_empty() => c.to_string(),
+                _ => continue,
+            };
+            match readonly_client
+                .find_order_by_client_id(&rec.symbol, &cid)
+                .await
+            {
+                Ok(Some(order)) => {
+                    rec.reconcile_from_order(&order, now);
+                    rec.last_error = None;
+                    rec.updated_at = now;
+                    let mut tstore = st.triggers.lock().unwrap();
+                    tstore.upsert(rec);
+                }
+                // 查不到：保留原状态，不臆造成交；等待下次对账。
+                Ok(None) => {}
+                Err(e) => {
+                    degraded = true;
+                    rec.last_error = Some(e.to_string());
+                    rec.updated_at = now;
+                    let mut tstore = st.triggers.lock().unwrap();
+                    tstore.upsert(rec);
+                }
+            }
+        }
+        st.save_triggers();
+    }
+
+    let (records, total, next_cursor) = {
+        let tstore = st.triggers.lock().unwrap();
+        tstore.list(&filter)
+    };
+    ok(json!({
+        "exchange": ex,
+        "supports_trigger": supported,
+        "reconciled": want_reconcile,
+        "degraded": degraded,
+        "records": if supported { records } else { Vec::new() },
+        "total": if supported { total } else { 0 },
+        "next_cursor": if supported { next_cursor } else { None::<String> },
+        "note": if supported {
+            "条件单触发后的成交价格 / 数量以交易所撮合为准；状态未知表示回报延迟或超时，需到交易所核对。"
+        } else {
+            "该交易所条件单暂未适配（触发单字段需联网核对）；可改用限价 / 市价手动平仓，或撤旧单后重新下单。"
+        },
+    }))
 }
 
 pub fn router(state: AppState) -> Router {
@@ -3298,6 +3484,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/account/futures/trigger",
             post(account_futures_trigger),
+        )
+        .route(
+            "/api/account/futures/triggers",
+            get(account_futures_triggers),
         )
         .route(
             "/api/account/futures/settings",

@@ -1141,6 +1141,28 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - 测试（离线）：触发方向校验（多 / 空、止损 / 止盈、参考价缺失跳过方向）；数量 / 精度；closePosition 与 quantity 互斥；reduce_only / positionSide 冲突；Binance body 字段、字符串数值与 cid；Web validator（confirm + kind + 名义；close_position 零名义；方向校验仅在参考价存在；限价类型需 limit_price）；幂等重复、交易开关 / confirm / 风控拦截、网络未知保持 InFlight 的决策层口径沿用既有下单测试覆盖。
   - 全工作区 **240 通过、0 失败**（broker 49、core 11、data 5、decision 20、engine 13、exchange 115、web 27；上一轮 226，本轮 +14：exchange +10、web +4）；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace` 业务新增代码零 warning（基线 73；trait 异步结构性提示由 `#[allow]` 抑制，计数净下降；历史 warning 未大规模改动）；两个 HTML 内联脚本 `node --check` 通过；`cargo build -p set-cli` 通过。
 
+### 条件单列表 / 状态机 / 成交对账（2026-12-15，分支 feat/rust-full-rewrite）
+
+- 背景与缺口：上一轮条件单只有一次性提交表单，本地无独立列表、状态持久化与成交回报对账；触发后状态只能靠交易所查询，前端没有条件单表格、撤单 / 改单入口。本轮补齐本地状态机、磁盘持久化、列表 API、best-effort 对账与前端表格；交易开关 + 二次确认 + 风控 + 精度校验沿用既有链路，默认关闭实盘。
+- 改动文件：
+  - `crates/set-web/src/trigger_store.rs`（新建）：`CondStatus`（Pending / Triggered / PartiallyFilled / Filled / CancelPending / Canceled / CancelFailed / Rejected / Unknown）、`CondEvent`、纯函数 `transition(record, event)`；`ConditionalOrder` 全字段记录（id、exchange、symbol、side、kind、trigger_price、limit_price、qty、filled_qty、avg_fill_price、fee、realized_pnl、status、exchange_order_id、client_order_id、trigger_time、created_at、updated_at、failure_reason、idempotency_key、reduce_only、position_side、last_error）；`TriggerStore` 内存缓存 + `conditional_orders.json` 原子快照（临时文件 rename；损坏备份 `.corrupt-<ts>` 后重建空表；写盘失败降级不阻断）；按 exchange / symbol / status 过滤 + offset 游标分页；`reconcile_from_order` 依据交易所委托状态与成交数量更新记录；成交汇总 `apply_fill`（数量加权均价、累计手续费 / 已实现盈亏）。
+  - `crates/set-web/src/lib.rs`：`AppState` 新增 `triggers: Arc<Mutex<TriggerStore>>`（启动加载）；trigger 路由提交成功落 Pending 记录，Unsupported / Api / Invalid → Rejected，其余网络未知 → Unknown（记 `last_error`，不臆造成交）；撤单路由按交易所订单号回写 CancelPending → Canceled；新增 `GET /api/account/futures/triggers`（exchange / symbol / status / limit / cursor / reconcile）；非 Binance 返回 `supports_trigger:false` 与空列表 + 中文提示，不产生下单 / 撤单请求。
+  - `crates/set-web/static/terminal.html`：合约面板新增「条件单」表格（状态筛选、刷新 / 对账按钮、触发价 / 限价 / 数量 / 已成交 / 均价 / 手续费 / 已实现盈亏 / 状态 / 失败原因）；撤单复用既有 cancel 路由；改单按钮禁用并提示「撤旧单后重新提交」；Unknown 状态红色标注「需到交易所核对」；提交成功 / 撤单后刷新条件单列表。
+- 状态口径（纯函数约束）：
+  - **触发不等于成交**：`Triggered` 仅表示触发事件被观察到；只有交易所委托 / 成交回报确认后才进入 `PartiallyFilled` / `Filled`。事件迁移不允许 Triggered 直接进 Filled（必须先 PartialFill）；`Unknown` 只能被对账证据改变，不接受生命周期事件直接推进。
+  - 终态（Filled / Canceled / Rejected）不被后续部分成交证据回退；对账查不到记录时保留原状态，不臆造成交；网络 / 鉴权失败保持原状态并写 `last_error`，不覆盖为成功。
+  - 对账依据：`PARTIALLY_FILLED` → PartiallyFilled；`FILLED` → Filled；`CANCELED` / `EXPIRED` / `CLOSED` → Canceled；`REJECTED` → Rejected；`NEW` / `LIVE` / `UNTRIGGERED` 无成交或终态证据，保留当前本地状态。
+- 持久化与幂等：同一客户端单号重放覆盖既有记录，不产生重复条目；快照缺省字段保证旧版本 JSON 可加载；记录不保存 API Key / Secret / Passphrase。
+- 风控与策略：触发下单前仍走凭据 → 交易开关 → confirm → 精度 / 最小名义 → 持仓名义 → 当日盈亏 → `approve`；本轮未新增触发价偏离最新价的硬拦截（默认仅提示口径，未实现可配置滑点保护）；超时未成交只做状态标记与提示，**不自动撤单 / 补单**。
+- 未建模 / 不确定项：
+  - 实时成交回报馈送（WebSocket / 订单推送）未接入；`CondEvent` 的触发 / 成交 / 撤单结果变体当前由离线状态机单测驱动，留待事件馈送接入。
+  - 条件单在线改单未开放；前端改单按钮禁用，调整需撤旧单后重新提交。
+  - 成交明细（历史成交接口按订单号汇总手续费 / 已实现盈亏）本轮未在对账编排中聚合；记录的 fee / realized_pnl 字段预留，委托口径仅回填成交数量与均价。
+  - Gate / OKX 触发单字段未联网核对，仍为 trait 默认 Unsupported；条件单真实联网字段、触发后部分成交行为未验证。
+  - 自动撤单 / 补单、超时策略、条件单批量操作、全仓组合保证金未做。
+- 测试（离线，纯函数 + 内存 store）：合法生命周期（Pending → Triggered → PartialFill → Filled）与非法迁移（Triggered 直跳 Filled、Unknown 拒绝推进）；撤单成功 / 失败 / 拒绝路径；超时 → Unknown；成交数量加权均价 / 手续费 / 盈亏汇总；持久化往返与同单号重放不重复；损坏文件备份重建；过滤与分页；交易所状态映射（无证据状态保留）；终态不回退。
+  - 全工作区 **249 通过、0 失败**（broker 49、core 11、data 5、decision 20、engine 13、exchange 115、web 36；上一轮 240，本轮 +9：web +9，exchange 不变）；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace` 计数 62，与上一轮基线持平，新增业务代码零 warning；两个 HTML 内联脚本 `node --check` 通过；`cargo build -p set-cli` 通过。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

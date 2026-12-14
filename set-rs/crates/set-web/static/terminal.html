@@ -380,6 +380,27 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
             <thead><tr><th>交易对</th><th>方向</th><th>持仓方向</th><th>类型</th><th>价格</th><th>触发价</th><th>数量</th><th>已成交</th><th>时间</th><th>reduceOnly</th><th>状态</th><th>操作</th></tr></thead>
             <tbody id="futOrdBody"></tbody>
           </table></div>
+          <div style="margin:10px 0 4px;font-size:12px;font-weight:600">条件单（止损 / 止盈，本地状态机 + 对账）</div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+            <select id="trigStatusFilter">
+              <option value="">全部状态</option>
+              <option value="pending">待触发</option>
+              <option value="triggered">已触发</option>
+              <option value="partially_filled">部分成交</option>
+              <option value="filled">已成交</option>
+              <option value="cancel_pending">撤单中</option>
+              <option value="canceled">已撤单</option>
+              <option value="cancel_failed">撤单失败</option>
+              <option value="rejected">已拒绝</option>
+              <option value="unknown">状态未知</option>
+            </select>
+            <button class="small" id="trigRefreshBtn">刷新 / 对账</button>
+            <span id="trigStatus" class="mini"></span>
+          </div>
+          <div style="overflow-x:auto"><table>
+            <thead><tr><th>交易对</th><th>方向</th><th>类型</th><th>触发价</th><th>限价</th><th>数量</th><th>已成交</th><th>均价</th><th>手续费</th><th>已实现盈亏</th><th>状态</th><th>失败原因</th><th>操作</th></tr></thead>
+            <tbody id="futTrigBody"></tbody>
+          </table></div>
           <div id="futSettingsBox" style="margin:10px 0 4px;display:none">
             <div style="font-size:12px;font-weight:600;margin-bottom:6px">账户设置（杠杆 / 保证金 / 持仓模式，仅 Binance）</div>
             <div style="border:1px solid var(--line);border-radius:10px;padding:10px;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
@@ -502,6 +523,8 @@ const S={
   activeOrderId:null,
   // 账户面板：spot 现货 / futures 合约；合约缓存最近一次只读查询结果；下单防重复提交标志。
   acctMode:'spot', futures:null, futOrderBusy:false, futPendingCid:null,
+  // 本地条件单记录（状态机 + 对账）；busy 防重复查询。
+  triggers:{rows:[], busy:false, statusFilter:'', supports:true},
   // 合约设置：当前全局持仓模式（true=双向对冲）；busy 防重复提交。
   futSettings:{mode:null, busy:false},
   // 合约历史：orders 历史委托 / trades 历史成交；busy 防重复查询；cursor 分页锚点。
@@ -1150,7 +1173,7 @@ function renderFutures(d){
     : '<tr><td colspan="12" class="empty">当前无挂单。</td></tr>';
   const futNote=$('futHint');
   futNote.textContent=canTrade
-    ? '合约账户、持仓与挂单为只读查询；撤单 / 改价需点击按钮并在弹窗中二次确认。止损 / 止盈条件单仅 Binance 本轮完成请求构造；Gate / OKX 触发单字段未适配，前端将明确提示，不会发送下单请求。'
+    ? '合约账户、持仓与挂单为只读查询；撤单 / 改价需点击按钮并在弹窗中二次确认。条件单保存在本地状态机，可在「条件单」表格查看状态与对账；止损 / 止盈条件单仅 Binance 本轮完成请求构造；Gate / OKX 触发单字段未适配，前端将明确提示，不会发送下单请求。'
     : '当前为只读：需在凭据中勾选允许真实下单/撤单后，撤单 / 改价按钮才可用。';
   refreshFutOrderForm();
 }
@@ -1165,6 +1188,7 @@ async function queryFutures(){
     const posN=(d.positions||[]).length, ordN=(d.open_orders||[]).length;
     $('futStatus').innerHTML=`<span style="color:var(--green)">${esc(ex)} 合约只读（持仓 ${posN} / 挂单 ${ordN}）</span>`;
     refreshFutSettings();
+    queryTriggers(false);
   }catch(e){
     $('futStatus').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
   }
@@ -1177,6 +1201,78 @@ async function cancelFuturesOrder(symbol, orderId){
     notify('撤单已提交', `${symbol} #${orderId}`, 'ok');
     queryFutures();
   }catch(e){ notify('撤单失败', e.message, 'err'); }
+}
+
+/* ---------- 条件单本地列表 / 状态机 / 对账 ---------- */
+const TRIGGER_KIND_LABEL={stop_market:'止损市价单',take_profit_market:'止盈市价单',stop_limit:'止损限价单',take_profit_limit:'止盈限价单'};
+const TRIGGER_STATUS_STYLE={pending:['var(--txt)','待触发'],triggered:['var(--amber)','已触发'],partially_filled:['var(--amber)','部分成交'],filled:['var(--green)','已成交'],cancel_pending:['var(--amber)','撤单中'],canceled:['var(--muted)','已撤单'],cancel_failed:['var(--red)','撤单失败'],rejected:['var(--red)','已拒绝'],unknown:['var(--red)','状态未知']};
+const TRIGGER_ACTIVE=['pending','triggered','partially_filled','cancel_pending','unknown'];
+
+function renderTriggers(){
+  const rows=S.triggers.rows||[];
+  const body=$('futTrigBody');
+  if(!S.triggers.supports){
+    body.innerHTML='<tr><td colspan="13" class="empty">该交易所条件单暂未适配；可改用限价 / 市价手动平仓，或撤旧单后重新下单。</td></tr>';
+    return;
+  }
+  if(!rows.length){
+    body.innerHTML='<tr><td colspan="13" class="empty">暂无条件单。</td></tr>';
+    return;
+  }
+  const canTrade=credAllowsTrading();
+  body.innerHTML=rows.map(r=>{
+    const st=r.status||'unknown';
+    const [color,label]=TRIGGER_STATUS_STYLE[st]||['var(--txt)',st];
+    const active=TRIGGER_ACTIVE.includes(st);
+    const oid=r.exchange_order_id||'';
+    const canCancel=active&&!!oid&&canTrade;
+    const reason=r.failure_reason||r.last_error||'';
+    const sideTag=r.side==='SELL'?'<span class="tag short">卖</span>':'<span class="tag long">买</span>';
+    return `<tr title="客户端单号 ${esc(r.client_order_id||'—')}">
+      <td>${esc(r.symbol)}</td>
+      <td>${sideTag}</td>
+      <td>${TRIGGER_KIND_LABEL[r.kind]||esc(r.kind)}</td>
+      <td>${fmtPrice(r.trigger_price)}</td>
+      <td>${r.limit_price!=null?fmtPrice(r.limit_price):'—'}</td>
+      <td>${fmtNum(r.qty,4)}</td>
+      <td>${fmtNum(r.filled_qty,4)}</td>
+      <td>${r.avg_fill_price!=null?fmtPrice(r.avg_fill_price):'—'}</td>
+      <td>${r.fee!=null?fmtNum(r.fee,4):'—'}</td>
+      <td>${r.realized_pnl!=null?fmtNum(r.realized_pnl,4):'—'}</td>
+      <td><span style="color:${color}">${label}</span>${st==='unknown'?' <span class="mini">（需到交易所核对）</span>':''}</td>
+      <td class="mini" style="max-width:160px">${esc(reason)||'—'}</td>
+      <td style="white-space:nowrap">
+        <button class="small" ${canCancel?'':'disabled'} title="${oid?(canTrade?'撤单':'只读：需开启交易开关'):'等待交易所回执单号'}" onclick="cancelTrigger('${esc(r.symbol)}','${esc(oid)}')">撤单</button>
+        <button class="small" disabled title="条件单在线改单本轮未开放；如需调整请撤旧单后重新提交">改单</button>
+      </td></tr>`;
+  }).join('');
+}
+
+async function queryTriggers(reconcile){
+  if(S.triggers.busy) return;
+  S.triggers.busy=true;
+  const ex=$('acctExchange').value;
+  const status=$('trigStatusFilter').value;
+  const params=new URLSearchParams({exchange:ex});
+  if(status) params.set('status',status);
+  if(reconcile) params.set('reconcile','true');
+  $('trigStatus').textContent=reconcile?'对账中…':'查询中…';
+  try{
+    const d=await api(`/api/account/futures/triggers?${params}`);
+    S.triggers.rows=d.records||[];
+    S.triggers.supports=d.supports_trigger!==false;
+    $('trigStatus').innerHTML=d.degraded
+      ? '<span style="color:var(--amber)">部分记录对账失败，已保持原状态，未臆造成交</span>'
+      : `<span style="color:var(--green)">条件单 ${d.total||0} 条${d.reconciled?'（已对账）':''}</span>`;
+    renderTriggers();
+  }catch(e){
+    $('trigStatus').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
+  }finally{ S.triggers.busy=false; }
+}
+
+async function cancelTrigger(symbol, orderId){
+  await cancelFuturesOrder(symbol, orderId);
+  queryTriggers(false);
 }
 
 function openAmendOrder(symbol, orderId, price, qty, side){
@@ -1312,6 +1408,7 @@ async function submitTrigger(symbol, closeSide, positionSide, qty, triggerPrice,
     notify('条件单已提交', `${symbol} ${d.kind||kind} 触发价 ${fmtPrice(triggerPrice)}`, 'ok');
     S.futPendingCid=null;
     queryFutures();
+    queryTriggers(false);
   }catch(e){
     S.futPendingCid=null;
     notify('条件单失败', e.message, 'err');
@@ -1615,6 +1712,8 @@ $('fsMarginBtn').addEventListener('click',()=>{
 $('modeSpotBtn').addEventListener('click',()=>setAcctMode('spot'));
 $('modeFuturesBtn').addEventListener('click',()=>setAcctMode('futures'));
 $('futQueryBtn').addEventListener('click',queryFutures);
+$('trigRefreshBtn').addEventListener('click',()=>queryTriggers(true));
+$('trigStatusFilter').addEventListener('change',()=>queryTriggers(false));
 $('acctExchange').addEventListener('change',()=>{ if(S.acctMode==='futures') queryFutures(); });
 
 /* ---------- 行情加载 ---------- */
