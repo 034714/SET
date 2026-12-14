@@ -21,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::crypto::{hex_lower, hmac_sha256};
 use crate::http::build_client;
@@ -92,6 +92,166 @@ pub struct OrderFilters {
     pub max_qty: f64,
     /// 最小名义价值（minNotional / notional）；0 表示接口未返回。
     pub min_notional: f64,
+}
+
+/// 合约历史查询参数（时间为 UTC 毫秒；`cursor` 为不透明分页锚点，前端不可伪造内容）。
+#[derive(Debug, Clone, Default)]
+pub struct HistoryQuery {
+    pub symbol: Option<String>,
+    pub start_ms: Option<u64>,
+    pub end_ms: Option<u64>,
+    pub limit: usize,
+    pub cursor: Option<String>,
+}
+
+/// 一页历史结果；`next_cursor` 仅在确实还能继续翻页时返回。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryPage<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+impl HistoryQuery {
+    /// 历史分页条数：缺省 50，下限 1，上限 100（与交易所单页常规口径对齐）。
+    pub fn clamp_history_limit(limit: Option<u32>) -> usize {
+        match limit {
+            None => 50,
+            Some(n) => n.clamp(1, 100) as usize,
+        }
+    }
+
+    pub fn new(
+        symbol: Option<String>,
+        start_ms: Option<u64>,
+        end_ms: Option<u64>,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    ) -> Self {
+        Self {
+            symbol,
+            start_ms,
+            end_ms,
+            limit: Self::clamp_history_limit(limit),
+            cursor,
+        }
+    }
+}
+
+/// 时间区间过滤（闭区间：`start <= time <= end`；缺省边界不限制）。
+pub fn in_time_window(time_ms: u64, start_ms: Option<u64>, end_ms: Option<u64>) -> bool {
+    if let Some(s) = start_ms {
+        if time_ms < s {
+            return false;
+        }
+    }
+    if let Some(e) = end_ms {
+        if time_ms > e {
+            return false;
+        }
+    }
+    true
+}
+
+/// 解析历史时间入参：纯数字按 UTC 毫秒时间戳；否则按 `YYYY-MM-DDTHH:MM[:SS]`
+/// （datetime-local，无时区，按 UTC 解释）。空串返回 `None`。
+pub fn parse_history_time_ms(raw: &str) -> Result<Option<u64>, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(ms) = s.parse::<u64>() {
+        return Ok(Some(ms));
+    }
+    datetime_local_ms(s).map(Some)
+}
+
+/// `YYYY-MM-DDTHH:MM[:SS]`（datetime-local，按 UTC）→ 毫秒时间戳。
+fn datetime_local_ms(s: &str) -> Result<u64, String> {
+    let (date, time) = s
+        .split_once('T')
+        .ok_or_else(|| "时间格式需为 YYYY-MM-DDTHH:MM".to_string())?;
+    let dp: Vec<&str> = date.split('-').collect();
+    if dp.len() != 3 {
+        return Err("日期格式需为 YYYY-MM-DD".into());
+    }
+    let year: i64 = dp[0].parse().map_err(|_| "年份非法".to_string())?;
+    let month: u32 = dp[1].parse().map_err(|_| "月份非法".to_string())?;
+    let day: u32 = dp[2].parse().map_err(|_| "日期非法".to_string())?;
+    let tp: Vec<&str> = time.split(':').collect();
+    let hour: u32 = tp[0].parse().map_err(|_| "小时非法".to_string())?;
+    let minute: u32 = tp.get(1).map(|x| x.parse().unwrap_or(0)).unwrap_or(0);
+    let second: u32 = tp.get(2).map(|x| x.parse().unwrap_or(0)).unwrap_or(0);
+    let days = civil_to_days(year, month, day);
+    Ok(days.max(0) as u64 * 86_400_000
+        + hour as u64 * 3_600_000
+        + minute as u64 * 60_000
+        + second as u64 * 1000)
+}
+
+/// 公历年月日 → 公历纪元天数（Hinnant 算法口径）。
+fn civil_to_days(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y / 400 } else { y - 399 };
+    let yoe = y - era * 400;
+    let march = if m < 4 { m + 9 } else { m - 3 };
+    let doy = (153 * march + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy as i64;
+    era * 146_097 + doe - 719_468
+}
+
+const CURSOR_B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn cursor_b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(CURSOR_B64[((n >> 18) & 63) as usize] as char);
+        out.push(CURSOR_B64[((n >> 12) & 63) as usize] as char);
+        if chunk.len() >= 2 {
+            out.push(CURSOR_B64[((n >> 6) & 63) as usize] as char);
+        }
+        if chunk.len() >= 3 {
+            out.push(CURSOR_B64[(n & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn cursor_b64_decode(s: &str) -> Result<Vec<u8>, ExchangeError> {
+    let mut value = 0u32;
+    let mut bits = 0;
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    for ch in s.chars() {
+        let idx = CURSOR_B64.iter().position(|&c| c as char == ch);
+        let idx =
+            idx.ok_or_else(|| ExchangeError::Invalid("分页游标无效或已过期，请重新查询".into()))?;
+        value = (value << 6) | idx as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((value >> bits) as u8);
+            value &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
+/// 编码分页锚点 JSON（`ex` / `anchor` / `offset`）为不透明 URL-safe 字符串。
+pub fn encode_cursor(payload: &Value) -> String {
+    cursor_b64_encode(payload.to_string().as_bytes())
+}
+
+/// 解码不透明分页游标；非法 / 损坏 / JSON 不匹配一律返回中文错误。
+pub fn decode_cursor(cursor: &str) -> Result<Value, ExchangeError> {
+    let bytes = cursor_b64_decode(cursor)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| ExchangeError::Invalid("分页游标无效或已过期，请重新查询".into()))?;
+    serde_json::from_str(&text)
+        .map_err(|_| ExchangeError::Invalid("分页游标无效或已过期，请重新查询".into()))
 }
 
 /// 交易对精度规则内存缓存：`symbol -> (写入秒级时间戳, OrderFilters)`，TTL 10 分钟。
@@ -438,18 +598,34 @@ pub trait FuturesTrading {
     async fn positions(&self) -> Result<Vec<PositionRisk>, ExchangeError>;
     /// 查询当前挂单。
     async fn open_orders(&self) -> Result<Vec<FuturesOrder>, ExchangeError>;
-    /// 查询历史委托（`GET /fapi/v1/allOrders`）；`limit` 缺省 100，截断到 1..=1000。
+    /// 查询历史委托分页（时间区间 + 游标分页）。
+    async fn order_history_page(
+        &self,
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage<FuturesOrder>, ExchangeError>;
+    /// 查询历史成交分页（时间区间 + 游标分页）。
+    async fn trade_history_page(
+        &self,
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage<FuturesTrade>, ExchangeError>;
+    /// 历史委托薄封装：默认最近若干条，无时间区间与游标。
     async fn order_history(
         &self,
         symbol: &str,
         limit: Option<u32>,
-    ) -> Result<Vec<FuturesOrder>, ExchangeError>;
-    /// 查询历史成交（`GET /fapi/v1/userTrades`）；`limit` 缺省 100，截断到 1..=1000。
+    ) -> Result<Vec<FuturesOrder>, ExchangeError> {
+        let q = HistoryQuery::new(Some(symbol.to_string()), None, None, limit, None);
+        Ok(self.order_history_page(&q).await?.items)
+    }
+    /// 历史成交薄封装：默认最近若干条，无时间区间与游标。
     async fn trade_history(
         &self,
         symbol: &str,
         limit: Option<u32>,
-    ) -> Result<Vec<FuturesTrade>, ExchangeError>;
+    ) -> Result<Vec<FuturesTrade>, ExchangeError> {
+        let q = HistoryQuery::new(Some(symbol.to_string()), None, None, limit, None);
+        Ok(self.trade_history_page(&q).await?.items)
+    }
     /// 按订单号撤单。需开启交易开关。
     async fn cancel_futures_order(&self, symbol: &str, order_id: &str)
         -> Result<(), ExchangeError>;
@@ -575,6 +751,28 @@ impl BinanceFutures {
             None => 100,
             Some(n) => n.clamp(1, 1000),
         }
+    }
+
+    /// 历史分页请求参数（纯函数，便于离线断言 startTime / endTime / fromId）。
+    fn history_params(
+        symbol: &str,
+        q: &HistoryQuery,
+        anchor: Option<String>,
+    ) -> Vec<(String, String)> {
+        let mut params = vec![
+            ("symbol".to_string(), symbol.to_string()),
+            ("limit".to_string(), q.limit.to_string()),
+        ];
+        if let Some(s) = q.start_ms {
+            params.push(("startTime".to_string(), s.to_string()));
+        }
+        if let Some(e) = q.end_ms {
+            params.push(("endTime".to_string(), e.to_string()));
+        }
+        if let Some(a) = anchor {
+            params.push(("fromId".to_string(), a));
+        }
+        params
     }
 
     /// 杠杆倍数纯校验：1..=125（交易所还会按交易对/名义价值进一步限制，错误原样上抛）。
@@ -911,36 +1109,70 @@ impl FuturesTrading for BinanceFutures {
         Ok(orders)
     }
 
-    async fn order_history(
+    async fn order_history_page(
         &self,
-        symbol: &str,
-        limit: Option<u32>,
-    ) -> Result<Vec<FuturesOrder>, ExchangeError> {
-        let params = vec![
-            ("symbol".to_string(), symbol.to_string()),
-            ("limit".to_string(), Self::clamp_limit(limit).to_string()),
-        ];
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage<FuturesOrder>, ExchangeError> {
+        let symbol = query.symbol.clone().unwrap_or_default();
+        let mut anchor: Option<String> = None;
+        if let Some(c) = &query.cursor {
+            let payload = decode_cursor(c)?;
+            anchor = payload
+                .get("anchor")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+        }
+        let params = Self::history_params(&symbol, query, anchor);
         let value = self
             .signed_request(reqwest::Method::GET, "/fapi/v1/allOrders", params)
             .await?;
-        let orders: Vec<FuturesOrder> = serde_json::from_value(value)?;
-        Ok(orders)
+        let items: Vec<FuturesOrder> = serde_json::from_value(value)?;
+        let has_more = items.len() == query.limit;
+        let next_cursor = match items.last() {
+            Some(last) if has_more => Some(encode_cursor(&json!({
+                "ex": "binance",
+                "anchor": last.order_id,
+            }))),
+            _ => None,
+        };
+        Ok(HistoryPage {
+            items,
+            next_cursor,
+            has_more,
+        })
     }
 
-    async fn trade_history(
+    async fn trade_history_page(
         &self,
-        symbol: &str,
-        limit: Option<u32>,
-    ) -> Result<Vec<FuturesTrade>, ExchangeError> {
-        let params = vec![
-            ("symbol".to_string(), symbol.to_string()),
-            ("limit".to_string(), Self::clamp_limit(limit).to_string()),
-        ];
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage<FuturesTrade>, ExchangeError> {
+        let symbol = query.symbol.clone().unwrap_or_default();
+        let mut anchor: Option<String> = None;
+        if let Some(c) = &query.cursor {
+            let payload = decode_cursor(c)?;
+            anchor = payload
+                .get("anchor")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+        }
+        let params = Self::history_params(&symbol, query, anchor);
         let value = self
             .signed_request(reqwest::Method::GET, "/fapi/v1/userTrades", params)
             .await?;
-        let trades: Vec<FuturesTrade> = serde_json::from_value(value)?;
-        Ok(trades)
+        let items: Vec<FuturesTrade> = serde_json::from_value(value)?;
+        let has_more = items.len() == query.limit;
+        let next_cursor = match items.last() {
+            Some(last) if has_more => Some(encode_cursor(&json!({
+                "ex": "binance",
+                "anchor": last.id,
+            }))),
+            _ => None,
+        };
+        Ok(HistoryPage {
+            items,
+            next_cursor,
+            has_more,
+        })
     }
 
     async fn cancel_futures_order(
@@ -1494,6 +1726,88 @@ mod tests {
         assert_eq!(utc_day_start_ms(day - 1), 0);
         let now = 1_700_000_000_000u64;
         assert_eq!(utc_day_start_ms(now), now - now % day);
+    }
+
+    #[test]
+    fn time_window_inclusive_bounds() {
+        let start = 1_700_000_000_000u64;
+        let end = start + 1_000;
+        assert!(in_time_window(start, Some(start), Some(end)));
+        assert!(in_time_window(end, Some(start), Some(end)));
+        assert!(!in_time_window(start - 1, Some(start), Some(end)));
+        assert!(!in_time_window(end + 1, Some(start), Some(end)));
+        // 缺省边界不限制。
+        assert!(in_time_window(0, None, Some(10)));
+        assert!(in_time_window(9_999_999_999_999, Some(0), None));
+    }
+
+    #[test]
+    fn history_limit_clamped() {
+        assert_eq!(HistoryQuery::clamp_history_limit(None), 50);
+        assert_eq!(HistoryQuery::clamp_history_limit(Some(0)), 1);
+        assert_eq!(HistoryQuery::clamp_history_limit(Some(1000)), 100);
+        assert_eq!(HistoryQuery::clamp_history_limit(Some(33)), 33);
+    }
+
+    #[test]
+    fn parse_history_time_ms_formats() {
+        assert_eq!(parse_history_time_ms("").unwrap(), None);
+        assert_eq!(
+            parse_history_time_ms("1700000000000").unwrap(),
+            Some(1_700_000_000_000)
+        );
+        let ms = parse_history_time_ms("2023-11-14T22:13:20")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ms, 1_700_000_000_000);
+        assert!(parse_history_time_ms("not-a-time").is_err());
+    }
+
+    #[test]
+    fn cursor_roundtrip_and_invalid() {
+        let payload = json!({"ex": "binance", "anchor": "12345"});
+        let cursor = encode_cursor(&payload);
+        let decoded = decode_cursor(&cursor).unwrap();
+        assert_eq!(decoded, payload);
+        // 非 Base64 字符 → 报错。
+        assert!(decode_cursor("!!!not-base64!!!").is_err());
+        // 损坏的编码串无法还原 JSON → 报错。
+        let bad = encode_cursor(&json!({"x": 1}));
+        let tampered = &bad[..bad.len().saturating_sub(1)];
+        assert!(decode_cursor(tampered).is_err());
+    }
+
+    #[test]
+    fn binance_history_params_include_time_and_anchor() {
+        let q = HistoryQuery {
+            symbol: Some("BTCUSDT".into()),
+            start_ms: Some(1),
+            end_ms: Some(2),
+            limit: 20,
+            cursor: None,
+        };
+        let p = BinanceFutures::history_params("BTCUSDT", &q, Some("9".into()));
+        assert!(p.contains(&("startTime".to_string(), "1".to_string())));
+        assert!(p.contains(&("endTime".to_string(), "2".to_string())));
+        assert!(p.contains(&("fromId".to_string(), "9".to_string())));
+        let plain = BinanceFutures::history_params("BTCUSDT", &q, None);
+        assert!(!plain.iter().any(|(k, _)| k == "fromId"));
+    }
+
+    #[test]
+    fn history_page_more_flag() {
+        let page: HistoryPage<u32> = HistoryPage {
+            items: vec![1, 2],
+            next_cursor: Some("c".into()),
+            has_more: true,
+        };
+        assert!(page.has_more && page.next_cursor.is_some());
+        let end: HistoryPage<u32> = HistoryPage {
+            items: vec![],
+            next_cursor: None,
+            has_more: false,
+        };
+        assert!(!end.has_more);
     }
 
     #[test]

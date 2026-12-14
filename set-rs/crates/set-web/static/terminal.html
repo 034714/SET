@@ -399,12 +399,15 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
           <div style="margin:10px 0 4px;font-size:12px;font-weight:600">历史委托 / 成交记录</div>
           <div style="border:1px solid var(--line);border-radius:10px;padding:10px;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
             <div><label>交易对</label><input id="hsSymbol" value="BTCUSDT" autocomplete="off" /></div>
-            <div><label>条数 limit（1–1000）</label><input id="hsLimit" type="number" min="1" max="1000" step="1" value="100" /></div>
+            <div><label>条数 limit（1–100）</label><input id="hsLimit" type="number" min="1" max="100" step="1" value="50" /></div>
             <div><label>&nbsp;</label><div style="display:flex;gap:6px;flex-wrap:wrap">
               <button class="small" id="hsOrdersBtn">历史委托</button>
               <button class="small" id="hsTradesBtn">成交记录</button>
               <button class="primary" id="hsQueryBtn">查询</button>
             </div></div>
+            <div><label>开始时间（UTC，可选）</label><input id="hsStart" type="datetime-local" /></div>
+            <div><label>结束时间（UTC，可选）</label><input id="hsEnd" type="datetime-local" /></div>
+            <div><label>&nbsp;</label><button class="small" id="hsMoreBtn" disabled>加载更多</button></div>
             <div id="hsStatus" class="mini" style="grid-column:span 3"></div>
           </div>
           <div style="overflow-x:auto;margin-top:8px"><table id="hsTable"><thead id="hsHead"></thead><tbody id="hsBody"></tbody></table></div>
@@ -501,8 +504,8 @@ const S={
   acctMode:'spot', futures:null, futOrderBusy:false, futPendingCid:null,
   // 合约设置：当前全局持仓模式（true=双向对冲）；busy 防重复提交。
   futSettings:{mode:null, busy:false},
-  // 合约历史：orders 历史委托 / trades 历史成交；busy 防重复查询。
-  history:{kind:'orders', busy:false},
+  // 合约历史：orders 历史委托 / trades 历史成交；busy 防重复查询；cursor 分页锚点。
+  history:{kind:'orders', busy:false, cursor:null, hasMore:false, rows:[]},
 };
 const IV_SEC={'1m':60,'5m':300,'15m':900,'30m':1800,'1h':3600,'4h':14400,'1d':86400};
 const WATCH=['BTC/USDT','ETH/USDT','SOL/USDT','BNB/USDT','XRP/USDT','DOGE/USDT','ADA/USDT','LINK/USDT','LTC/USDT','TRX/USDT'];
@@ -1171,11 +1174,19 @@ function renderHistoryHead(){
 }
 function setHistoryKind(kind){
   S.history.kind=kind;
+  S.history.cursor=null;
+  S.history.hasMore=false;
+  S.history.rows=[];
   $('hsOrdersBtn').classList.toggle('active',kind==='orders');
   $('hsTradesBtn').classList.toggle('active',kind==='trades');
   renderHistoryHead();
   $('hsBody').innerHTML='';
   $('hsStatus').textContent='';
+  $('hsMoreBtn').disabled=true;
+}
+function renderHistoryList(){
+  if(S.history.kind==='trades')renderHistoryTrades(S.history.rows);
+  else renderHistoryOrders(S.history.rows);
 }
 function renderHistoryOrders(rows){
   $('hsBody').innerHTML=rows.length?rows.map(o=>`
@@ -1206,34 +1217,50 @@ function renderHistoryTrades(rows){
     </tr>`).join('')
     : '<tr><td colspan="7" class="empty">暂无历史成交。</td></tr>';
 }
-async function queryHistory(){
+async function queryHistory(append){
   if(S.history.busy)return;
   const ex=$('acctExchange').value;
   const symbol=$('hsSymbol').value.trim();
   const limit=parseInt($('hsLimit').value,10);
   if(!symbol){ $('hsStatus').innerHTML='<span style="color:var(--red)">交易对不能为空</span>'; return; }
+  if(!append){ S.history.cursor=null; S.history.rows=[]; }
   S.history.busy=true;
   $('hsQueryBtn').disabled=true;
+  $('hsMoreBtn').disabled=true;
   $('hsStatus').innerHTML='<span>查询中…</span>';
   renderHistoryHead();
-  $('hsBody').innerHTML='';
   try{
     const q=new URLSearchParams({exchange:ex,kind:S.history.kind,symbol});
     if(!isNaN(limit))q.set('limit',String(limit));
+    const start=$('hsStart').value, end=$('hsEnd').value;
+    if(start)q.set('start',start);
+    if(end)q.set('end',end);
+    if(append&&S.history.cursor)q.set('cursor',S.history.cursor);
     const d=await api(`/api/account/futures/history?${q}`);
     const rows=S.history.kind==='trades'?(d.trades||[]):(d.orders||[]);
-    if(S.history.kind==='trades')renderHistoryTrades(rows); else renderHistoryOrders(rows);
-    $('hsStatus').innerHTML=`<span style="color:var(--green)">${esc(symbol)} ${S.history.kind==='trades'?'成交':'委托'} ${rows.length} 条（只读）</span>`;
+    S.history.rows=append?S.history.rows.concat(rows):rows;
+    S.history.cursor=d.next_cursor||null;
+    S.history.hasMore=!!d.has_more;
+    renderHistoryList();
+    const note=d.client_filtered?'（区间为客户端过滤，可能不全）':'';
+    $('hsStatus').innerHTML=`<span style="color:var(--green)">${esc(symbol)} ${S.history.kind==='trades'?'成交':'委托'} ${S.history.rows.length} 条（只读）${note}</span>`;
+    $('hsMoreBtn').disabled=!S.history.hasMore;
   }catch(e){
     $('hsStatus').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
   }finally{
     S.history.busy=false;
     $('hsQueryBtn').disabled=false;
+    $('hsMoreBtn').disabled=!S.history.hasMore;
   }
 }
 $('hsOrdersBtn').addEventListener('click',()=>setHistoryKind('orders'));
 $('hsTradesBtn').addEventListener('click',()=>setHistoryKind('trades'));
-$('hsQueryBtn').addEventListener('click',queryHistory);
+$('hsQueryBtn').addEventListener('click',()=>queryHistory(false));
+$('hsMoreBtn').addEventListener('click',()=>queryHistory(true));
+// 切换交易所 / 交易对 / 时间区间后重新查询，旧游标失效。
+['hsSymbol','hsStart','hsEnd'].forEach(id=>$(id).addEventListener('change',()=>{
+  S.history.cursor=null; S.history.hasMore=false; S.history.rows=[];
+}));
 setHistoryKind('orders');
 
 /* ---------- 合约限价下单（LIMIT/GTC；风控 + 二次确认；不修改杠杆/保证金模式） ---------- */

@@ -20,10 +20,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use set_exchange::{
-    validate_client_order_id, validate_order_precision, Balance, BinanceFutures, BinancePrivate,
-    ExchangeError, ExchangeId, FuturesAccount, FuturesOrder, FuturesOrderReceipt, FuturesTrade,
-    FuturesTrading, GateFutures, GatePrivate, HuobiPrivate, MarketData, MarketSource, OkxFutures,
-    OrderFilters, PositionRisk, PrivateConfig, PrivateTrading, Symbol,
+    parse_history_time_ms, validate_client_order_id, validate_order_precision, Balance,
+    BinanceFutures, BinancePrivate, ExchangeError, ExchangeId, FuturesAccount, FuturesOrder,
+    FuturesOrderReceipt, FuturesTrade, FuturesTrading, GateFutures, GatePrivate, HistoryPage,
+    HistoryQuery, HuobiPrivate, MarketData, MarketSource, OkxFutures, OrderFilters, PositionRisk,
+    PrivateConfig, PrivateTrading, Symbol,
 };
 
 use set_broker::{
@@ -1396,6 +1397,12 @@ struct FuturesHistoryQ {
     kind: Option<String>,
     symbol: String,
     limit: Option<u32>,
+    /// 区间开始（UTC 毫秒或 `YYYY-MM-DDTHH:MM[:SS]` datetime-local）。
+    start: Option<String>,
+    /// 区间结束（口径同 `start`，闭区间）。
+    end: Option<String>,
+    /// 不透明分页游标；续页时原样回传。
+    cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1512,27 +1519,25 @@ impl FutClient {
         }
     }
 
-    async fn order_history(
+    async fn order_history_page(
         &self,
-        symbol: &str,
-        limit: Option<u32>,
-    ) -> Result<Vec<FuturesOrder>, ExchangeError> {
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage<FuturesOrder>, ExchangeError> {
         match self {
-            Self::Binance(c) => c.order_history(symbol, limit).await,
-            Self::Gate(c) => c.order_history(symbol, limit).await,
-            Self::Okx(c) => c.order_history(symbol, limit).await,
+            Self::Binance(c) => c.order_history_page(query).await,
+            Self::Gate(c) => c.order_history_page(query).await,
+            Self::Okx(c) => c.order_history_page(query).await,
         }
     }
 
-    async fn trade_history(
+    async fn trade_history_page(
         &self,
-        symbol: &str,
-        limit: Option<u32>,
-    ) -> Result<Vec<FuturesTrade>, ExchangeError> {
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage<FuturesTrade>, ExchangeError> {
         match self {
-            Self::Binance(c) => c.trade_history(symbol, limit).await,
-            Self::Gate(c) => c.trade_history(symbol, limit).await,
-            Self::Okx(c) => c.trade_history(symbol, limit).await,
+            Self::Binance(c) => c.trade_history_page(query).await,
+            Self::Gate(c) => c.trade_history_page(query).await,
+            Self::Okx(c) => c.trade_history_page(query).await,
         }
     }
 
@@ -1695,7 +1700,7 @@ async fn account_futures(State(st): State<AppState>, Query(q): Query<FuturesQ>) 
     }))
 }
 
-/// 只读查询历史委托（`allOrders`）或历史成交（`userTrades`）。
+/// 只读查询历史委托（`allOrders`）或历史成交（`userTrades`）：时间区间 + 游标分页。
 /// 强制 `allow_trading = false`；不提供下单、撤单以外的写能力。
 async fn account_futures_history(
     State(st): State<AppState>,
@@ -1721,30 +1726,53 @@ async fn account_futures_history(
     if symbol.is_empty() {
         return Err(bad("交易对不能为空"));
     }
+    let start_ms = match q.start.as_deref() {
+        Some(s) => parse_history_time_ms(s).map_err(bad)?,
+        None => None,
+    };
+    let end_ms = match q.end.as_deref() {
+        Some(s) => parse_history_time_ms(s).map_err(bad)?,
+        None => None,
+    };
+    let query = HistoryQuery {
+        symbol: Some(symbol.clone()),
+        start_ms,
+        end_ms,
+        limit: HistoryQuery::clamp_history_limit(q.limit),
+        cursor: q.cursor.clone(),
+    };
+    // Gate 历史接口无可靠服务端时间参数，区间过滤在客户端完成；标记可能不全。
+    let client_filtered = ex == "gate";
     let client = FutClient::build(&ex, &cred, false)?;
     match kind.as_str() {
         "trades" => {
-            let trades = client
-                .trade_history(&symbol, q.limit)
+            let page = client
+                .trade_history_page(&query)
                 .await
                 .map_err(|e| map_futures_err(e, &ex))?;
             ok(json!({
                 "exchange": ex,
                 "kind": "trades",
                 "symbol": symbol,
-                "trades": trades,
+                "trades": page.items,
+                "next_cursor": page.next_cursor,
+                "has_more": page.has_more,
+                "client_filtered": client_filtered,
             }))
         }
         _ => {
-            let orders = client
-                .order_history(&symbol, q.limit)
+            let page = client
+                .order_history_page(&query)
                 .await
                 .map_err(|e| map_futures_err(e, &ex))?;
             ok(json!({
                 "exchange": ex,
                 "kind": "orders",
                 "symbol": symbol,
-                "orders": orders,
+                "orders": page.items,
+                "next_cursor": page.next_cursor,
+                "has_more": page.has_more,
+                "client_filtered": client_filtered,
             }))
         }
     }

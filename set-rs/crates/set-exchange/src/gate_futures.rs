@@ -18,8 +18,9 @@ use crate::private::PrivateConfig;
 use crate::types::ExchangeError;
 
 use super::futures::{
-    sum_realized_pnl, utc_day_start_ms, validate_client_order_id, FuturesAccount, FuturesOrder,
-    FuturesOrderReceipt, FuturesTrade, FuturesTrading, PositionRisk,
+    decode_cursor, encode_cursor, in_time_window, sum_realized_pnl, utc_day_start_ms,
+    validate_client_order_id, FuturesAccount, FuturesOrder, FuturesOrderReceipt, FuturesTrade,
+    FuturesTrading, HistoryPage, HistoryQuery, PositionRisk,
 };
 
 pub const DEFAULT_BASE: &str = "https://api.gateio.ws/api/v4";
@@ -382,45 +383,82 @@ impl FuturesTrading for GateFutures {
         Ok(parse_orders(arr))
     }
 
-    async fn order_history(
+    async fn order_history_page(
         &self,
-        symbol: &str,
-        limit: Option<u32>,
-    ) -> Result<Vec<FuturesOrder>, ExchangeError> {
-        let limit = super::futures::BinanceFutures::clamp_limit(limit);
-        let query = format!("status=finished&contract={symbol}&limit={limit}");
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage<FuturesOrder>, ExchangeError> {
+        let symbol = query.symbol.clone().unwrap_or_default();
+        let offset = match &query.cursor {
+            Some(c) => {
+                let payload = decode_cursor(c)?;
+                payload.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize
+            }
+            None => 0,
+        };
+        let query_str = gate_history_query(&symbol, query, offset, true);
         let value = self
-            .signed(reqwest::Method::GET, "/futures/usdt/orders", &query, None)
+            .signed(
+                reqwest::Method::GET,
+                "/futures/usdt/orders",
+                &query_str,
+                None,
+            )
             .await?;
         let arr = value
             .as_array()
             .ok_or_else(|| ExchangeError::Invalid("Gate 历史委托响应不是数组".into()))?;
-        Ok(parse_orders(arr))
+        // Gate 合约订单历史无可靠服务端时间区间参数：拉取一页后按 create_time 客户端过滤，
+        // 命中数少于 limit 不代表区间内无更多记录（降级策略，见 PROGRESS）。
+        let items: Vec<FuturesOrder> = parse_orders(arr)
+            .into_iter()
+            .filter(|o| in_time_window(o.time, query.start_ms, query.end_ms))
+            .collect();
+        let raw_len = arr.len();
+        let has_more = raw_len == query.limit;
+        let next_cursor = if has_more {
+            Some(encode_cursor(&json!({
+                "ex": "gate",
+                "offset": offset + query.limit,
+            })))
+        } else {
+            None
+        };
+        Ok(HistoryPage {
+            items,
+            next_cursor,
+            has_more,
+        })
     }
 
-    async fn trade_history(
+    async fn trade_history_page(
         &self,
-        symbol: &str,
-        limit: Option<u32>,
-    ) -> Result<Vec<FuturesTrade>, ExchangeError> {
-        let limit = super::futures::BinanceFutures::clamp_limit(limit);
-        let query = format!("contract={symbol}&limit={limit}");
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage<FuturesTrade>, ExchangeError> {
+        let symbol = query.symbol.clone().unwrap_or_default();
+        let offset = match &query.cursor {
+            Some(c) => {
+                let payload = decode_cursor(c)?;
+                payload.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize
+            }
+            None => 0,
+        };
+        let query_str = gate_history_query(&symbol, query, offset, false);
         let value = self
             .signed(
                 reqwest::Method::GET,
                 "/futures/usdt/my_trades",
-                &query,
+                &query_str,
                 None,
             )
             .await?;
         let arr = value
             .as_array()
             .ok_or_else(|| ExchangeError::Invalid("Gate 成交响应不是数组".into()))?;
-        let mut out = Vec::with_capacity(arr.len());
+        let mut fetched: Vec<FuturesTrade> = Vec::with_capacity(arr.len());
         for item in arr {
             let size = f64_of(item.get("size"));
             let side = if size >= 0.0 { "BUY" } else { "SELL" };
-            out.push(FuturesTrade {
+            fetched.push(FuturesTrade {
                 id: item
                     .get("id")
                     .map(super::futures::de_id_to_string)
@@ -432,7 +470,7 @@ impl FuturesTrading for GateFutures {
                 symbol: item
                     .get("contract")
                     .and_then(|v| v.as_str())
-                    .unwrap_or(symbol)
+                    .unwrap_or(&symbol)
                     .to_string(),
                 side: side.to_string(),
                 price: f64_of(item.get("price")),
@@ -448,7 +486,25 @@ impl FuturesTrading for GateFutures {
                 position_side: String::new(),
             });
         }
-        Ok(out)
+        let raw_len = arr.len();
+        let items: Vec<FuturesTrade> = fetched
+            .into_iter()
+            .filter(|t| in_time_window(t.time, query.start_ms, query.end_ms))
+            .collect();
+        let has_more = raw_len == query.limit;
+        let next_cursor = if has_more {
+            Some(encode_cursor(&json!({
+                "ex": "gate",
+                "offset": offset + query.limit,
+            })))
+        } else {
+            None
+        };
+        Ok(HistoryPage {
+            items,
+            next_cursor,
+            has_more,
+        })
     }
 
     async fn cancel_futures_order(
@@ -576,6 +632,19 @@ impl FuturesTrading for GateFutures {
     }
 }
 
+/// Gate 历史分页查询串（纯函数）：`contract` / `limit` / `offset`；时间区间由客户端过滤。
+fn gate_history_query(contract: &str, q: &HistoryQuery, offset: usize, finished: bool) -> String {
+    let mut parts = vec![
+        format!("contract={contract}"),
+        format!("limit={}", q.limit),
+        format!("offset={offset}"),
+    ];
+    if finished {
+        parts.insert(0, "status=finished".to_string());
+    }
+    parts.join("&")
+}
+
 /// Gate 订单（当前挂单 / 历史委托共用）字段归一化。
 ///
 /// `size` 带符号：正 = BUY，负 = SELL；`left` 为剩余数量，已成交 = |size| - |left|。
@@ -645,6 +714,24 @@ mod tests {
             recv_window_ms: 5000,
             allow_trading: allow,
         })
+    }
+
+    #[test]
+    fn gate_history_query_has_contract_limit_offset() {
+        let q = HistoryQuery {
+            symbol: Some("BTC_USDT".into()),
+            start_ms: None,
+            end_ms: None,
+            limit: 50,
+            cursor: None,
+        };
+        let orders = gate_history_query("BTC_USDT", &q, 100, true);
+        assert!(orders.contains("contract=BTC_USDT"));
+        assert!(orders.contains("limit=50"));
+        assert!(orders.contains("offset=100"));
+        assert!(orders.contains("status=finished"));
+        let trades = gate_history_query("BTC_USDT", &q, 0, false);
+        assert!(!trades.contains("status="));
     }
 
     #[test]

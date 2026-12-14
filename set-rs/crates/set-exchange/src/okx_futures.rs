@@ -28,8 +28,9 @@ use crate::private::PrivateConfig;
 use crate::types::ExchangeError;
 
 use super::futures::{
-    utc_day_start_ms, validate_order_precision, FuturesAccount, FuturesOrder, FuturesOrderReceipt,
-    FuturesTrade, FuturesTrading, OrderFilters, PositionRisk,
+    decode_cursor, encode_cursor, utc_day_start_ms, validate_order_precision, FuturesAccount,
+    FuturesOrder, FuturesOrderReceipt, FuturesTrade, FuturesTrading, HistoryPage, HistoryQuery,
+    OrderFilters, PositionRisk,
 };
 
 pub const DEFAULT_BASE: &str = "https://www.okx.com";
@@ -82,6 +83,25 @@ pub fn okx_swap_inst_id(flat: &str) -> String {
     } else {
         format!("{base}-SWAP")
     }
+}
+
+/// OKX 历史分页查询片段（纯函数）：`begin`/`end` 毫秒，`after` 为上一页最后一条 ordId/tradeId。
+fn okx_history_parts(inst: &str, q: &HistoryQuery, anchor: Option<String>) -> Vec<String> {
+    let mut parts = vec![
+        "instType=SWAP".to_string(),
+        format!("instId={inst}"),
+        format!("limit={}", q.limit),
+    ];
+    if let Some(s) = q.start_ms {
+        parts.push(format!("begin={s}"));
+    }
+    if let Some(e) = q.end_ms {
+        parts.push(format!("end={e}"));
+    }
+    if let Some(a) = anchor {
+        parts.push(format!("after={a}"));
+    }
+    parts
 }
 
 /// OKX 客户端订单号（`clOrdId`）校验：仅字母数字，长度 ≤ 32，不能以 `-` 开头。
@@ -642,37 +662,80 @@ impl FuturesTrading for OkxFutures {
         Ok(parse_orders(Self::data_array(&value)?))
     }
 
-    async fn order_history(
+    async fn order_history_page(
         &self,
-        symbol: &str,
-        limit: Option<u32>,
-    ) -> Result<Vec<FuturesOrder>, ExchangeError> {
-        let limit = super::futures::BinanceFutures::clamp_limit(limit);
-        let inst = okx_swap_inst_id(symbol);
-        let query = format!("instType=SWAP&instId={inst}&limit={limit}");
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage<FuturesOrder>, ExchangeError> {
+        let inst = okx_swap_inst_id(&query.symbol.clone().unwrap_or_default());
+        let mut anchor: Option<String> = None;
+        if let Some(c) = &query.cursor {
+            let payload = decode_cursor(c)?;
+            anchor = payload
+                .get("anchor")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+        }
+        let parts = okx_history_parts(&inst, query, anchor);
         let value = self
             .signed(
                 reqwest::Method::GET,
                 "/api/v5/trade/orders-history",
-                &query,
+                &parts.join("&"),
                 None,
             )
             .await?;
-        Ok(parse_orders(Self::data_array(&value)?))
+        let items = parse_orders(Self::data_array(&value)?);
+        let has_more = items.len() == query.limit;
+        let next_cursor = match items.last() {
+            Some(last) if has_more => Some(encode_cursor(&json!({
+                "ex": "okx",
+                "anchor": last.order_id,
+            }))),
+            _ => None,
+        };
+        Ok(HistoryPage {
+            items,
+            next_cursor,
+            has_more,
+        })
     }
 
-    async fn trade_history(
+    async fn trade_history_page(
         &self,
-        symbol: &str,
-        limit: Option<u32>,
-    ) -> Result<Vec<FuturesTrade>, ExchangeError> {
-        let limit = super::futures::BinanceFutures::clamp_limit(limit);
-        let inst = okx_swap_inst_id(symbol);
-        let query = format!("instType=SWAP&instId={inst}&limit={limit}");
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage<FuturesTrade>, ExchangeError> {
+        let inst = okx_swap_inst_id(&query.symbol.clone().unwrap_or_default());
+        let mut anchor: Option<String> = None;
+        if let Some(c) = &query.cursor {
+            let payload = decode_cursor(c)?;
+            anchor = payload
+                .get("anchor")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+        }
+        let parts = okx_history_parts(&inst, query, anchor);
         let value = self
-            .signed(reqwest::Method::GET, "/api/v5/trade/fills", &query, None)
+            .signed(
+                reqwest::Method::GET,
+                "/api/v5/trade/fills",
+                &parts.join("&"),
+                None,
+            )
             .await?;
-        Ok(parse_trades(Self::data_array(&value)?, &inst))
+        let items = parse_trades(Self::data_array(&value)?, &inst);
+        let has_more = items.len() == query.limit;
+        let next_cursor = match items.last() {
+            Some(last) if has_more => Some(encode_cursor(&json!({
+                "ex": "okx",
+                "anchor": last.id,
+            }))),
+            _ => None,
+        };
+        Ok(HistoryPage {
+            items,
+            next_cursor,
+            has_more,
+        })
     }
 
     async fn cancel_futures_order(
@@ -876,6 +939,27 @@ mod tests {
         assert_eq!(okx_swap_inst_id("BTC-USDT"), "BTC-USDT-SWAP");
         assert_eq!(okx_swap_inst_id("BTC-USDT-SWAP"), "BTC-USDT-SWAP");
         assert_eq!(okx_swap_inst_id("LTCUSDC"), "LTC-USDC-SWAP");
+    }
+
+    #[test]
+    fn okx_history_parts_include_begin_end_after() {
+        let q = HistoryQuery {
+            symbol: Some("BTCUSDT".into()),
+            start_ms: Some(1),
+            end_ms: Some(2),
+            limit: 40,
+            cursor: None,
+        };
+        let inst = okx_swap_inst_id("BTCUSDT");
+        let parts = okx_history_parts(&inst, &q, Some("o-9".into()));
+        let joined = parts.join("&");
+        assert!(parts.contains(&"instType=SWAP".to_string()));
+        assert!(joined.contains(&format!("instId={inst}")));
+        assert!(joined.contains("begin=1"));
+        assert!(joined.contains("end=2"));
+        assert!(joined.contains("after=o-9"));
+        let plain = okx_history_parts(&inst, &q, None);
+        assert!(!plain.iter().any(|p| p.starts_with("after=")));
     }
 
     #[test]

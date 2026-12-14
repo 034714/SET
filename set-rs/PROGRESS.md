@@ -979,6 +979,34 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   - `tdMode` 可选值（`cross` / `isolated` / `cash`）与账户 / 持仓读取字段；双向持仓下
     `posSide` 是否必传；`sz` 张数是否允许小数；规格公共接口是否需要签名。
 
+### 合约历史时间区间与分页（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 范围：Binance USD-M、Gate USDT、OKX SWAP 的历史委托 / 历史成交，统一支持按毫秒时间区间过滤与不透明游标分页；**只读**，历史接口不触发下单，风控 / 凭据 / 二次确认逻辑不作用于本链路。
+- 统一模型（`crates/set-exchange/src/futures.rs`）：
+  - `HistoryQuery { symbol: Option<String>, start_ms: Option<u64>, end_ms: Option<u64>, limit: usize, cursor: Option<String> }`；`HistoryPage<T> { items: Vec<T>, next_cursor: Option<String>, has_more: bool }`。
+  - 旧 trait 方法 `order_history(symbol, limit)` / `trade_history(symbol, limit)` 保留为默认薄封装（内部构造无区间、无游标的 `HistoryQuery` 后调用 page 方法），既有调用与既有测试行为不变；trait 新增 `order_history_page` / `trade_history_page`。
+  - 纯函数：
+    - `in_time_window(time, start, end)`：**闭区间** `start <= time <= end`；缺省边界不限制。
+    - `HistoryQuery::clamp_history_limit(Option<u32>)`：缺省 50，钳制 `1..=100`（区别于 Binance 旧 `clamp_limit` 的 `1..=1000`，旧函数保留未动）。
+    - `parse_history_time_ms(raw)`：空串 → `None`；纯数字按 UTC 毫秒；否则解析 `YYYY-MM-DDTHH:MM[:SS]`（datetime-local，**浏览器未带时区，后端按 UTC 解释**）；非法格式报错。
+    - `encode_cursor` / `decode_cursor`：不透明 URL-safe Base64（无 padding），内层 JSON；非法 Base64、损坏编码或 JSON 不匹配一律返回中文错误“分页游标无效或已过期，请重新查询”。cursor 只在确实还有下一页时返回。
+  - cursor payload（前端不可伪造）：Binance `{"ex":"binance","anchor": orderId/tradeId}`；Gate `{"ex":"gate","offset": n}`；OKX `{"ex":"okx","anchor": ordId/tradeId}`。同一 cursor 仅在同一 kind（orders/trades）、同一 symbol 与同一时间区间下有效；前端切换条件时重置 cursor。
+- 各家适配与降级：
+  - **Binance**：委托 `GET /fapi/v1/allOrders`，成交 `GET /fapi/v1/userTrades`。参数 `symbol`、`limit`、`startTime`、`endTime`、`fromId`（cursor anchor）；时间为毫秒，服务端时间区间。`has_more = items.len() == limit`；next_cursor 取最后一条 `order_id`（成交取 `id`）。
+  - **Gate**：委托 `GET /futures/usdt/orders?status=finished`，成交 `GET /futures/usdt/my_trades`。参数 `contract`、`limit`、`offset` 分页；**未使用可靠服务端时间参数**：拉取一页后按 `create_time`（Gate 秒级，`ms_of` 已 ×1000）走 `in_time_window` 客户端过滤。`has_more` 依据原始数组长度 `== limit`（过滤后为空不代表区间内无更多记录，属已知降级）；cursor 编码 `offset + limit`。响应带 `client_filtered: true`，前端提示“区间为客户端过滤，可能不全”。
+  - **OKX**：委托 `GET /api/v5/trade/orders-history`，成交 `GET /api/v5/trade/fills`。参数 `instType=SWAP`、`instId`（`okx_swap_inst_id` 归一）、`limit`、`begin`、`end`（按毫秒）、`after=<anchor>`；`has_more = len == limit`；next_cursor 取最后一条 `order_id` / `id`。
+  - 分页结束判定：返回条数 `< limit` 或无下一页锚点时 `has_more = false`，不返回 cursor。
+- Web 路由（`crates/set-web/src/lib.rs`）：`GET /api/account/futures/history` 接收 `exchange`、`kind`（orders/trades）、`symbol`、`limit`、`start`、`end`、`cursor`；`start`/`end` 经 `parse_history_time_ms` 解析，错误以 400 返回；响应含 `orders` 或 `trades`、`next_cursor`、`has_more`、`client_filtered`。`FutClient::build(..., false)` 保持只读，不触发下单。
+- 前端（`terminal.html`）：历史区块新增开始 / 结束 `datetime-local` 输入、“查询”与“加载更多”按钮；状态 `S.history = { kind, busy, cursor, hasMore, rows: [] }`；非追加查询重置 cursor 与 `rows`，追加请求携带上一次 cursor 并 `rows.concat(rows)`；切换交易所 / 交易对 / 时间区间时重置 cursor；时间显示沿用现有格式化；limit 上限 100、默认 50。
+- 测试（离线，不联网）：新增 8 个单测——时间闭区间边界命中 / 越界与缺省边界；limit 钳制（缺省 50、0→1、超上限→100、正常值透传）；时间解析（空串 / 毫秒数字 / datetime-local / 非法格式报错）；cursor 往返一致与非法 / 损坏 cursor 报错；分页 `has_more` / `next_cursor` 判定；Binance 参数构造断言 `startTime` / `endTime` / `fromId`；Gate 查询串断言 `contract` / `limit` / `offset`（及委托 `status=finished`）；OKX 参数断言 `instType=SWAP` / `instId` / `begin` / `end` / `after`。
+  - 全工作区 **201 通过、0 失败**（broker 36、core 11、data 5、decision 20、engine 12、exchange 102、web 15；上一轮 193，本轮 +8）；`cargo fmt --all -- --check` 干净；`cargo build --offline -p set-cli` 通过；`terminal.html` 内联脚本 `node --check` 通过。
+- 本轮未做：跨交易所历史合并；按成交聚合（汇总手续费 / 已实现盈亏跨页累计）；OKX archive（归档）历史接口切换；跨页时间聚合；真实账户联网核对参数名、排序方向与分页边界。
+- 接口字段 / 口径不确定点（离线无法核对，需真实账户联网确认）：
+  - Binance `fromId` 的分页方向，以及与 `startTime` / `endTime` 同时使用时的服务端口径；`allOrders` 是否需要额外时间窗口限制。
+  - OKX `after` / `before` 与返回降序排列的对应方向；`begin` / `end` 单位（当前按毫秒）；历史接口与 archive 接口各自覆盖的时间范围与切换条件。
+  - Gate 合约历史订单 / 成交是否存在当前代码未使用的服务端时间查询参数；`offset` 上限与空页判定。
+  - datetime-local 浏览器值不含时区，后端按 UTC 解释，是否与用户本地时间预期一致；Gate 秒级时间在边界秒内的毫秒截断口径。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。
