@@ -20,11 +20,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use set_exchange::{
-    parse_history_time_ms, validate_client_order_id, validate_order_precision, Balance,
-    BinanceFutures, BinancePrivate, ExchangeError, ExchangeId, FuturesAccount, FuturesOrder,
-    FuturesOrderReceipt, FuturesTrade, FuturesTrading, GateFutures, GatePrivate, HistoryPage,
-    HistoryQuery, HuobiPrivate, MarketData, MarketSource, OkxFutures, OrderFilters, PositionRisk,
-    PrivateConfig, PrivateTrading, Symbol,
+    parse_history_time_ms, validate_client_order_id, validate_order_precision,
+    validate_trigger_req, Balance, BinanceFutures, BinancePrivate, ExchangeError, ExchangeId,
+    FuturesAccount, FuturesOrder, FuturesOrderReceipt, FuturesTrade, FuturesTrading, GateFutures,
+    GatePrivate, HistoryPage, HistoryQuery, HuobiPrivate, MarketData, MarketSource, OkxFutures,
+    OrderFilters, PositionRisk, PrivateConfig, PrivateTrading, Symbol, TriggerKind,
+    TriggerOrderReq,
 };
 
 use set_broker::{
@@ -1717,6 +1718,18 @@ impl FutClient {
             }
         }
     }
+
+    /// 条件单（止损 / 止盈 / 市价触发）；Gate / OKX 由 trait 默认返回 Unsupported。
+    async fn place_trigger_order(
+        &self,
+        req: &TriggerOrderReq,
+    ) -> Result<FuturesOrderReceipt, ExchangeError> {
+        match self {
+            Self::Binance(c) => FuturesTrading::place_trigger_order(c, req).await,
+            Self::Gate(c) => FuturesTrading::place_trigger_order(c, req).await,
+            Self::Okx(c) => FuturesTrading::place_trigger_order(c, req).await,
+        }
+    }
 }
 
 /// 凭据闸门：未配置 → 409。
@@ -1792,6 +1805,8 @@ async fn account_futures(State(st): State<AppState>, Query(q): Query<FuturesQ>) 
         "exchange": ex,
         "read_only": true,
         "trading_enabled": trading_enabled,
+        // 条件单（止损 / 止盈）是否支持；仅 Binance 本轮完成请求构造，Gate / OKX 显式未适配。
+        "supports_trigger": ex == "binance",
         "account": account,
         "positions": positions,
         "open_orders": open_orders,
@@ -2861,6 +2876,381 @@ async fn account_futures_amend(
     }
 }
 
+// ---------- 合约条件单（止损 / 止盈 / 市价触发） ----------
+
+#[derive(Deserialize, Default)]
+struct FuturesTriggerReq {
+    exchange: Option<String>,
+    symbol: String,
+    side: String,
+    qty: Option<f64>,
+    trigger_price: f64,
+    /// `stop_market` / `take_profit_market`（`stop_limit` / `take_profit_limit` 预留）。
+    kind: String,
+    limit_price: Option<f64>,
+    reduce_only: Option<bool>,
+    position_side: Option<String>,
+    /// 全仓平仓（Binance `closePosition=true`）；与数量互斥。
+    close_position: Option<bool>,
+    /// 参考价（最新价 / 标记价），用于触发方向校验；缺失时跳过方向关系检查。
+    reference_price: Option<f64>,
+    /// 前端二次确认勾选；必须为 true 才允许真实条件单。
+    confirm: Option<bool>,
+    client_order_id: Option<String>,
+}
+
+/// 校验通过后的条件单归一化请求与风控名义。
+struct TriggerInput {
+    order: TriggerOrderReq,
+    notional: f64,
+}
+
+/// 条件单请求纯函数校验：二次确认、类型 / 方向 / 数量 / 触发价、互斥与方向关系。
+fn validate_futures_trigger_req(req: &FuturesTriggerReq) -> Result<TriggerInput, String> {
+    if !req.confirm.unwrap_or(false) {
+        return Err("需要二次确认：请勾选确认框后再提交条件单。".into());
+    }
+    let symbol = req.symbol.trim().to_string();
+    if symbol.is_empty() {
+        return Err("交易对不能为空".into());
+    }
+    let kind = TriggerKind::parse_kind(req.kind.trim())
+        .ok_or_else(|| format!("不支持的条件单类型: {}", req.kind.trim()))?;
+    let side = req.side.trim().to_ascii_uppercase();
+    if side != "BUY" && side != "SELL" {
+        return Err("side 仅支持 BUY/SELL".into());
+    }
+    let position_side = req
+        .position_side
+        .clone()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase();
+    let position_side = if position_side.is_empty() {
+        "BOTH".to_string()
+    } else {
+        position_side
+    };
+    if position_side != "BOTH" && position_side != "LONG" && position_side != "SHORT" {
+        return Err("position_side 仅支持 BOTH/LONG/SHORT".into());
+    }
+    // 条件单默认平仓（reduce-only）；用于开仓需前端显式关闭并通过风控。
+    let reduce_only = req.reduce_only.unwrap_or(true);
+    let close_position = req.close_position.unwrap_or(false);
+    let qty = req.qty.unwrap_or(0.0);
+    if close_position && qty > 1e-12 {
+        return Err("全仓平仓（closePosition）与指定数量互斥，请二选一。".into());
+    }
+    if !close_position && qty <= 0.0 {
+        return Err("平仓数量必须大于 0".into());
+    }
+    if req.trigger_price <= 0.0 {
+        return Err("触发价格必须大于 0".into());
+    }
+    let limit_price = req.limit_price;
+    let order = TriggerOrderReq {
+        symbol,
+        side,
+        qty,
+        trigger_price: req.trigger_price,
+        kind,
+        reduce_only,
+        position_side,
+        client_order_id: None,
+        limit_price,
+        close_position,
+    };
+    validate_trigger_req(&order, req.reference_price).map_err(|e| e.to_string())?;
+    let notional = if close_position {
+        0.0
+    } else {
+        qty * req.trigger_price
+    };
+    Ok(TriggerInput { order, notional })
+}
+
+/// 条件单平台降级：非 Binance 不产生任何下单请求，返回 501 中文提示。
+fn trigger_unsupported(ex: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "ok": false,
+            "exchange": ex,
+            "supports_trigger": false,
+            "error": "该交易所条件单暂未适配（触发单字段需联网核对）；可改用限价 / 市价手动平仓，或撤旧单后重新下单。",
+        })),
+    )
+}
+
+/// 合约条件单（止损 / 止盈 / 市价触发）：凭据 → 交易开关 → 二次确认 → 风控 → 精度 → 幂等。
+async fn account_futures_trigger(
+    State(st): State<AppState>,
+    Json(req): Json<FuturesTriggerReq>,
+) -> ApiResult {
+    let ex = req
+        .exchange
+        .clone()
+        .unwrap_or_else(|| "binance".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    let cred = require_cred(&st, &ex)?;
+    require_trading(&cred)?;
+    let input = validate_futures_trigger_req(&req).map_err(bad)?;
+    if ex != "binance" {
+        return Err(trigger_unsupported(&ex));
+    }
+    let order = input.order;
+
+    // 客户端幂等键：同一表单重试在窗口内复用；为空时后端生成。
+    let cid = match req
+        .client_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => gen_client_order_id(&ex),
+    };
+    validate_client_order_id(&cid, 36).map_err(bad)?;
+
+    let now = now_secs();
+    let readonly_client = FutClient::build(&ex, &cred, false)?;
+
+    // 幂等对账：已有成功回执直接返回；in_flight 先按单号反查；失败 / 陈旧记录允许继续。
+    let decision = {
+        let store = st.idem.lock().unwrap();
+        decide(store.get(&ex, &cid), now)
+    };
+    match decision {
+        IdemDecision::Cached => {
+            let cached = {
+                let store = st.idem.lock().unwrap();
+                store
+                    .get(&ex, &cid)
+                    .and_then(|r| r.receipt.clone())
+                    .unwrap_or(Value::Null)
+            };
+            let mut body = cached;
+            body["duplicate"] = json!(true);
+            body["client_order_id"] = json!(cid);
+            return Ok(Json(body));
+        }
+        IdemDecision::Reconcile => {
+            match readonly_client
+                .find_order_by_client_id(&order.symbol, &cid)
+                .await
+            {
+                Ok(Some(existing)) => {
+                    let receipt = serde_json::to_value(&existing).unwrap_or(Value::Null);
+                    {
+                        let mut store = st.idem.lock().unwrap();
+                        store.set_success(&ex, &cid, receipt, now);
+                    }
+                    st.save_idem();
+                    let body = json!({
+                        "ok": true,
+                        "exchange": ex,
+                        "receipt": existing,
+                        "client_order_id": cid,
+                        "duplicate": true,
+                        "recovered": true,
+                    });
+                    return Ok(Json(body));
+                }
+                Ok(None) => {
+                    return Err(bad("该单号条件单状态未知，请先在交易所核对或稍后重试"));
+                }
+                Err(e) => return Err(map_futures_err(e, &ex)),
+            }
+        }
+        IdemDecision::Allow => {}
+    }
+
+    // Binance：触发价走 tickSize；指定数量走 stepSize / 上下限 / 最小名义。全仓平仓不传数量，
+    // 仅校验触发价精度。规则拉取失败保守阻止，避免发出必然被拒或精度错误的单。
+    let filters = readonly_client
+        .exchange_filters(&order.symbol)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "error": "无法获取交易对精度规则，已阻止条件单",
+                    "exchange": ex,
+                })),
+            )
+        })?;
+    if order.close_position {
+        if filters.tick_size > 0.0 {
+            let rem = order.trigger_price / filters.tick_size;
+            if (rem - rem.round()).abs() > 1e-9 {
+                return Err(bad(format!(
+                    "触发价格 {} 不是最小价格变动 tickSize {} 的整数倍",
+                    order.trigger_price, filters.tick_size
+                )));
+            }
+        }
+    } else {
+        validate_order_precision(
+            order.trigger_price,
+            order.qty,
+            filters.tick_size,
+            filters.step_size,
+            filters.min_qty,
+            filters.max_qty,
+            filters.min_notional,
+        )
+        .map_err(bad)?;
+    }
+
+    // 风控：按条件单名义校验；全仓平仓单名义由交易所按整仓处理，本地按 0 口径提交。
+    let (risk_enabled, max_position_notional, daily_limit) = {
+        let rm = st.risk.lock().unwrap();
+        (
+            rm.is_enabled(),
+            rm.limits().max_position_notional,
+            rm.limits().max_daily_loss,
+        )
+    };
+    let positions = match readonly_client.positions().await {
+        Ok(p) => p,
+        Err(e) => {
+            if risk_enabled && max_position_notional > 0.0 {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "error": "无法读取真实持仓以校验持仓名义价值，已阻止条件单；请稍后重试。",
+                        "exchange": ex,
+                    })),
+                ));
+            }
+            let _ = e;
+            Vec::new()
+        }
+    };
+    let position_notional: f64 = positions
+        .iter()
+        .map(|p| p.position_amt.abs() * p.mark_price)
+        .sum();
+    let now_ms = now as u64 * 1000;
+    let realized_pnl_today = match readonly_client.realized_pnl_today(now_ms).await {
+        Ok(p) => p,
+        Err(e) => {
+            if risk_enabled && daily_limit > 0.0 {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "error": "无法读取当日已实现盈亏以校验日亏限额，已阻止条件单",
+                        "exchange": ex,
+                    })),
+                ));
+            }
+            let _ = e;
+            0.0
+        }
+    };
+    let account = Account {
+        cash: 0.0,
+        equity: 0.0,
+        realized_pnl_today,
+        position_notional,
+    };
+    if let Err(e) = st.risk.lock().unwrap().approve(input.notional, &account) {
+        let (code, msg) = match e {
+            RiskError::KillSwitchActive => (
+                StatusCode::FORBIDDEN,
+                "一键熔断已开启，禁止新开仓；请在风控设置中解除。",
+            ),
+            RiskError::OrderNotionalTooLarge => {
+                (StatusCode::FORBIDDEN, "单笔名义价值超过风控上限。")
+            }
+            RiskError::PositionNotionalTooLarge => {
+                (StatusCode::FORBIDDEN, "累计持仓名义价值超过风控上限。")
+            }
+            RiskError::DailyLossExceeded => (
+                StatusCode::FORBIDDEN,
+                "当日已实现亏损达到上限，禁止新开仓。",
+            ),
+        };
+        return Err((
+            code,
+            Json(json!({
+                "ok": false,
+                "risk_blocked": true,
+                "error": msg,
+                "risk_error": format!("{e:?}"),
+                "order_notional": input.notional,
+            })),
+        ));
+    }
+
+    let trade_client = FutClient::build(&ex, &cred, true)?;
+
+    // 下单前落 in_flight（持久化）：响应丢失 / 超时也能在下次提交时按单号对账。
+    {
+        let mut store = st.idem.lock().unwrap();
+        let rec = IdemRecord::new(
+            &ex,
+            &order.symbol,
+            &cid,
+            &order.side,
+            order.qty,
+            order.trigger_price,
+            &order.position_side,
+            order.reduce_only,
+            now,
+        );
+        store.upsert(rec);
+    }
+    st.save_idem();
+
+    let mut order_with_cid = order.clone();
+    order_with_cid.client_order_id = Some(cid.clone());
+    let receipt = match trade_client.place_trigger_order(&order_with_cid).await {
+        Ok(r) => r,
+        Err(ExchangeError::Unsupported(_)) => {
+            {
+                let mut store = st.idem.lock().unwrap();
+                store.set_status(&ex, &cid, IdemStatus::Failed, now);
+            }
+            st.save_idem();
+            return Err(trigger_unsupported(&ex));
+        }
+        Err(e) => {
+            // 交易所明确拒绝 / 本地校验失败 → Failed；超时 / 连接 / 鉴权 / 限流等结果未知
+            // 保持 InFlight，留给下次对账，不盲目重发。
+            let status = match &e {
+                ExchangeError::Api { .. } | ExchangeError::Invalid(_) => IdemStatus::Failed,
+                _ => IdemStatus::InFlight,
+            };
+            {
+                let mut store = st.idem.lock().unwrap();
+                store.set_status(&ex, &cid, status, now);
+            }
+            st.save_idem();
+            return Err(map_futures_err(e, &ex));
+        }
+    };
+
+    let body = json!({
+        "ok": true,
+        "exchange": ex,
+        "receipt": receipt,
+        "client_order_id": cid,
+        "duplicate": false,
+        "order_notional": input.notional,
+        "kind": order.kind.as_str(),
+        "close_position": order.close_position,
+        "note": "条件单触发后的成交价格 / 数量以交易所撮合为准；本轮未实现条件单列表查询与在线改单。",
+    });
+    {
+        let mut store = st.idem.lock().unwrap();
+        store.set_success(&ex, &cid, body.clone(), now);
+    }
+    st.save_idem();
+    ok(body)
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
@@ -2905,6 +3295,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/account/futures/cancel", post(account_futures_cancel))
         .route("/api/account/futures/order", post(account_futures_order))
         .route("/api/account/futures/amend", post(account_futures_amend))
+        .route(
+            "/api/account/futures/trigger",
+            post(account_futures_trigger),
+        )
         .route(
             "/api/account/futures/settings",
             get(account_futures_settings),
@@ -3286,5 +3680,85 @@ mod futures_order_req_tests {
             decide(store.get("binance", "cid-a"), now),
             IdemDecision::Reconcile
         );
+    }
+
+    fn base_trigger() -> FuturesTriggerReq {
+        let mut req = FuturesTriggerReq::default();
+        req.exchange = Some("binance".into());
+        req.symbol = "BTCUSDT".into();
+        req.side = "SELL".into();
+        req.qty = Some(0.1);
+        req.trigger_price = 90.0;
+        req.kind = "stop_market".into();
+        req.reference_price = Some(100.0);
+        req.confirm = Some(true);
+        req
+    }
+
+    #[test]
+    fn trigger_validator_requires_confirm_recognizes_kind_and_notional() {
+        let mut req = base_trigger();
+        req.confirm = Some(false);
+        assert!(validate_futures_trigger_req(&req).is_err());
+
+        let mut bad_kind = base_trigger();
+        bad_kind.kind = "iceberg".into();
+        assert!(validate_futures_trigger_req(&bad_kind).is_err());
+
+        let ok = validate_futures_trigger_req(&base_trigger()).unwrap();
+        assert_eq!(ok.order.kind, TriggerKind::StopMarket);
+        assert_eq!(ok.order.side, "SELL");
+        assert!(ok.order.reduce_only);
+        assert_eq!(ok.notional, 9.0);
+    }
+
+    #[test]
+    fn trigger_validator_close_position_excludes_qty_and_zero_notional() {
+        let mut req = base_trigger();
+        req.close_position = Some(true);
+        req.qty = Some(0.1);
+        assert!(validate_futures_trigger_req(&req).is_err());
+
+        let mut close = base_trigger();
+        close.close_position = Some(true);
+        close.qty = None;
+        let out = validate_futures_trigger_req(&close).unwrap();
+        assert!(out.order.close_position);
+        assert_eq!(out.notional, 0.0);
+    }
+
+    #[test]
+    fn trigger_validator_checks_direction_only_when_reference_price_available() {
+        // 多头止损触发价高于参考价 → 方向错误。
+        let mut wrong = base_trigger();
+        wrong.trigger_price = 110.0;
+        assert!(validate_futures_trigger_req(&wrong).is_err());
+
+        // 无参考价：只做正数 / 类型校验，不臆造方向关系。
+        let mut no_ref = base_trigger();
+        no_ref.reference_price = None;
+        no_ref.trigger_price = 110.0;
+        assert!(validate_futures_trigger_req(&no_ref).is_ok());
+
+        // 空头止盈触发价高于参考价 → 方向错误。
+        let mut tp_short = base_trigger();
+        tp_short.side = "BUY".into();
+        tp_short.kind = "take_profit_market".into();
+        tp_short.trigger_price = 110.0;
+        assert!(validate_futures_trigger_req(&tp_short).is_err());
+    }
+
+    #[test]
+    fn trigger_validator_limit_kind_requires_limit_price() {
+        let mut limit = base_trigger();
+        limit.kind = "stop_limit".into();
+        assert!(validate_futures_trigger_req(&limit).is_err());
+        limit.limit_price = Some(89.5);
+        assert!(validate_futures_trigger_req(&limit).is_ok());
+
+        // 市价触发单不应携带限价价格。
+        let mut market = base_trigger();
+        market.limit_price = Some(89.5);
+        assert!(validate_futures_trigger_req(&market).is_err());
     }
 }

@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 use crate::crypto::{hex_lower, hmac_sha256};
 use crate::http::build_client;
 use crate::private::{map_api_error, url_encode, PrivateConfig};
+use crate::trigger::{validate_trigger_req, TriggerOrderReq};
 use crate::types::ExchangeError;
 
 /// 供 Gate 等其它交易所客户端复用：从 JSON 值提取订单号字符串。
@@ -591,6 +592,9 @@ pub struct FuturesLeverageResult {
 }
 
 /// 合约私有交易统一接口（查询 + 撤单；下单为预留能力，不在本 trait 内）。
+// trait 方法保持 async fn 以匹配既有交易所实现；auto trait bound 限制与既有方法一致，
+// 此处统一抑制结构性提示，不针对单条新方法放宽其它业务 lint。
+#[allow(async_fn_in_trait)]
 pub trait FuturesTrading {
     /// 查询合约账户权益。
     async fn futures_account(&self) -> Result<FuturesAccount, ExchangeError>;
@@ -670,6 +674,17 @@ pub trait FuturesTrading {
     ) -> Result<FuturesOrderReceipt, ExchangeError> {
         Err(ExchangeError::Unsupported(
             "该交易所不支持原生改单，需撤旧单并重新下单".into(),
+        ))
+    }
+
+    /// 条件单（止损 / 止盈 / 市价触发）下单。默认 Unsupported；仅 Binance 实现请求构造，
+    /// Gate / OKX 触发单字段需联网核对，本轮不构造猜测性请求体。
+    async fn place_trigger_order(
+        &self,
+        _req: &TriggerOrderReq,
+    ) -> Result<FuturesOrderReceipt, ExchangeError> {
+        Err(ExchangeError::Unsupported(
+            "该交易所条件单暂未适配（触发单字段需联网核对）".into(),
         ))
     }
 }
@@ -878,6 +893,34 @@ impl BinanceFutures {
         } else {
             Err(map_api_error(status.as_u16(), &text))
         }
+    }
+
+    /// Binance USD-M 条件单请求参数（纯函数，离线断言字段名、字符串化与互斥口径）。
+    pub fn binance_trigger_body(req: &TriggerOrderReq) -> Vec<(String, String)> {
+        let mut params = vec![
+            ("symbol".to_string(), req.symbol.clone()),
+            ("side".to_string(), req.side.clone()),
+            ("positionSide".to_string(), req.position_side.clone()),
+            ("type".to_string(), req.kind.binance_type().to_string()),
+            ("stopPrice".to_string(), format!("{}", req.trigger_price)),
+        ];
+        // closePosition=true 的全仓平仓单由交易所按整仓处理；不再发送 reduceOnly / quantity。
+        if req.close_position {
+            params.push(("closePosition".to_string(), "true".to_string()));
+        } else {
+            params.push((
+                "reduceOnly".to_string(),
+                if req.reduce_only { "true" } else { "false" }.to_string(),
+            ));
+            params.push(("quantity".to_string(), format!("{}", req.qty)));
+        }
+        if let Some(lp) = req.limit_price {
+            params.push(("price".to_string(), format!("{lp}")));
+        }
+        if let Some(id) = &req.client_order_id {
+            params.push(("newClientOrderId".to_string(), id.clone()));
+        }
+        params
     }
 
     /// 预留下单参数校验（纯同步，便于离线单测覆盖通过/失败各一例）。
@@ -1265,6 +1308,53 @@ impl FuturesTrading for BinanceFutures {
             .await
     }
 
+    async fn place_trigger_order(
+        &self,
+        req: &TriggerOrderReq,
+    ) -> Result<FuturesOrderReceipt, ExchangeError> {
+        if !self.cfg.allow_trading {
+            return Err(ExchangeError::Invalid(
+                "真实合约条件单未启用：需显式 allow_trading 并通过风控/二次确认".into(),
+            ));
+        }
+        validate_trigger_req(req, None)?;
+        if let Some(id) = req.client_order_id.as_deref() {
+            validate_client_order_id(id, 36).map_err(ExchangeError::Invalid)?;
+        }
+        let params = Self::binance_trigger_body(req);
+        let value = self
+            .signed_request(reqwest::Method::POST, "/fapi/v1/order", params)
+            .await?;
+        Ok(FuturesOrderReceipt {
+            order_id: value
+                .get("orderId")
+                .map(de::id_value_to_string)
+                .unwrap_or_default(),
+            symbol: value
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&req.symbol)
+                .to_string(),
+            side: value
+                .get("side")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&req.side)
+                .to_string(),
+            position_side: value
+                .get("positionSide")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&req.position_side)
+                .to_string(),
+            price: Some(req.trigger_price),
+            qty: req.qty,
+            status: value
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
+    }
+
     async fn realized_pnl_today(&self, now_ms: u64) -> Result<f64, ExchangeError> {
         let start_ms = utc_day_start_ms(now_ms);
         let params = vec![
@@ -1358,6 +1448,7 @@ mod de {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trigger::TriggerKind;
 
     fn test_client(allow: bool) -> BinanceFutures {
         BinanceFutures::new(PrivateConfig {
@@ -1992,5 +2083,72 @@ mod tests {
         assert_eq!(f.min_notional, 100.0);
         // 缺失 symbol 返回错误，不静默给空规则。
         assert!(BinanceFutures::parse_filters("ETHUSDT", &v).is_err());
+    }
+
+    #[test]
+    fn binance_trigger_body_market_order_fields_and_string_values() {
+        let req = TriggerOrderReq {
+            symbol: "BTCUSDT".into(),
+            side: "SELL".into(),
+            qty: 0.5,
+            trigger_price: 90.0,
+            kind: TriggerKind::StopMarket,
+            reduce_only: true,
+            position_side: "BOTH".into(),
+            client_order_id: Some("cid-123".into()),
+            limit_price: None,
+            close_position: false,
+        };
+        let body = BinanceFutures::binance_trigger_body(&req);
+        let get = |k: &str| body.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+        assert_eq!(get("type"), Some("STOP_MARKET".into()));
+        assert_eq!(get("stopPrice"), Some("90".into()));
+        assert_eq!(get("quantity"), Some("0.5".into()));
+        assert_eq!(get("reduceOnly"), Some("true".into()));
+        assert_eq!(get("newClientOrderId"), Some("cid-123".into()));
+        assert!(get("closePosition").is_none());
+        assert!(get("price").is_none());
+    }
+
+    #[test]
+    fn binance_trigger_body_close_position_omits_qty_and_reduce_only() {
+        let req = TriggerOrderReq {
+            symbol: "BTCUSDT".into(),
+            side: "SELL".into(),
+            qty: 0.0,
+            trigger_price: 90.0,
+            kind: TriggerKind::TakeProfitMarket,
+            reduce_only: true,
+            position_side: "BOTH".into(),
+            client_order_id: None,
+            limit_price: None,
+            close_position: true,
+        };
+        let body = BinanceFutures::binance_trigger_body(&req);
+        let get = |k: &str| body.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+        assert_eq!(get("type"), Some("TAKE_PROFIT_MARKET".into()));
+        assert_eq!(get("closePosition"), Some("true".into()));
+        assert!(get("quantity").is_none());
+        assert!(get("reduceOnly").is_none());
+    }
+
+    #[test]
+    fn binance_trigger_body_limit_kind_carries_limit_price() {
+        let req = TriggerOrderReq {
+            symbol: "BTCUSDT".into(),
+            side: "SELL".into(),
+            qty: 0.5,
+            trigger_price: 90.0,
+            kind: TriggerKind::StopLimit,
+            reduce_only: true,
+            position_side: "BOTH".into(),
+            client_order_id: None,
+            limit_price: Some(89.5),
+            close_position: false,
+        };
+        let body = BinanceFutures::binance_trigger_body(&req);
+        let get = |k: &str| body.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+        assert_eq!(get("type"), Some("STOP".into()));
+        assert_eq!(get("price"), Some("89.5".into()));
     }
 }

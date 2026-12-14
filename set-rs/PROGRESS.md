@@ -1117,6 +1117,30 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - 测试（离线）：OKX amend body 字段省略 / 字符串化 / cid；改单请求二次确认、价格 / 数量正数、至少一项修改；旧单状态分类（NEW / LIVE 可改，FILLED / PARTIALLY_FILLED / CANCELED / 空状态拒绝）；改单计划保留旧方向与未改字段、名义计算；IdemRecord saga 旧 / 新单号与降级标记持久化，`InFlight` 再次提交走 `Reconcile`。
   - 全工作区 **226 通过、0 失败**（broker 49、core 11、data 5、decision 20、engine 13、exchange 105、web 23；上一轮 221，本轮 +5）；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace` 业务新增代码零 warning（基线 73；+1 为新 trait 方法沿用既有 `async fn in public trait` 结构性提示，与既有 trait 方法同类）；两个 HTML 内联脚本 `node --check` 通过；`cargo build -p set-cli` 通过。
 
+### 合约条件单领域模型与 Binance 触发单骨架（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 背景与缺口：上一轮 amend 闭环中持仓止损 / 止盈仅提示、未开放。本轮落地条件触发单（trigger / stop order）的领域模型、纯函数校验、Web 路由与前端表单闭环；交易开关 + 二次确认 + 风控 + 精度校验沿用既有下单链路，实盘默认关闭。离线环境无法联网核对交易所字段，**宁可显式 Unsupported / 降级，也不编造字段并声称已支持**。
+- 改动文件：
+  - `crates/set-exchange/src/trigger.rs`（新建）：`TriggerKind`（`StopMarket` / `TakeProfitMarket` / `StopLimit` / `TakeProfitLimit`；后两类本轮仅枚举预留）、`TriggerOrderReq`（symbol、side、qty、trigger_price、kind、reduce_only、position_side、client_order_id、可选 limit_price、close_position）；纯函数 `validate_trigger_req(req, reference_price: Option<f64>)`。
+  - `crates/set-exchange/src/futures.rs`：`FuturesTrading` trait 新增 `place_trigger_order(&self, req) -> Result<FuturesOrderReceipt, ExchangeError>`，默认返回 `Unsupported("该交易所条件单暂未适配（触发单字段需联网核对）")`；trait 加 `#[allow(async_fn_in_trait)]`（与既有异步方法一致，注释说明原因）。Binance 实现：先跑 `validate_trigger_req` → cid 长度校验（≤36）→ 纯函数 `binance_trigger_body` 构造表单字段 → 复用现有签名客户端 `POST /fapi/v1/order`；回执 `price` 回填触发价。Gate / OKX 不显式覆写，继承默认 Unsupported。
+  - `crates/set-exchange/src/lib.rs`：`pub mod trigger;` 并 re-export `TriggerKind` / `TriggerOrderReq` / `validate_trigger_req`。
+  - `crates/set-web/src/lib.rs`：`FuturesTriggerReq`、纯函数 `validate_futures_trigger_req`（产出 `TriggerInput { order, notional }`；reduce_only 默认 true；close_position 名义为 0，否则 qty × trigger_price）；账户只读响应新增 `supports_trigger`（Binance true，Gate / OKX false）；路由 `POST /api/account/futures/trigger`：凭据 → 交易开关 → 二次确认 → 校验 → 非 Binance 返回 501 `trigger_unsupported`（不产生任何下单请求）→ cid 规则 → IdemStore 幂等决策（Cached 重复返回；Reconcile 按 cid 反查；Allow 继续）→ Binance 规格精度校验 → 风控 `approve(notional, account)` → InFlight 记录 → 调用 `place_trigger_order`；`FutClient::place_trigger_order` 三 match 分发。
+  - `crates/set-web/static/terminal.html`：持仓表新增「操作」列与止损 / 止盈按钮（按持仓方向推导平仓 side；不支持交易所时按钮 disabled + tooltip）；挂单表新增「触发价」列（`stop_price > 0` 时展示），撤单复用现有逻辑；`openTriggerOrder` 弹窗（类型、触发价、数量、closePosition 勾选后禁用数量框、名义预览、二次确认）；`submitTrigger` 复用 `futPendingCid` / `futOrderBusy` 幂等与忙状态；Unsupported / 错误统一 toast，不显示成功。
+- 校验口径（纯函数，中文错误）：
+  - 触发价方向：多头止损 trigger < 参考价、多头止盈 trigger > 参考价；空头相反；**参考价缺失时跳过方向校验，只做正数 / 精度校验，不臆造方向**。
+  - qty > 0、触发价 > 0；精度复用既有 `validate_order_precision`（tickSize / stepSize / 最小数量 / 最小名义）；reduce_only 与双向 positionSide 冲突规则沿用普通下单。
+  - `close_position`（closePosition=true）与 `quantity` 互斥，二选一；closePosition 时省略 reduceOnly / quantity；限价类型必须提供 > 0 的 limit_price，市价类型拒绝携带 limit_price。
+- Binance body 口径（纯函数 + 单测断言序列化字段与字符串数值、cid）：`type=STOP_MARKET` / `TAKE_PROFIT_MARKET`（限价预留 `STOP` / `TAKE_PROFIT`）、`stopPrice`、`side`、`quantity`、`reduceOnly`、`positionSide`（双向持仓时）、`newClientOrderId`；closePosition=true 时只发 `closePosition=true`；限价类型附 `price`。
+- 失败分类与幂等：Api / Invalid → `Failed`（明确拒绝，允许同单号重试）；其余网络未知错误保持 `InFlight`，不盲目重发；Unsupported → Failed + 501。重复 cid 命中成功记录返回 `duplicate: true`；窗口内 InFlight 走 Reconcile 保守阻止重复提交。
+- 未建模 / 不确定项：
+  - 仅 Binance **请求构造**已实现；真实联网字段、触发后成交行为、部分成交本轮未验证（离线无 mock 客户端，HTTP 调用顺序与参数未被单测执行，覆盖范围为纯计划 / 校验 / body 构造）。
+  - Gate / OKX 触发单字段未联网核对，trait 显式 Unsupported；Web 501 + 前端 disabled / toast 降级，不写猜测性请求体。
+  - 限价触发类型（StopLimit / TakeProfitLimit）枚举预留，前端表单未开放。
+  - 条件单触发后的部分成交、条件单列表查询、条件单在线改单、批量条件单、全仓组合保证金未做。
+  - 触发单用于开仓（非 reduce-only）需显式关闭 reduce_only 并走风控；本轮前端表单固定平仓口径。
+- 测试（离线）：触发方向校验（多 / 空、止损 / 止盈、参考价缺失跳过方向）；数量 / 精度；closePosition 与 quantity 互斥；reduce_only / positionSide 冲突；Binance body 字段、字符串数值与 cid；Web validator（confirm + kind + 名义；close_position 零名义；方向校验仅在参考价存在；限价类型需 limit_price）；幂等重复、交易开关 / confirm / 风控拦截、网络未知保持 InFlight 的决策层口径沿用既有下单测试覆盖。
+  - 全工作区 **240 通过、0 失败**（broker 49、core 11、data 5、decision 20、engine 13、exchange 115、web 27；上一轮 226，本轮 +14：exchange +10、web +4）；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace` 业务新增代码零 warning（基线 73；trait 异步结构性提示由 `#[allow]` 抑制，计数净下降；历史 warning 未大规模改动）；两个 HTML 内联脚本 `node --check` 通过；`cargo build -p set-cli` 通过。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

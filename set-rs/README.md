@@ -46,7 +46,10 @@ SET.exe data inspect sample.csv
 
 合约挂单改价 / 改量：OKX 走原生 `amend-order`；Binance / Gate 无原生改单，由后端编排「撤旧单 + 下新单」，
 仅支持未成交限价单，部分成交订单不在线改量；撤旧成功而新单失败时标记为需人工核对补单，不返回成功。
-持仓止损 / 止盈属于条件触发单，本轮未开放在线修改。
+合约条件触发单（止损 / 止盈市价单）：仅 Binance USD-M 请求构造与下单骨架落地（离线环境未联网验证字段与成交行为）；
+Gate / OKX 触发单字段需联网核对，trait 显式返回 `Unsupported`，Web 返回 501、前端禁用按钮并提示改用限价 / 市价手动平仓，不产生下单请求。
+触发单默认 reduce-only（平仓用途）；限价触发类型（StopLimit / TakeProfitLimit）仅枚举预留、前端表单未开放；
+条件单触发后的部分成交、条件单列表查询与在线改单、OKX/Gate 触发单字段适配、全仓组合保证金未建模。
 
 图表终端右侧「AI」页可保存模型 Base URL / 模型名 / API Key（写入本机 `ai_config.json`，
 密钥脱敏回显、不入库），并查看每次 AI 决策历史（`ai_decisions.jsonl`，最近 500 条）；

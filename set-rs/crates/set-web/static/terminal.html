@@ -372,12 +372,12 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
           <div id="futAccount" style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px;margin:8px 0"></div>
           <div style="margin:8px 0 4px;font-size:12px;font-weight:600">持仓</div>
           <div style="overflow-x:auto"><table>
-            <thead><tr><th>交易对</th><th>方向</th><th>数量</th><th>开仓价</th><th>标记价</th><th>未实现盈亏</th><th>名义价值</th><th>ROE</th><th>逐仓保证金</th><th>杠杆</th><th>保证金模式</th><th>强平价</th></tr></thead>
+            <thead><tr><th>交易对</th><th>方向</th><th>数量</th><th>开仓价</th><th>标记价</th><th>未实现盈亏</th><th>名义价值</th><th>ROE</th><th>逐仓保证金</th><th>杠杆</th><th>保证金模式</th><th>强平价</th><th>操作</th></tr></thead>
             <tbody id="futPosBody"></tbody>
           </table></div>
           <div style="margin:10px 0 4px;font-size:12px;font-weight:600">当前挂单</div>
           <div style="overflow-x:auto"><table>
-            <thead><tr><th>交易对</th><th>方向</th><th>持仓方向</th><th>类型</th><th>价格</th><th>数量</th><th>已成交</th><th>时间</th><th>reduceOnly</th><th>状态</th><th>操作</th></tr></thead>
+            <thead><tr><th>交易对</th><th>方向</th><th>持仓方向</th><th>类型</th><th>价格</th><th>触发价</th><th>数量</th><th>已成交</th><th>时间</th><th>reduceOnly</th><th>状态</th><th>操作</th></tr></thead>
             <tbody id="futOrdBody"></tbody>
           </table></div>
           <div id="futSettingsBox" style="margin:10px 0 4px;display:none">
@@ -1082,6 +1082,8 @@ function renderFutures(d){
   ).join('') + pnlRow;
 
   const pos=(d.positions||[]).filter(p=>Math.abs(Number(p.position_amt)||0)>1e-12);
+  const canTrade=credAllowsTrading();
+  const supportsTrigger=d.supports_trigger!==false;
   const roeSpan=(p)=>{
     const im=Number(p.isolated_margin)||0, up=Number(p.un_realized_profit)||0;
     if(!(im>0)||isNaN(up))return '—';
@@ -1094,7 +1096,12 @@ function renderFutures(d){
     if(!isNaN(n)&&n!==0)return n;
     return Math.abs(Number(p.position_amt)||0)*(Number(p.mark_price)||0);
   };
-  $('futPosBody').innerHTML=pos.length?pos.map(p=>`
+  $('futPosBody').innerHTML=pos.length?pos.map(p=>{
+    const amt=Number(p.position_amt)||0;
+    const closeSide=amt>=0?'SELL':'BUY';
+    const qty=Math.abs(amt);
+    const mark=Number(p.mark_price)||0;
+    return `
     <tr>
       <td>${esc(p.symbol)}</td>
       <td>${posTag(p)}</td>
@@ -1108,11 +1115,14 @@ function renderFutures(d){
       <td>${fmtNum(p.leverage,1)}x</td>
       <td>${esc(p.margin_type)}</td>
       <td>${fmtPrice(p.liquidation_price)}</td>
-    </tr>`).join('')
-    : '<tr><td colspan="12" class="empty">当前无持仓。</td></tr>';
+      <td style="white-space:nowrap">
+        <button class="small" ${canTrade&&supportsTrigger?'':'disabled'} title="${supportsTrigger?'设置止损 / 止盈条件单（触发后市价平仓）':'该交易所条件单暂未适配；可手动限价 / 市价平仓'}"
+          onclick="openTriggerOrder('${esc(p.symbol)}','${closeSide}',${qty},${mark},'${esc(p.position_side||'BOTH')}')">止损/止盈</button>
+      </td>
+    </tr>`;}).join('')
+    : '<tr><td colspan="13" class="empty">当前无持仓。</td></tr>';
 
   const ord=d.open_orders||[];
-  const canTrade=credAllowsTrading();
   $('futOrdBody').innerHTML=ord.length?ord.map(o=>{
     const tip=`均价 ${fmtPrice(o.avg_price)}；客户端单号 ${esc(o.client_order_id||'—')}`;
     const untouched=Math.abs(Number(o.executed_qty)||0)<=1e-12;
@@ -1124,6 +1134,7 @@ function renderFutures(d){
       <td>${esc(o.position_side)}</td>
       <td>${esc(o.order_type)}</td>
       <td>${fmtPrice(o.price)}</td>
+      <td>${Number(o.stop_price)>0?fmtPrice(o.stop_price):'—'}</td>
       <td>${fmtNum(o.orig_qty,4)}</td>
       <td>${fmtNum(o.executed_qty,4)}</td>
       <td>${fmtTime(o.time)}</td>
@@ -1136,10 +1147,10 @@ function renderFutures(d){
           onclick="openAmendOrder('${esc(o.symbol)}','${esc(o.order_id)}',${Number(o.price)||0},${Number(o.orig_qty)||0},'${esc(o.side)}')">改价</button>
       </td>
     </tr>`;}).join('')
-    : '<tr><td colspan="11" class="empty">当前无挂单。</td></tr>';
+    : '<tr><td colspan="12" class="empty">当前无挂单。</td></tr>';
   const futNote=$('futHint');
   futNote.textContent=canTrade
-    ? '合约账户、持仓与挂单为只读查询；撤单 / 改价需点击按钮并在弹窗中二次确认。持仓止损 / 止盈属于条件触发单，本轮未开放在线修改。'
+    ? '合约账户、持仓与挂单为只读查询；撤单 / 改价需点击按钮并在弹窗中二次确认。止损 / 止盈条件单仅 Binance 本轮完成请求构造；Gate / OKX 触发单字段未适配，前端将明确提示，不会发送下单请求。'
     : '当前为只读：需在凭据中勾选允许真实下单/撤单后，撤单 / 改价按钮才可用。';
   refreshFutOrderForm();
 }
@@ -1233,6 +1244,77 @@ async function submitAmend(symbol, orderId, newPrice, newQty){
   }catch(e){
     S.futPendingCid=null;
     notify('改单失败', e.message, 'err');
+  }finally{
+    S.futOrderBusy=false;
+  }
+}
+
+function openTriggerOrder(symbol, closeSide, qty, markPrice, positionSide){
+  if(!credAllowsTrading()){ notify('只读', '需在凭据中勾选允许真实下单后才能提交条件单', 'err'); return; }
+  const body=`
+    <div class="kv"><span class="k">交易对 / 平仓方向</span><span class="v">${esc(symbol)} · ${esc(closeSide)}</span></div>
+    <div class="kv"><span class="k">持仓数量 / 标记价</span><span class="v">${fmtNum(qty,4)} · ${fmtPrice(markPrice)}</span></div>
+    <div style="margin:8px 0"><label>条件类型</label><select id="trigKind">
+      <option value="stop_market">止损市价单（触发后市价平仓）</option>
+      <option value="take_profit_market">止盈市价单（触发后市价平仓）</option>
+    </select></div>
+    <div style="margin:8px 0"><label>触发价格（必填）</label><input id="trigPrice" type="number" step="any" value="${markPrice||''}"></div>
+    <div style="margin:8px 0"><label>平仓数量（标的币；勾选全仓平仓后可不填）</label><input id="trigQty" type="number" step="any" value="${qty}"></div>
+    <label style="display:flex;gap:6px;align-items:center;margin-top:8px"><input type="checkbox" id="trigClosePos" style="width:auto"> 全仓平仓（closePosition，与数量互斥；Binance）</label>
+    <div id="trigPreview" class="mini" style="margin-top:6px"></div>
+    <label style="display:flex;gap:6px;align-items:center;margin-top:8px"><input type="checkbox" id="trigConfirm" style="width:auto"> 二次确认：确认按上述触发价提交止损 / 止盈条件单</label>
+    <div class="mini" style="margin-top:6px">条件单触发后的成交价与数量以交易所撮合为准；本轮未实现条件单列表查询与在线改单。</div>
+  `;
+  modal({title:'设置止损 / 止盈条件单', body, okText:'提交条件单', onOk:()=>{
+    const tp=Number($('trigPrice').value);
+    if(!(tp>0)){ notify('条件单失败', '触发价格必须大于 0', 'err'); return false; }
+    const closePos=$('trigClosePos').checked;
+    const qRaw=$('trigQty').value.trim();
+    const tq=qRaw===''?null:Number(qRaw);
+    if(!closePos && !(tq>0)){ notify('条件单失败', '平仓数量必须大于 0（或勾选全仓平仓）', 'err'); return false; }
+    if(!$('trigConfirm').checked){ notify('条件单失败', '需要勾选二次确认', 'err'); return false; }
+    submitTrigger(symbol, closeSide, positionSide, tq, tp, $('trigKind').value, closePos, markPrice);
+  }});
+  const preview=()=>{
+    const p=Number($('trigPrice').value)||0;
+    const cp=$('trigClosePos').checked;
+    const q=cp?0:(Number($('trigQty').value)||0);
+    $('trigPreview').textContent=cp
+      ? '全仓平仓：名义由交易所按整仓处理，本地不按数量估算名义。'
+      : `触发平仓名义约 ${fmtNum(p*q,2)}（计价币，仅供风控口径预览）`;
+  };
+  $('trigPrice').oninput=preview;
+  $('trigQty').oninput=preview;
+  $('trigClosePos').onchange=()=>{ $('trigQty').disabled=$('trigClosePos').checked; preview(); };
+  preview();
+}
+
+async function submitTrigger(symbol, closeSide, positionSide, qty, triggerPrice, kind, closePosition, referencePrice){
+  const ex=$('acctExchange').value;
+  if(!S.futPendingCid) S.futPendingCid=genCid();
+  S.futOrderBusy=true;
+  try{
+    const r=await fetch('/api/account/futures/trigger',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        exchange:ex, symbol, side:closeSide, qty, trigger_price:triggerPrice, kind,
+        reduce_only:true, position_side:positionSide, close_position:closePosition,
+        reference_price:referencePrice||null, confirm:true, client_order_id:S.futPendingCid,
+      }),
+    });
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok){
+      notify('条件单未提交', d.error||('HTTP '+r.status), 'err');
+      S.futPendingCid=null;
+      return;
+    }
+    notify('条件单已提交', `${symbol} ${d.kind||kind} 触发价 ${fmtPrice(triggerPrice)}`, 'ok');
+    S.futPendingCid=null;
+    queryFutures();
+  }catch(e){
+    S.futPendingCid=null;
+    notify('条件单失败', e.message, 'err');
   }finally{
     S.futOrderBusy=false;
   }
