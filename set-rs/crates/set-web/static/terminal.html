@@ -337,15 +337,46 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
         <div id="credList"></div>
 
         <div style="margin:14px 0 6px;display:flex;align-items:center;justify-content:space-between;gap:8px">
-          <strong style="font-size:13px">现货余额（只读）</strong>
-          <button class="small" id="balQueryBtn">查询余额</button>
+          <strong style="font-size:13px">账户视图</strong>
+          <span style="display:flex;gap:6px">
+            <button class="small active" id="modeSpotBtn" data-mode="spot">现货</button>
+            <button class="small" id="modeFuturesBtn" data-mode="futures">合约</button>
+          </span>
         </div>
-        <div id="balStatus" class="mini"></div>
-        <div style="overflow-x:auto"><table>
-          <thead><tr><th>资产</th><th>可用</th><th>冻结</th></tr></thead>
-          <tbody id="balBody"></tbody>
-        </table></div>
-        <div class="mini" style="margin-top:8px">当前仅查询现货余额；合约持仓、挂单与成交历史的查询接口待补齐。</div>
+
+        <!-- 现货（保持原有行为与接口不变） -->
+        <div id="spotPanel">
+          <div style="margin:6px 0;display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <strong style="font-size:13px">现货余额（只读）</strong>
+            <button class="small" id="balQueryBtn">查询余额</button>
+          </div>
+          <div id="balStatus" class="mini"></div>
+          <div style="overflow-x:auto"><table>
+            <thead><tr><th>资产</th><th>可用</th><th>冻结</th></tr></thead>
+            <tbody id="balBody"></tbody>
+          </table></div>
+        </div>
+
+        <!-- 合约：账户权益 / 持仓 / 当前挂单（只读；撤单需交易开关 + 二次确认） -->
+        <div id="futPanel" style="display:none">
+          <div style="margin:6px 0;display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <strong style="font-size:13px">USD-M 永续合约（只读）</strong>
+            <button class="small" id="futQueryBtn">查询合约</button>
+          </div>
+          <div id="futStatus" class="mini"></div>
+          <div id="futAccount" style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px;margin:8px 0"></div>
+          <div style="margin:8px 0 4px;font-size:12px;font-weight:600">持仓</div>
+          <div style="overflow-x:auto"><table>
+            <thead><tr><th>交易对</th><th>方向</th><th>数量</th><th>开仓价</th><th>标记价</th><th>未实现盈亏</th><th>杠杆</th><th>保证金模式</th><th>强平价</th></tr></thead>
+            <tbody id="futPosBody"></tbody>
+          </table></div>
+          <div style="margin:10px 0 4px;font-size:12px;font-weight:600">当前挂单</div>
+          <div style="overflow-x:auto"><table>
+            <thead><tr><th>交易对</th><th>方向</th><th>持仓方向</th><th>类型</th><th>价格</th><th>数量</th><th>已成交</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody id="futOrdBody"></tbody>
+          </table></div>
+          <div class="mini" style="margin-top:8px" id="futHint">合约账户、持仓与挂单为只读查询；撤单需在凭据中开启真实交易开关并二次确认。</div>
+        </div>
       </div>
 
       <!-- AI 模型与决策记录 -->
@@ -412,6 +443,8 @@ const S={
   submitting:false, pendingCid:null,
   // 当前选中、正在拖拽改止损/止盈的未平仓订单；null 表示表单是"新单草稿"。
   activeOrderId:null,
+  // 账户面板：spot 现货 / futures 合约；合约缓存最近一次只读查询结果。
+  acctMode:'spot', futures:null,
 };
 const IV_SEC={'1m':60,'5m':300,'15m':900,'30m':1800,'1h':3600,'4h':14400,'1d':86400};
 const WATCH=['BTC/USDT','ETH/USDT','SOL/USDT','BNB/USDT','XRP/USDT','DOGE/USDT','ADA/USDT','LINK/USDT','LTC/USDT','TRX/USDT'];
@@ -882,6 +915,7 @@ function renderCreds(list){
       </span>
     </div>`).join(''):'<div class="empty">尚未配置任何交易所密钥。</div>';
   syncAcctTradeFlag();
+  if(S.futures && S.acctMode==='futures') renderFutures(S.futures);
 }
 function syncAcctTradeFlag(){
   const c=(S.creds||[]).find(x=>x.exchange===$('acctExchange').value);
@@ -930,6 +964,110 @@ async function queryBalances(){
 $('acctSaveBtn').addEventListener('click',saveCred);
 $('balQueryBtn').addEventListener('click',queryBalances);
 $('acctExchange').addEventListener('change',syncAcctTradeFlag);
+
+/* ---------- 合约只读：账户权益 / 持仓 / 挂单 + 撤单二次确认 ---------- */
+function credAllowsTrading(){
+  const ex=$('acctExchange').value;
+  const c=(S.creds||[]).find(x=>x.exchange===ex);
+  return !!(c&&c.allow_trading);
+}
+function setAcctMode(mode){
+  S.acctMode=mode;
+  $('spotPanel').style.display = mode==='spot'?'':'none';
+  $('futPanel').style.display = mode==='futures'?'':'none';
+  document.querySelectorAll('#modeSpotBtn,#modeFuturesBtn').forEach(b=>b.classList.toggle('active',b.dataset.mode===mode));
+  if(mode==='futures') queryFutures();
+}
+function pnlSpan(v){
+  if(v==null||v===''||isNaN(Number(v))) return '—';
+  const n=Number(v);
+  const color=n>0?'var(--green)':n<0?'var(--red)':'var(--txt)';
+  return `<span style="color:${color}">${fmtNum(n,4)}</span>`;
+}
+function posTag(p){
+  const side=(p.position_side||'').toUpperCase();
+  if(side==='SHORT') return '<span class="tag short">空</span>';
+  if(side==='LONG') return '<span class="tag long">多</span>';
+  return Number(p.position_amt)>=0?'<span class="tag long">多</span>':'<span class="tag short">空</span>';
+}
+function renderFutures(d){
+  const acc=d.account||{};
+  const accRows=[
+    ['钱包余额', acc.total_wallet_balance],
+    ['未实现盈亏', acc.total_unrealized_profit],
+    ['保证金余额', acc.total_margin_balance],
+    ['可用保证金', acc.available_balance],
+    ['初始保证金', acc.total_initial_margin],
+    ['维持保证金', acc.total_maint_margin],
+  ];
+  $('futAccount').innerHTML=accRows.map(([k,v])=>
+    `<div class="kv" style="align-items:center"><span class="k">${k}</span><span class="v">${pnlSpan(v)}</span></div>`
+  ).join('');
+
+  const pos=(d.positions||[]).filter(p=>Math.abs(Number(p.position_amt)||0)>1e-12);
+  $('futPosBody').innerHTML=pos.length?pos.map(p=>`
+    <tr>
+      <td>${esc(p.symbol)}</td>
+      <td>${posTag(p)}</td>
+      <td>${fmtNum(p.position_amt,4)}</td>
+      <td>${fmtPrice(p.entry_price)}</td>
+      <td>${fmtPrice(p.mark_price)}</td>
+      <td>${pnlSpan(p.un_realized_profit)}</td>
+      <td>${fmtNum(p.leverage,1)}x</td>
+      <td>${esc(p.margin_type)}</td>
+      <td>${fmtPrice(p.liquidation_price)}</td>
+    </tr>`).join('')
+    : '<tr><td colspan="9" class="empty">当前无持仓。</td></tr>';
+
+  const ord=d.open_orders||[];
+  const canTrade=credAllowsTrading();
+  $('futHint').textContent=canTrade
+    ? '合约账户、持仓与挂单为只读查询；撤单需点击按钮并在弹窗中二次确认。'
+    : '当前为只读：需在凭据中勾选允许真实下单/撤单后，撤单按钮才可用。';
+  $('futOrdBody').innerHTML=ord.length?ord.map(o=>`
+    <tr>
+      <td>${esc(o.symbol)}</td>
+      <td>${o.side==='SELL'?'<span class="tag short">卖</span>':'<span class="tag long">买</span>'}</td>
+      <td>${esc(o.position_side)}</td>
+      <td>${esc(o.order_type)}</td>
+      <td>${fmtPrice(o.price)}</td>
+      <td>${fmtNum(o.orig_qty,4)}</td>
+      <td>${fmtNum(o.executed_qty,4)}</td>
+      <td>${esc(o.status)}</td>
+      <td style="white-space:nowrap">
+        <button class="small" ${canTrade?'':'disabled'} title="${canTrade?'撤单':'只读：需开启交易开关'}"
+          onclick="cancelFuturesOrder('${esc(o.symbol)}',${o.order_id})">撤单</button>
+      </td>
+    </tr>`).join('')
+    : '<tr><td colspan="9" class="empty">当前无挂单。</td></tr>';
+}
+async function queryFutures(){
+  const ex=$('acctExchange').value;
+  $('futStatus').textContent='查询中…';
+  $('futAccount').innerHTML=''; $('futPosBody').innerHTML=''; $('futOrdBody').innerHTML='';
+  try{
+    const d=await api(`/api/account/futures?exchange=${encodeURIComponent(ex)}`);
+    S.futures=d;
+    renderFutures(d);
+    const posN=(d.positions||[]).length, ordN=(d.open_orders||[]).length;
+    $('futStatus').innerHTML=`<span style="color:var(--green)">${esc(ex)} 合约只读（持仓 ${posN} / 挂单 ${ordN}）</span>`;
+  }catch(e){
+    $('futStatus').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
+  }
+}
+async function cancelFuturesOrder(symbol, orderId){
+  if(!confirm(`确认撤销合约挂单？\n交易对：${symbol}\n订单号：${orderId}\n撤单不可撤销。`)) return;
+  const ex=$('acctExchange').value;
+  try{
+    await api('/api/account/futures/cancel',{method:'POST',body:JSON.stringify({exchange:ex,symbol,order_id:orderId})});
+    notify('撤单已提交', `${symbol} #${orderId}`, 'ok');
+    queryFutures();
+  }catch(e){ notify('撤单失败', e.message, 'err'); }
+}
+$('modeSpotBtn').addEventListener('click',()=>setAcctMode('spot'));
+$('modeFuturesBtn').addEventListener('click',()=>setAcctMode('futures'));
+$('futQueryBtn').addEventListener('click',queryFutures);
+$('acctExchange').addEventListener('change',()=>{ if(S.acctMode==='futures') queryFutures(); });
 
 /* ---------- 行情加载 ---------- */
 async function loadBars(){

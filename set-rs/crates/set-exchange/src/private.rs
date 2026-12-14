@@ -282,7 +282,7 @@ impl PrivateTrading for BinancePrivate {
 }
 
 /// 最小百分号编码（保留 unreserved 字符）。
-fn url_encode(s: &str) -> String {
+pub(crate) fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -295,7 +295,7 @@ fn url_encode(s: &str) -> String {
 }
 
 /// 把交易所错误响应映射为统一错误；401/403 归为鉴权失败。
-fn map_api_error(status: u16, text: &str) -> ExchangeError {
+pub(crate) fn map_api_error(status: u16, text: &str) -> ExchangeError {
     if status == 401 || status == 403 {
         return ExchangeError::Auth(format!("HTTP {status}: {text}"));
     }

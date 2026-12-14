@@ -1,0 +1,638 @@
+//! 币安 USD-M 永续合约（Futures U-margined）只读接入与预留的下单路径。
+//!
+//! # 安全边界（重要，与现货私有接口一致）
+//!
+//! - 默认 `allow_trading = false`：仅允许查询账户权益、持仓与当前挂单；撤单/下单必须显式开启。
+//! - 本轮**不向 Web 注册任何下单路由、不加下单按钮、不接入实时引擎与风控**；
+//!   `place_futures_order` 只是已带参数校验与单测的底层预留路径，供下一轮在用户确认
+//!   保证金模式、杠杆、单向/双向持仓、reduce-only 与二次确认后再接线。
+//! - 密钥只来自本地加密凭据或环境变量，不写日志、错误信息或 git；本模块不提供提币、
+//!   资金划转、杠杆/保证金模式修改等高危接口。
+//! - 沙箱无外网；所有单测使用 `https://example.invalid`，不发起真实网络请求。
+//!
+//! 接口口径：
+//! - 账户：`GET /fapi/v2/account`
+//! - 持仓：`GET /fapi/v1/positionRisk`
+//! - 当前挂单：`GET /fapi/v1/openOrders`
+//! - 撤单：`DELETE /fapi/v1/order`
+//! - 预留下单：`POST /fapi/v1/order`
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::crypto::{hex_lower, hmac_sha256};
+use crate::http::build_client;
+use crate::private::{map_api_error, url_encode, PrivateConfig};
+use crate::types::ExchangeError;
+
+/// 币安合约 REST 默认域名（公开行情与私有签名同域）。
+pub const DEFAULT_BASE: &str = "https://fapi.binance.com";
+
+/// 合约账户权益（归一化字段，来自 `GET /fapi/v2/account`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FuturesAccount {
+    #[serde(
+        rename(deserialize = "totalWalletBalance", serialize = "total_wallet_balance"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub total_wallet_balance: f64,
+    #[serde(
+        rename(
+            deserialize = "totalUnrealizedProfit",
+            serialize = "total_unrealized_profit"
+        ),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub total_unrealized_profit: f64,
+    #[serde(
+        rename(deserialize = "totalMarginBalance", serialize = "total_margin_balance"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub total_margin_balance: f64,
+    #[serde(
+        rename(deserialize = "availableBalance", serialize = "available_balance"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub available_balance: f64,
+    #[serde(
+        rename(deserialize = "totalInitialMargin", serialize = "total_initial_margin"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub total_initial_margin: f64,
+    #[serde(
+        rename(deserialize = "totalMaintMargin", serialize = "total_maint_margin"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub total_maint_margin: f64,
+    #[serde(rename(deserialize = "canDeposit", serialize = "can_deposit"))]
+    pub can_deposit: bool,
+    #[serde(rename(deserialize = "canWithdraw", serialize = "can_withdraw"))]
+    pub can_withdraw: bool,
+}
+
+/// 持仓风险（归一化字段，来自 `GET /fapi/v1/positionRisk`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PositionRisk {
+    #[serde(rename(deserialize = "symbol", serialize = "symbol"))]
+    pub symbol: String,
+    #[serde(
+        rename(deserialize = "positionAmt", serialize = "position_amt"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub position_amt: f64,
+    #[serde(
+        rename(deserialize = "entryPrice", serialize = "entry_price"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub entry_price: f64,
+    #[serde(
+        rename(deserialize = "markPrice", serialize = "mark_price"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub mark_price: f64,
+    #[serde(
+        rename(deserialize = "unRealizedProfit", serialize = "un_realized_profit"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub un_realized_profit: f64,
+    #[serde(
+        rename(deserialize = "leverage", serialize = "leverage"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub leverage: f64,
+    #[serde(rename(deserialize = "marginType", serialize = "margin_type"))]
+    pub margin_type: String,
+    #[serde(rename(deserialize = "positionSide", serialize = "position_side"))]
+    pub position_side: String,
+    #[serde(
+        rename(deserialize = "liquidationPrice", serialize = "liquidation_price"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub liquidation_price: f64,
+}
+
+/// 当前挂单（归一化字段，来自 `GET /fapi/v1/openOrders`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FuturesOrder {
+    #[serde(rename(deserialize = "orderId", serialize = "order_id"))]
+    pub order_id: u64,
+    #[serde(rename(deserialize = "symbol", serialize = "symbol"))]
+    pub symbol: String,
+    #[serde(rename(deserialize = "side", serialize = "side"))]
+    pub side: String,
+    #[serde(rename(deserialize = "positionSide", serialize = "position_side"))]
+    pub position_side: String,
+    #[serde(
+        rename(deserialize = "price", serialize = "price"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub price: f64,
+    #[serde(
+        rename(deserialize = "origQty", serialize = "orig_qty"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub orig_qty: f64,
+    #[serde(
+        rename(deserialize = "executedQty", serialize = "executed_qty"),
+        deserialize_with = "de::f64_loose"
+    )]
+    pub executed_qty: f64,
+    #[serde(rename(deserialize = "status", serialize = "status"))]
+    pub status: String,
+    #[serde(rename(deserialize = "type", serialize = "order_type"))]
+    pub order_type: String,
+    #[serde(
+        rename(deserialize = "reduceOnly", serialize = "reduce_only"),
+        deserialize_with = "de::bool_loose"
+    )]
+    pub reduce_only: bool,
+    #[serde(rename(deserialize = "time", serialize = "time"))]
+    pub time: u64,
+}
+
+/// 预留下单回执（仅底层方法使用；Web 本轮不暴露下单接口）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FuturesOrderReceipt {
+    pub order_id: u64,
+    pub symbol: String,
+    pub side: String,
+    pub position_side: String,
+    pub price: Option<f64>,
+    pub qty: f64,
+    pub status: String,
+}
+
+/// 合约私有交易统一接口（查询 + 撤单；下单为预留能力，不在本 trait 内）。
+pub trait FuturesTrading {
+    /// 查询合约账户权益。
+    async fn futures_account(&self) -> Result<FuturesAccount, ExchangeError>;
+    /// 查询当前持仓（含零仓位条目由前端按数量过滤）。
+    async fn positions(&self) -> Result<Vec<PositionRisk>, ExchangeError>;
+    /// 查询当前挂单。
+    async fn open_orders(&self) -> Result<Vec<FuturesOrder>, ExchangeError>;
+    /// 按订单号撤单。需开启交易开关。
+    async fn cancel_futures_order(&self, symbol: &str, order_id: u64) -> Result<(), ExchangeError>;
+}
+
+/// 币安 USD-M 永续合约私有客户端。
+#[derive(Debug, Clone)]
+pub struct BinanceFutures {
+    cfg: PrivateConfig,
+    http: Client,
+}
+
+impl BinanceFutures {
+    pub fn new(cfg: PrivateConfig) -> Self {
+        Self {
+            cfg,
+            http: build_client(),
+        }
+    }
+
+    pub fn config(&self) -> &PrivateConfig {
+        &self.cfg
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// 对查询串做 HMAC-SHA256 签名（小写 hex），与现货签名口径一致。
+    fn sign(&self, query: &str) -> String {
+        hex_lower(hmac_sha256(self.cfg.secret.as_bytes(), query.as_bytes()).as_slice())
+    }
+
+    fn build_query(params: &[(String, String)]) -> String {
+        params
+            .iter()
+            .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
+    async fn signed_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        mut params: Vec<(String, String)>,
+    ) -> Result<Value, ExchangeError> {
+        params.push(("timestamp".to_string(), Self::now_ms().to_string()));
+        params.push((
+            "recvWindow".to_string(),
+            self.cfg.recv_window_ms.to_string(),
+        ));
+
+        let query = Self::build_query(&params);
+        let signature = self.sign(&query);
+        let url = format!(
+            "{}{}?{}&signature={}",
+            self.cfg.base_url.trim_end_matches('/'),
+            path,
+            query,
+            signature
+        );
+
+        let resp = self
+            .http
+            .request(method, &url)
+            .header("X-MBX-APIKEY", &self.cfg.api_key)
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+
+        if status.is_success() {
+            Ok(serde_json::from_str(&text)?)
+        } else {
+            Err(map_api_error(status.as_u16(), &text))
+        }
+    }
+
+    /// 预留下单参数校验（纯同步，便于离线单测覆盖通过/失败各一例）。
+    ///
+    /// 仅做基础合法性与方向一致性检查；杠杆、保证金模式、名义价值风控等
+    /// 需下一轮结合用户确认与风控层接入。
+    fn validate_order(
+        side: &str,
+        position_side: &str,
+        qty: f64,
+        price: f64,
+        reduce_only: bool,
+    ) -> Result<(), ExchangeError> {
+        let side = side.to_uppercase();
+        let position_side = position_side.to_uppercase();
+        if qty <= 0.0 {
+            return Err(ExchangeError::Invalid("数量必须为正数".into()));
+        }
+        if price <= 0.0 {
+            return Err(ExchangeError::Invalid("限价价格必须为正数".into()));
+        }
+        if side != "BUY" && side != "SELL" {
+            return Err(ExchangeError::Invalid("side 仅支持 BUY/SELL".into()));
+        }
+        if position_side != "BOTH" && position_side != "LONG" && position_side != "SHORT" {
+            return Err(ExchangeError::Invalid(
+                "position_side 仅支持 BOTH/LONG/SHORT".into(),
+            ));
+        }
+        // 双向持仓（对冲模式）下，reduce-only 平仓单方向必须与持仓方向相反。
+        if reduce_only {
+            match position_side.as_str() {
+                "LONG" if side != "SELL" => {
+                    return Err(ExchangeError::Invalid(
+                        "多头 reduce-only 平仓单方向必须为 SELL".into(),
+                    ));
+                }
+                "SHORT" if side != "BUY" => {
+                    return Err(ExchangeError::Invalid(
+                        "空头 reduce-only 平仓单方向必须为 BUY".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// 预留：下限价合约单。本轮不被 Web 路由调用，仅完成参数构造与校验。
+    ///
+    /// `position_side` ∈ `BOTH`（单向持仓）/`LONG`/`SHORT`（双向持仓）；
+    /// `reduce_only` 标记是否为平仓单。真实提交仍需 `allow_trading = true`。
+    pub async fn place_futures_order(
+        &self,
+        symbol: &str,
+        side: &str,
+        position_side: &str,
+        qty: f64,
+        price: f64,
+        reduce_only: bool,
+    ) -> Result<FuturesOrderReceipt, ExchangeError> {
+        if !self.cfg.allow_trading {
+            return Err(ExchangeError::Invalid(
+                "真实合约下单未启用：需显式 allow_trading 并通过风控/二次确认".into(),
+            ));
+        }
+        Self::validate_order(side, position_side, qty, price, reduce_only)?;
+
+        let side = side.to_uppercase();
+        let position_side = position_side.to_uppercase();
+        let params = vec![
+            ("symbol".to_string(), symbol.to_string()),
+            ("side".to_string(), side.clone()),
+            ("positionSide".to_string(), position_side.clone()),
+            ("type".to_string(), "LIMIT".to_string()),
+            ("timeInForce".to_string(), "GTC".to_string()),
+            ("quantity".to_string(), format!("{qty}")),
+            ("price".to_string(), format!("{price}")),
+            (
+                "reduceOnly".to_string(),
+                if reduce_only { "true" } else { "false" }.to_string(),
+            ),
+        ];
+        let value = self
+            .signed_request(reqwest::Method::POST, "/fapi/v1/order", params)
+            .await?;
+
+        Ok(FuturesOrderReceipt {
+            order_id: value.get("orderId").and_then(|v| v.as_u64()).unwrap_or(0),
+            symbol: value
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .unwrap_or(symbol)
+                .to_string(),
+            side: value
+                .get("side")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&side)
+                .to_string(),
+            position_side: value
+                .get("positionSide")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&position_side)
+                .to_string(),
+            price: value
+                .get("price")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok()),
+            qty: value
+                .get("origQty")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(qty),
+            status: value
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
+    }
+}
+
+impl FuturesTrading for BinanceFutures {
+    async fn futures_account(&self) -> Result<FuturesAccount, ExchangeError> {
+        let value = self
+            .signed_request(reqwest::Method::GET, "/fapi/v2/account", vec![])
+            .await?;
+        let account: FuturesAccount = serde_json::from_value(value)?;
+        Ok(account)
+    }
+
+    async fn positions(&self) -> Result<Vec<PositionRisk>, ExchangeError> {
+        let value = self
+            .signed_request(reqwest::Method::GET, "/fapi/v1/positionRisk", vec![])
+            .await?;
+        let positions: Vec<PositionRisk> = serde_json::from_value(value)?;
+        Ok(positions)
+    }
+
+    async fn open_orders(&self) -> Result<Vec<FuturesOrder>, ExchangeError> {
+        let value = self
+            .signed_request(reqwest::Method::GET, "/fapi/v1/openOrders", vec![])
+            .await?;
+        let orders: Vec<FuturesOrder> = serde_json::from_value(value)?;
+        Ok(orders)
+    }
+
+    async fn cancel_futures_order(&self, symbol: &str, order_id: u64) -> Result<(), ExchangeError> {
+        if !self.cfg.allow_trading {
+            return Err(ExchangeError::Invalid(
+                "真实合约撤单未启用：需显式 allow_trading 并通过风控/二次确认".into(),
+            ));
+        }
+        let params = vec![
+            ("symbol".to_string(), symbol.to_string()),
+            ("orderId".to_string(), order_id.to_string()),
+        ];
+        self.signed_request(reqwest::Method::DELETE, "/fapi/v1/order", params)
+            .await?;
+        Ok(())
+    }
+}
+
+/// 宽松数值/布尔反序列化：Binance 部分字段返回字符串数字，`reduceOnly` 也可能是
+/// 布尔或 `"true"/"false"` 字符串；此处统一归一化，避免直接 f64/bool 反序列化失败。
+mod de {
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde_json::Value;
+
+    pub fn f64_loose<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        let v = Value::deserialize(d)?;
+        match v {
+            Value::Number(n) => n
+                .as_f64()
+                .ok_or_else(|| serde::de::Error::custom("数字无法解析为 f64")),
+            Value::String(s) => s
+                .trim()
+                .parse::<f64>()
+                .map_err(|e| serde::de::Error::custom(e.to_string())),
+            Value::Null => Ok(0.0),
+            other => Err(serde::de::Error::custom(format!(
+                "不支持的数值字段: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn bool_loose<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        let v = Value::deserialize(d)?;
+        match v {
+            Value::Bool(b) => Ok(b),
+            Value::String(s) => Ok(s.eq_ignore_ascii_case("true")),
+            Value::Number(n) => Ok(n.as_i64().map(|x| x != 0).unwrap_or(false)),
+            Value::Null => Ok(false),
+            other => Err(serde::de::Error::custom(format!(
+                "不支持的布尔字段: {other:?}"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_client(allow: bool) -> BinanceFutures {
+        BinanceFutures::new(PrivateConfig {
+            api_key: "k".into(),
+            secret: "secret".into(),
+            base_url: "https://example.invalid".into(),
+            recv_window_ms: 5000,
+            allow_trading: allow,
+        })
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn account_deserializes_string_numbers() {
+        let raw = r#"{
+            "totalWalletBalance": "1234.56",
+            "totalUnrealizedProfit": "-12.34",
+            "totalMarginBalance": "1222.22",
+            "availableBalance": "500.00",
+            "totalInitialMargin": "722.22",
+            "totalMaintMargin": "30.00",
+            "canDeposit": true,
+            "canWithdraw": true
+        }"#;
+        let acc: FuturesAccount = serde_json::from_str(raw).unwrap();
+        assert_eq!(acc.total_wallet_balance, 1234.56);
+        assert_eq!(acc.total_unrealized_profit, -12.34);
+        assert_eq!(acc.total_margin_balance, 1222.22);
+        assert_eq!(acc.available_balance, 500.0);
+        assert_eq!(acc.total_initial_margin, 722.22);
+        assert_eq!(acc.total_maint_margin, 30.0);
+        assert!(acc.can_deposit && acc.can_withdraw);
+    }
+
+    #[test]
+    fn positions_deserialize_string_numbers() {
+        let raw = r#"[{
+            "symbol": "BTCUSDT",
+            "positionAmt": "0.5",
+            "entryPrice": "60000",
+            "markPrice": "60100",
+            "unRealizedProfit": "50.0",
+            "leverage": "10",
+            "marginType": "cross",
+            "positionSide": "LONG",
+            "liquidationPrice": "55000"
+        }, {
+            "symbol": "ETHUSDT",
+            "positionAmt": "-2",
+            "entryPrice": "3000",
+            "markPrice": "2980",
+            "unRealizedProfit": "40.0",
+            "leverage": 5,
+            "marginType": "isolated",
+            "positionSide": "SHORT",
+            "liquidationPrice": "3300"
+        }]"#;
+        let rows: Vec<PositionRisk> = serde_json::from_str(raw).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].symbol, "BTCUSDT");
+        assert_eq!(rows[0].position_amt, 0.5);
+        assert_eq!(rows[0].leverage, 10.0);
+        assert_eq!(rows[1].position_amt, -2.0);
+        assert_eq!(rows[1].leverage, 5.0);
+        assert_eq!(rows[1].position_side, "SHORT");
+    }
+
+    #[test]
+    fn open_orders_deserialize_reduce_only_string_and_bool() {
+        let raw = r#"[{
+            "orderId": 123456789,
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "positionSide": "LONG",
+            "price": "60000.0",
+            "origQty": "0.1",
+            "executedQty": "0.0",
+            "status": "NEW",
+            "type": "LIMIT",
+            "reduceOnly": "false",
+            "time": 1700000000000
+        }, {
+            "orderId": 987654321,
+            "symbol": "ETHUSDT",
+            "side": "SELL",
+            "positionSide": "SHORT",
+            "price": "2980",
+            "origQty": "1.5",
+            "executedQty": "0.4",
+            "status": "PARTIALLY_FILLED",
+            "type": "LIMIT",
+            "reduceOnly": true,
+            "time": 1700000001000
+        }]"#;
+        let orders: Vec<FuturesOrder> = serde_json::from_str(raw).unwrap();
+        assert_eq!(orders.len(), 2);
+        assert!(!orders[0].reduce_only);
+        assert!(orders[1].reduce_only);
+        assert_eq!(orders[0].order_id, 123456789);
+        assert_eq!(orders[1].executed_qty, 0.4);
+        assert_eq!(orders[1].order_type, "LIMIT");
+    }
+
+    #[test]
+    fn signature_is_lowercase_hex_and_stable() {
+        let c = test_client(false);
+        let q = "symbol=BTCUSDT&timestamp=1700000000000&recvWindow=5000";
+        let s1 = c.sign(q);
+        let s2 = c.sign(q);
+        assert_eq!(s1, s2);
+        assert_eq!(s1.len(), 64);
+        assert!(s1.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_eq!(
+            s1,
+            hex_lower(hmac_sha256(b"secret", q.as_bytes()).as_slice())
+        );
+    }
+
+    #[test]
+    fn trading_disabled_blocks_cancel_and_place() {
+        let c = test_client(false);
+        let rt = rt();
+        let err = rt
+            .block_on(c.cancel_futures_order("BTCUSDT", 1))
+            .unwrap_err();
+        assert!(matches!(err, ExchangeError::Invalid(_)));
+        let err = rt
+            .block_on(c.place_futures_order("BTCUSDT", "BUY", "LONG", 0.1, 60000.0, false))
+            .unwrap_err();
+        assert!(matches!(err, ExchangeError::Invalid(_)));
+    }
+
+    #[test]
+    fn order_validation_accepts_valid_params() {
+        assert!(BinanceFutures::validate_order("BUY", "LONG", 0.1, 60000.0, false).is_ok());
+        assert!(BinanceFutures::validate_order("SELL", "LONG", 0.1, 60000.0, true).is_ok());
+        assert!(BinanceFutures::validate_order("BUY", "SHORT", 0.1, 3000.0, true).is_ok());
+        assert!(BinanceFutures::validate_order("SELL", "BOTH", 1.0, 3000.0, false).is_ok());
+    }
+
+    #[test]
+    fn order_validation_rejects_bad_params() {
+        // 数量非正
+        assert!(matches!(
+            BinanceFutures::validate_order("BUY", "LONG", 0.0, 60000.0, false),
+            Err(ExchangeError::Invalid(_))
+        ));
+        // 价格非正
+        assert!(matches!(
+            BinanceFutures::validate_order("BUY", "LONG", 0.1, 0.0, false),
+            Err(ExchangeError::Invalid(_))
+        ));
+        // 非法 side
+        assert!(matches!(
+            BinanceFutures::validate_order("LONG", "LONG", 0.1, 60000.0, false),
+            Err(ExchangeError::Invalid(_))
+        ));
+        // 非法 position_side
+        assert!(matches!(
+            BinanceFutures::validate_order("BUY", "CROSS", 0.1, 60000.0, false),
+            Err(ExchangeError::Invalid(_))
+        ));
+        // 多头 reduce-only 必须 SELL
+        assert!(matches!(
+            BinanceFutures::validate_order("BUY", "LONG", 0.1, 60000.0, true),
+            Err(ExchangeError::Invalid(_))
+        ));
+        // 空头 reduce-only 必须 BUY
+        assert!(matches!(
+            BinanceFutures::validate_order("SELL", "SHORT", 0.1, 3000.0, true),
+            Err(ExchangeError::Invalid(_))
+        ));
+    }
+}

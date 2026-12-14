@@ -505,6 +505,37 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   合成 300 根 15m CSV 端到端：300 个盯市点、末值 0.303R 与累计净 R 一致、
   MTM 回撤 1.559R、年化夏普约 0.95；`node --check` 通过。
 
+### 币安合约只读账户/持仓/挂单与撤单（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 本轮接入 Binance USD-M 永续合约的只读查询与撤单路径，**不开放下单路由、不加下单按钮、
+  不接入实时引擎与风控**；现货接口、页面与行为保持不变。
+  - `set-exchange` 新增 `src/futures.rs`：`BinanceFutures`（默认 base `https://fapi.binance.com`，
+    HMAC-SHA256 签名、`timestamp/recvWindow`、`X-MBX-APIKEY` 与现货同一口径；签名与错误
+    映射复用 `private.rs` 的 crate 内辅助）；归一化 `FuturesAccount` / `PositionRisk` /
+    `FuturesOrder` / `FuturesOrderReceipt`；trait `FuturesTrading`（账户、持仓、挂单、撤单）。
+    数值字段兼容交易所返回字符串数字，`reduceOnly` 兼容布尔与 `"true"/"false"` 字符串。
+  - 预留底层 `place_futures_order(...)`（`POST /fapi/v1/order`）：仅做参数构造与校验
+    （数量/价格为正、side ∈ BUY/SELL、position_side ∈ BOTH/LONG/SHORT、双向持仓下
+    reduce-only 方向与持仓方向相反）；本层不做杠杆、保证金模式、名义价值风控判断。
+  - Web 新增 `GET /api/account/futures?exchange=`（只读聚合 `{exchange, read_only, account,
+    positions, open_orders}`；未配置 409；Auth 401 / 限流 429 / 其余 502；gate/huobi 合约
+    暂不支持并返回中文提示）与 `POST /api/account/futures/cancel`（`{exchange, symbol,
+    order_id}`；凭据 `allow_trading=false` 返回 409「未开启真实交易开关」；成功 `{ok:true}`）。
+  - `terminal.html` 账户面板新增「现货 / 合约」切换；合约视图分账户权益网格、持仓表、当前
+    挂单表三块渲染；撤单按钮 `confirm()` 二次确认后调撤单路由并刷新；只读时按钮禁用并提示
+    需开启交易开关；盈亏按正负着色。
+- 安全边界：默认只读，合约查询强制 `allow_trading=false`；撤单写操作必须凭据开启交易开关 +
+  前端二次确认；下单仅为已校验的底层预留路径，Web 未注册任何下单路由；密钥不写入日志、
+  响应或 git；本轮未提币、未改杠杆/保证金模式/持仓模式；未联网调用真实交易所（测试 base
+  使用 `https://example.invalid`）。
+- 测试（离线、无真实网络）：新增 7 个单测——账户字符串数字反序列化、持仓字符串数字反序列化、
+  挂单 `reduceOnly` 字符串/布尔兼容、签名稳定小写 hex、交易关闭时撤单/下单被拒、下单参数
+  校验通过 4 例、参数校验失败 6 例；全工作区 **131 通过、0 失败**；`cargo fmt --all`、
+  `cargo build --offline -p set-cli` 通过；`terminal.html` 内联脚本 `node --check` 通过。
+- 下一轮「合约下单」仍需用户确认：保证金模式（逐仓/全仓）、杠杆倍数、单向/双向持仓模式、
+  reduce-only 平仓口径、下单类型（限价/止盈止损）与价格/数量精度及最小名义价值、二次确认
+  文案与订单预览、风控限额（单笔/持仓/日亏）接入、API Key 权限范围与只读/交易权限核对。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

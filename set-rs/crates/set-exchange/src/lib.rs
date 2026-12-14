@@ -12,6 +12,7 @@
 pub mod binance;
 pub mod bybit;
 pub mod crypto;
+pub mod futures;
 pub mod gate;
 pub mod http;
 pub mod huobi;
@@ -23,6 +24,9 @@ pub mod types;
 
 pub use binance::BinanceSpot;
 pub use bybit::BybitSpot;
+pub use futures::{
+    BinanceFutures, FuturesAccount, FuturesOrder, FuturesOrderReceipt, FuturesTrading, PositionRisk,
+};
 pub use gate::{GatePrivate, GateSpot};
 pub use huobi::{HuobiPrivate, HuobiSpot};
 pub use market::MarketData;

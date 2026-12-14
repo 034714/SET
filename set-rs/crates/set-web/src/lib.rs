@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use set_exchange::{
-    Balance, BinancePrivate, ExchangeError, ExchangeId, GatePrivate, HuobiPrivate, MarketData,
-    MarketSource, PrivateConfig, PrivateTrading, Symbol,
+    Balance, BinanceFutures, BinancePrivate, ExchangeError, ExchangeId, FuturesTrading,
+    GatePrivate, HuobiPrivate, MarketData, MarketSource, PrivateConfig, PrivateTrading, Symbol,
 };
 
 use set_broker::{
@@ -1337,6 +1337,138 @@ fn rand_suffix() -> u64 {
     h.finish() % 1_000_000
 }
 
+#[derive(Deserialize, Default)]
+struct FuturesQ {
+    exchange: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FuturesCancelReq {
+    exchange: String,
+    symbol: String,
+    order_id: u64,
+}
+
+/// 把合约私有接口错误映射为 HTTP 状态，口径与现货余额接口一致：
+/// Auth → 401，限流 → 429，其余 → 502。
+fn map_futures_err(e: ExchangeError, ex: &str) -> (StatusCode, Json<Value>) {
+    let code = match e {
+        ExchangeError::Auth(_) => StatusCode::UNAUTHORIZED,
+        ExchangeError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    (
+        code,
+        Json(json!({ "error": e.to_string(), "exchange": ex })),
+    )
+}
+
+/// 只读查询币安 USD-M 永续合约账户权益、持仓与当前挂单。
+///
+/// 即使凭据开启了交易开关，本接口也强制 `allow_trading = false`；
+/// 不提供下单能力，不接入实时引擎与风控。
+async fn account_futures(State(st): State<AppState>, Query(q): Query<FuturesQ>) -> ApiResult {
+    let ex = q
+        .exchange
+        .unwrap_or_else(|| "binance".to_string())
+        .to_ascii_lowercase();
+    if ex != "binance" {
+        return Err(bad(format!(
+            "当前仅接入 Binance USD-M 永续合约；{ex} 合约暂不支持"
+        )));
+    }
+    let cred = { st.credentials.lock().unwrap().get(&ex) };
+    let Some(cred) = cred else {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "尚未配置该交易所的 API Key/Secret",
+                "configured": false,
+                "exchange": ex,
+            })),
+        ));
+    };
+    // 只读查询：合约账户/持仓/挂单接口不携带交易能力。
+    let cfg = PrivateConfig {
+        api_key: cred.api_key,
+        secret: cred.api_secret,
+        base_url: set_exchange::futures::DEFAULT_BASE.to_string(),
+        recv_window_ms: 5000,
+        allow_trading: false,
+    };
+    let client = BinanceFutures::new(cfg);
+    let account = client
+        .futures_account()
+        .await
+        .map_err(|e| map_futures_err(e, &ex))?;
+    let positions = client
+        .positions()
+        .await
+        .map_err(|e| map_futures_err(e, &ex))?;
+    let open_orders = client
+        .open_orders()
+        .await
+        .map_err(|e| map_futures_err(e, &ex))?;
+    ok(json!({
+        "exchange": ex,
+        "read_only": true,
+        "account": account,
+        "positions": positions,
+        "open_orders": open_orders,
+    }))
+}
+
+/// 撤合约挂单（写操作）：必须凭据开启交易开关；前端二次确认后再调用。
+/// 本轮仅开放撤单，不开放下单路由。
+async fn account_futures_cancel(
+    State(st): State<AppState>,
+    Json(req): Json<FuturesCancelReq>,
+) -> ApiResult {
+    let ex = req.exchange.trim().to_ascii_lowercase();
+    if ex != "binance" {
+        return Err(bad(format!(
+            "当前仅接入 Binance USD-M 永续合约；{ex} 合约暂不支持"
+        )));
+    }
+    let symbol = req.symbol.trim().to_string();
+    if symbol.is_empty() {
+        return Err(bad("交易对不能为空"));
+    }
+    let cred = { st.credentials.lock().unwrap().get(&ex) };
+    let Some(cred) = cred else {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "尚未配置该交易所的 API Key/Secret",
+                "configured": false,
+                "exchange": ex,
+            })),
+        ));
+    };
+    if !cred.allow_trading {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "未开启真实交易开关：请在凭据中勾选允许真实下单/撤单后再撤单。",
+                "configured": true,
+                "exchange": ex,
+            })),
+        ));
+    }
+    let cfg = PrivateConfig {
+        api_key: cred.api_key,
+        secret: cred.api_secret,
+        base_url: set_exchange::futures::DEFAULT_BASE.to_string(),
+        recv_window_ms: 5000,
+        allow_trading: true,
+    };
+    BinanceFutures::new(cfg)
+        .cancel_futures_order(&symbol, req.order_id)
+        .await
+        .map_err(|e| map_futures_err(e, &ex))?;
+    ok(json!({ "ok": true }))
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
@@ -1376,6 +1508,8 @@ pub fn router(state: AppState) -> Router {
             delete(account_credentials_delete),
         )
         .route("/api/account/balances", get(account_balances))
+        .route("/api/account/futures", get(account_futures))
+        .route("/api/account/futures/cancel", post(account_futures_cancel))
         .with_state(state)
 }
 
