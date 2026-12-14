@@ -28,6 +28,11 @@ use crate::http::build_client;
 use crate::private::{map_api_error, url_encode, PrivateConfig};
 use crate::types::ExchangeError;
 
+/// 供 Gate 等其它交易所客户端复用：从 JSON 值提取订单号字符串。
+pub(crate) fn de_id_to_string(v: &Value) -> String {
+    de::id_value_to_string(v)
+}
+
 /// 币安合约 REST 默认域名（公开行情与私有签名同域）。
 pub const DEFAULT_BASE: &str = "https://fapi.binance.com";
 
@@ -170,8 +175,12 @@ pub struct PositionRisk {
 /// 当前挂单（归一化字段，来自 `GET /fapi/v1/openOrders`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FuturesOrder {
-    #[serde(rename(deserialize = "orderId", serialize = "order_id"))]
-    pub order_id: u64,
+    #[serde(
+        rename(deserialize = "orderId", serialize = "order_id"),
+        deserialize_with = "de::id_loose",
+        default
+    )]
+    pub order_id: String,
     #[serde(rename(deserialize = "symbol", serialize = "symbol"))]
     pub symbol: String,
     #[serde(rename(deserialize = "side", serialize = "side"))]
@@ -234,10 +243,18 @@ pub struct FuturesOrder {
 /// 成交记录（归一化字段，来自 `GET /fapi/v1/userTrades`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FuturesTrade {
-    #[serde(rename(deserialize = "id", serialize = "id"))]
-    pub id: u64,
-    #[serde(rename(deserialize = "orderId", serialize = "order_id"))]
-    pub order_id: u64,
+    #[serde(
+        rename(deserialize = "id", serialize = "id"),
+        deserialize_with = "de::id_loose",
+        default
+    )]
+    pub id: String,
+    #[serde(
+        rename(deserialize = "orderId", serialize = "order_id"),
+        deserialize_with = "de::id_loose",
+        default
+    )]
+    pub order_id: String,
     #[serde(rename(deserialize = "symbol", serialize = "symbol"))]
     pub symbol: String,
     #[serde(rename(deserialize = "side", serialize = "side"))]
@@ -281,13 +298,21 @@ pub struct FuturesTrade {
 /// 预留下单回执（仅底层方法使用；Web 本轮不暴露下单接口）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FuturesOrderReceipt {
-    pub order_id: u64,
+    pub order_id: String,
     pub symbol: String,
     pub side: String,
     pub position_side: String,
     pub price: Option<f64>,
     pub qty: f64,
     pub status: String,
+}
+
+/// 杠杆设置回执（`POST /fapi/v1/leverage`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FuturesLeverageResult {
+    pub symbol: String,
+    pub leverage: u32,
+    pub max_notional_value: Option<f64>,
 }
 
 /// 合约私有交易统一接口（查询 + 撤单；下单为预留能力，不在本 trait 内）。
@@ -311,7 +336,8 @@ pub trait FuturesTrading {
         limit: Option<u32>,
     ) -> Result<Vec<FuturesTrade>, ExchangeError>;
     /// 按订单号撤单。需开启交易开关。
-    async fn cancel_futures_order(&self, symbol: &str, order_id: u64) -> Result<(), ExchangeError>;
+    async fn cancel_futures_order(&self, symbol: &str, order_id: &str)
+        -> Result<(), ExchangeError>;
 }
 
 /// 币安 USD-M 永续合约私有客户端。
@@ -345,6 +371,25 @@ impl BinanceFutures {
         match limit {
             None => 100,
             Some(n) => n.clamp(1, 1000),
+        }
+    }
+
+    /// 杠杆倍数纯校验：1..=125（交易所还会按交易对/名义价值进一步限制，错误原样上抛）。
+    pub fn validate_leverage(leverage: u32) -> Result<(), ExchangeError> {
+        if !(1..=125).contains(&leverage) {
+            return Err(ExchangeError::Invalid("杠杆倍数需在 1..=125 之间".into()));
+        }
+        Ok(())
+    }
+
+    /// 保证金模式纯校验：`ISOLATED`（逐仓）/`CROSSED`（全仓）。
+    pub fn validate_margin_type(margin_type: &str) -> Result<&'static str, ExchangeError> {
+        match margin_type.trim().to_uppercase().as_str() {
+            "ISOLATED" => Ok("ISOLATED"),
+            "CROSSED" => Ok("CROSSED"),
+            _ => Err(ExchangeError::Invalid(
+                "margin_type 仅支持 ISOLATED（逐仓）/CROSSED（全仓）".into(),
+            )),
         }
     }
 
@@ -477,7 +522,10 @@ impl BinanceFutures {
             .await?;
 
         Ok(FuturesOrderReceipt {
-            order_id: value.get("orderId").and_then(|v| v.as_u64()).unwrap_or(0),
+            order_id: value
+                .get("orderId")
+                .map(de::id_value_to_string)
+                .unwrap_or_default(),
             symbol: value
                 .get("symbol")
                 .and_then(|v| v.as_str())
@@ -508,6 +556,94 @@ impl BinanceFutures {
                 .unwrap_or("")
                 .to_string(),
         })
+    }
+
+    /// 只读查询当前持仓模式：`true` = 双向（对冲），`false` = 单向。
+    pub async fn position_mode(&self) -> Result<bool, ExchangeError> {
+        let value = self
+            .signed_request(reqwest::Method::GET, "/fapi/v1/positionSide/dual", vec![])
+            .await?;
+        let dual = match value.get("dualSidePosition") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
+            _ => false,
+        };
+        Ok(dual)
+    }
+
+    /// 修改指定交易对杠杆。账户级写操作，需 `allow_trading=true` 与前端二次确认。
+    pub async fn change_leverage(
+        &self,
+        symbol: &str,
+        leverage: u32,
+    ) -> Result<FuturesLeverageResult, ExchangeError> {
+        if !self.cfg.allow_trading {
+            return Err(ExchangeError::Invalid(
+                "真实合约设置未启用：需显式 allow_trading 并通过二次确认".into(),
+            ));
+        }
+        Self::validate_leverage(leverage)?;
+        let params = vec![
+            ("symbol".to_string(), symbol.to_string()),
+            ("leverage".to_string(), leverage.to_string()),
+        ];
+        let value = self
+            .signed_request(reqwest::Method::POST, "/fapi/v1/leverage", params)
+            .await?;
+        let max_notional_value = value
+            .get("maxNotionalValue")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .or_else(|| value.get("maxNotionalValue").and_then(|v| v.as_f64()));
+        Ok(FuturesLeverageResult {
+            symbol: value
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .unwrap_or(symbol)
+                .to_string(),
+            leverage: value
+                .get("leverage")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(leverage as u64) as u32,
+            max_notional_value,
+        })
+    }
+
+    /// 修改指定交易对保证金模式（逐仓/全仓）。有持仓或挂单时交易所会拒绝，错误原样上抛。
+    pub async fn change_margin_type(
+        &self,
+        symbol: &str,
+        margin_type: &str,
+    ) -> Result<(), ExchangeError> {
+        if !self.cfg.allow_trading {
+            return Err(ExchangeError::Invalid(
+                "真实合约设置未启用：需显式 allow_trading 并通过二次确认".into(),
+            ));
+        }
+        let mt = Self::validate_margin_type(margin_type)?;
+        let params = vec![
+            ("symbol".to_string(), symbol.to_string()),
+            ("marginType".to_string(), mt.to_string()),
+        ];
+        self.signed_request(reqwest::Method::POST, "/fapi/v1/marginType", params)
+            .await?;
+        Ok(())
+    }
+
+    /// 切换全局持仓模式（单向/双向）。有持仓或挂单时交易所会拒绝，错误原样上抛。
+    pub async fn change_position_mode(&self, dual_side: bool) -> Result<(), ExchangeError> {
+        if !self.cfg.allow_trading {
+            return Err(ExchangeError::Invalid(
+                "真实合约设置未启用：需显式 allow_trading 并通过二次确认".into(),
+            ));
+        }
+        let params = vec![(
+            "dualSidePosition".to_string(),
+            if dual_side { "true" } else { "false" }.to_string(),
+        )];
+        self.signed_request(reqwest::Method::POST, "/fapi/v1/positionSide/dual", params)
+            .await?;
+        Ok(())
     }
 }
 
@@ -568,7 +704,11 @@ impl FuturesTrading for BinanceFutures {
         Ok(trades)
     }
 
-    async fn cancel_futures_order(&self, symbol: &str, order_id: u64) -> Result<(), ExchangeError> {
+    async fn cancel_futures_order(
+        &self,
+        symbol: &str,
+        order_id: &str,
+    ) -> Result<(), ExchangeError> {
         if !self.cfg.allow_trading {
             return Err(ExchangeError::Invalid(
                 "真实合约撤单未启用：需显式 allow_trading 并通过风控/二次确认".into(),
@@ -605,6 +745,27 @@ mod de {
             other => Err(serde::de::Error::custom(format!(
                 "不支持的数值字段: {other:?}"
             ))),
+        }
+    }
+
+    /// 宽松订单/成交号：Binance 返回数字、Gate 返回字符串；统一归一化为 `String`。
+    pub fn id_loose<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        let v = Value::deserialize(d)?;
+        Ok(match v {
+            Value::String(s) => s,
+            Value::Number(n) => n.to_string(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        })
+    }
+
+    /// 从已解析的 JSON 值提取订单号字符串（数字/字符串/空）。
+    pub fn id_value_to_string(v: &Value) -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Null => String::new(),
+            other => other.to_string(),
         }
     }
 
@@ -742,7 +903,7 @@ mod tests {
         assert_eq!(orders.len(), 2);
         assert!(!orders[0].reduce_only);
         assert!(orders[1].reduce_only);
-        assert_eq!(orders[0].order_id, 123456789);
+        assert_eq!(orders[0].order_id, "123456789");
         assert_eq!(orders[1].executed_qty, 0.4);
         assert_eq!(orders[1].order_type, "LIMIT");
     }
@@ -885,8 +1046,8 @@ mod tests {
         }]"#;
         let trades: Vec<FuturesTrade> = serde_json::from_str(raw).unwrap();
         assert_eq!(trades.len(), 2);
-        assert_eq!(trades[0].id, 777001);
-        assert_eq!(trades[0].order_id, 123456789);
+        assert_eq!(trades[0].id, "777001");
+        assert_eq!(trades[0].order_id, "123456789");
         assert_eq!(trades[0].realized_pnl, 12.50);
         assert_eq!(trades[0].commission, 0.00012);
         assert_eq!(trades[0].commission_asset, "USDT");
@@ -924,7 +1085,7 @@ mod tests {
         let c = test_client(false);
         let rt = rt();
         let err = rt
-            .block_on(c.cancel_futures_order("BTCUSDT", 1))
+            .block_on(c.cancel_futures_order("BTCUSDT", "1"))
             .unwrap_err();
         assert!(matches!(err, ExchangeError::Invalid(_)));
         let err = rt
@@ -978,5 +1139,78 @@ mod tests {
             BinanceFutures::validate_order("BUY", "LONG", 0.1, 60000.0, true),
             Err(ExchangeError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn leverage_validation_bounds() {
+        assert!(BinanceFutures::validate_leverage(1).is_ok());
+        assert!(BinanceFutures::validate_leverage(125).is_ok());
+        assert!(matches!(
+            BinanceFutures::validate_leverage(0),
+            Err(ExchangeError::Invalid(_))
+        ));
+        assert!(matches!(
+            BinanceFutures::validate_leverage(126),
+            Err(ExchangeError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn margin_type_validation_normalizes_case() {
+        assert_eq!(
+            BinanceFutures::validate_margin_type("ISOLATED").unwrap(),
+            "ISOLATED"
+        );
+        assert_eq!(
+            BinanceFutures::validate_margin_type("crossed").unwrap(),
+            "CROSSED"
+        );
+        assert_eq!(
+            BinanceFutures::validate_margin_type(" isolated ").unwrap(),
+            "ISOLATED"
+        );
+        assert!(matches!(
+            BinanceFutures::validate_margin_type("CROSS"),
+            Err(ExchangeError::Invalid(_))
+        ));
+        assert!(matches!(
+            BinanceFutures::validate_margin_type(""),
+            Err(ExchangeError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn order_and_trade_ids_are_strings() {
+        let raw = r#"{
+            "orderId": 123456789,
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "positionSide": "LONG",
+            "price": "60000",
+            "origQty": "0.1",
+            "executedQty": "0.0",
+            "status": "NEW",
+            "type": "LIMIT",
+            "reduceOnly": false,
+            "time": 1700000000000
+        }"#;
+        let order: FuturesOrder = serde_json::from_str(raw).unwrap();
+        assert_eq!(order.order_id, "123456789");
+
+        let trade_raw = r#"{
+            "id": "777001",
+            "orderId": 123456789,
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "price": "60000",
+            "qty": "0.1",
+            "realizedPnl": "0",
+            "commission": "0.0001",
+            "commissionAsset": "USDT",
+            "time": 1700000001000
+        }"#;
+        let trade: FuturesTrade = serde_json::from_str(trade_raw).unwrap();
+        assert_eq!(trade.id, "777001");
+        assert_eq!(trade.order_id, "123456789");
     }
 }

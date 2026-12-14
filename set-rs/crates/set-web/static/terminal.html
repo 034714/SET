@@ -375,6 +375,22 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
             <thead><tr><th>交易对</th><th>方向</th><th>持仓方向</th><th>类型</th><th>价格</th><th>数量</th><th>已成交</th><th>时间</th><th>reduceOnly</th><th>状态</th><th>操作</th></tr></thead>
             <tbody id="futOrdBody"></tbody>
           </table></div>
+          <div id="futSettingsBox" style="margin:10px 0 4px;display:none">
+            <div style="font-size:12px;font-weight:600;margin-bottom:6px">账户设置（杠杆 / 保证金 / 持仓模式，仅 Binance）</div>
+            <div style="border:1px solid var(--line);border-radius:10px;padding:10px;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+              <div><label>全局持仓模式</label><div id="fsModeLabel" class="mini">—</div></div>
+              <div><label>切换持仓模式</label><button class="small" id="fsModeBtn">切换</button></div>
+              <div><label>交易对（杠杆/保证金）</label><input id="fsSymbol" value="BTCUSDT" autocomplete="off" /></div>
+              <div><label>杠杆倍数（1–125）</label><input id="fsLeverage" type="number" min="1" max="125" step="1" value="10" /></div>
+              <div><label>保证金模式</label><select id="fsMargin"><option value="ISOLATED">逐仓 ISOLATED</option><option value="CROSSED">全仓 CROSSED</option></select></div>
+              <div><label>&nbsp;</label><div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button class="small" id="fsLeverageBtn">应用杠杆</button>
+                <button class="small" id="fsMarginBtn">切换保证金</button>
+              </div></div>
+              <div id="fsMsg" class="mini" style="grid-column:span 3"></div>
+              <div id="fsDisabledNote" class="mini" style="grid-column:span 3;color:var(--red);display:none"></div>
+            </div>
+          </div>
           <div style="margin:10px 0 4px;font-size:12px;font-weight:600">历史委托 / 成交记录</div>
           <div style="border:1px solid var(--line);border-radius:10px;padding:10px;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
             <div><label>交易对</label><input id="hsSymbol" value="BTCUSDT" autocomplete="off" /></div>
@@ -476,6 +492,8 @@ const S={
   activeOrderId:null,
   // 账户面板：spot 现货 / futures 合约；合约缓存最近一次只读查询结果；下单防重复提交标志。
   acctMode:'spot', futures:null, futOrderBusy:false,
+  // 合约设置：当前全局持仓模式（true=双向对冲）；busy 防重复提交。
+  futSettings:{mode:null, busy:false},
   // 合约历史：orders 历史委托 / trades 历史成交；busy 防重复查询。
   history:{kind:'orders', busy:false},
 };
@@ -1004,8 +1022,9 @@ $('balQueryBtn').addEventListener('click',queryBalances);
 $('acctExchange').addEventListener('change',syncAcctTradeFlag);
 
 /* ---------- 合约只读：账户权益 / 持仓 / 挂单 + 撤单二次确认 ---------- */
+function futEx(){ return $('acctExchange').value; }
 function credAllowsTrading(){
-  const ex=$('acctExchange').value;
+  const ex=futEx();
   const c=(S.creds||[]).find(x=>x.exchange===ex);
   return !!(c&&c.allow_trading);
 }
@@ -1096,7 +1115,7 @@ function renderFutures(d){
       <td>${esc(o.status)}</td>
       <td style="white-space:nowrap">
         <button class="small" ${canTrade?'':'disabled'} title="${canTrade?'撤单':'只读：需开启交易开关'}"
-          onclick="cancelFuturesOrder('${esc(o.symbol)}',${o.order_id})">撤单</button>
+          onclick="cancelFuturesOrder('${esc(o.symbol)}','${esc(o.order_id)}')">撤单</button>
       </td>
     </tr>`;}).join('')
     : '<tr><td colspan="11" class="empty">当前无挂单。</td></tr>';
@@ -1112,6 +1131,7 @@ async function queryFutures(){
     renderFutures(d);
     const posN=(d.positions||[]).length, ordN=(d.open_orders||[]).length;
     $('futStatus').innerHTML=`<span style="color:var(--green)">${esc(ex)} 合约只读（持仓 ${posN} / 挂单 ${ordN}）</span>`;
+    refreshFutSettings();
   }catch(e){
     $('futStatus').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
   }
@@ -1221,6 +1241,15 @@ function refreshFutOrderForm(){
   const priceOk=(Number($('foPrice').value)||0)>0;
   const confirmOk=$('foConfirm').checked;
 
+  // Gate 合约本轮不提供下单与账户设置，隐藏限价下单表单。
+  const gate=futEx()==='gate';
+  $('futOrderBox').style.display=gate?'none':'';
+  if(gate){
+    $('foDisabledNote').style.display='';
+    $('foDisabledNote').textContent='Gate 合约下单与账户设置下一轮接入；当前仅支持账户/持仓/挂单/历史查询与撤单。';
+    return;
+  }
+
   $('foNotional').value=fmtNum(foNotional(),2);
   $('foReduceWarn').style.display=conflict?'':'none';
 
@@ -1272,6 +1301,79 @@ async function submitFuturesOrder(){
   $(id).addEventListener('change',refreshFutOrderForm);
 });
 $('foSubmit').addEventListener('click',submitFuturesOrder);
+
+/* ---------- 合约账户设置（杠杆 / 保证金 / 持仓模式；仅 Binance；交易开关 + 二次确认） ---------- */
+function renderFutSettingsMode(){
+  const mode=S.futSettings.mode;
+  const label=$('fsModeLabel'), btn=$('fsModeBtn');
+  if(mode===null||mode===undefined){ label.textContent='—'; btn.disabled=true; btn.textContent='切换'; return; }
+  label.textContent=mode?'双向（对冲）':'单向';
+  btn.textContent=mode?'切换为单向':'切换为双向';
+  btn.disabled=!futuresTradingEnabled()||S.futSettings.busy;
+}
+function setSettingButtonsDisabled(disabled){
+  ['fsModeBtn','fsLeverageBtn','fsMarginBtn'].forEach(id=>{ $(id).disabled=disabled; });
+}
+async function refreshFutSettings(){
+  const ex=futEx();
+  const box=$('futSettingsBox');
+  if(ex!=='binance'){ box.style.display='none'; return; }
+  box.style.display='';
+  $('fsMsg').textContent='';
+  const note=$('fsDisabledNote');
+  if(!futuresTradingEnabled()){
+    note.style.display='';
+    note.textContent='当前未开启真实交易：账户设置需在凭据中勾选允许真实交易后才可修改（当前仅展示当前模式）。';
+  }else{ note.style.display='none'; }
+  renderFutSettingsMode();
+  try{
+    const d=await api(`/api/account/futures/settings?exchange=${encodeURIComponent(ex)}`);
+    S.futSettings.mode=d.position_mode;
+    renderFutSettingsMode();
+  }catch(e){
+    $('fsModeLabel').textContent='—';
+    $('fsMsg').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
+  }
+}
+async function postFutSettings(path, body, okMsg){
+  const ex=futEx();
+  S.futSettings.busy=true;
+  setSettingButtonsDisabled(true);
+  $('fsMsg').textContent='提交中…';
+  try{
+    await api(path,{method:'POST',body:JSON.stringify(Object.assign({exchange:ex,confirm:true},body))});
+    notify('合约设置已更新', okMsg, 'ok');
+    await queryFutures();
+  }catch(e){
+    $('fsMsg').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
+    notify('合约设置失败', e.message, 'err');
+  }finally{
+    S.futSettings.busy=false;
+    setSettingButtonsDisabled(false);
+  }
+}
+$('fsModeBtn').addEventListener('click',()=>{
+  const dual=S.futSettings.mode;
+  if(dual===null||dual===undefined) return;
+  const next=!dual;
+  if(!confirm(`确认切换为${next?'双向（对冲）':'单向'}持仓模式？\n注意：切换前需先平掉所有持仓并撤销全部挂单，否则交易所会拒绝。`)) return;
+  postFutSettings('/api/account/futures/position-mode',{dual_side:next},`持仓模式 → ${next?'双向':'单向'}`);
+});
+$('fsLeverageBtn').addEventListener('click',()=>{
+  const symbol=$('fsSymbol').value.trim();
+  const lev=parseInt($('fsLeverage').value,10);
+  if(!symbol){ $('fsMsg').innerHTML='<span style="color:var(--red)">交易对不能为空</span>'; return; }
+  if(isNaN(lev)||lev<1||lev>125){ $('fsMsg').innerHTML='<span style="color:var(--red)">杠杆倍数需在 1–125 之间</span>'; return; }
+  if(!confirm(`确认将 ${symbol} 杠杆设置为 ${lev}x？\n账户级设置，影响该交易对的持仓仓位上限。`)) return;
+  postFutSettings('/api/account/futures/leverage',{symbol,leverage:lev},`${symbol} 杠杆 → ${lev}x`);
+});
+$('fsMarginBtn').addEventListener('click',()=>{
+  const symbol=$('fsSymbol').value.trim();
+  const mt=$('fsMargin').value;
+  if(!symbol){ $('fsMsg').innerHTML='<span style="color:var(--red)">交易对不能为空</span>'; return; }
+  if(!confirm(`确认将 ${symbol} 保证金模式切换为 ${mt}？\n注意：有持仓或挂单时交易所会拒绝，需先平仓/撤单。`)) return;
+  postFutSettings('/api/account/futures/margin',{symbol,margin_type:mt},`${symbol} 保证金 → ${mt}`);
+});
 
 $('modeSpotBtn').addEventListener('click',()=>setAcctMode('spot'));
 $('modeFuturesBtn').addEventListener('click',()=>setAcctMode('futures'));

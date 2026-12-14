@@ -631,6 +631,80 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   Gate / HTX / OKX 合约适配；真实联网联调与字段口径核对（Binance 部分字段在跨仓/逐仓、
   零仓位或某些订单类型下可能缺失，前端已按默认 `—` 兜底，真实账户数值仍需联网确认）。
 
+### 币安合约杠杆 / 保证金 / 持仓模式切换（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 账户级写操作，统一闸门：凭据存在（未配置 409）→ `allow_trading=true`（未开启 409）→
+  前端二次确认 `confirm=true`（缺失/非 true 400）→ 参数纯校验（400）。设置变更不接入
+  RiskManager 名义价值限额，但仍受交易开关与二次确认约束；默认关闭，不做任何自动切换。
+- `set-exchange/src/futures.rs`（`BinanceFutures`，均走现有 `signed_request`）：
+  - `position_mode()`：`GET /fapi/v1/positionSide/dual`，解析 `dualSidePosition`
+    （Bool 或 `"true"` 字符串），`true` = 双向对冲，`false` = 单向。
+  - `change_leverage(symbol, leverage)`：`POST /fapi/v1/leverage`；`validate_leverage`
+    纯校验 1..=125（交易所还会按交易对/名义价值进一步限制，错误原样上抛）；回执结构
+    `FuturesLeverageResult { symbol, leverage, max_notional_value }`。
+  - `change_margin_type(symbol, margin_type)`：`POST /fapi/v1/marginType`；
+    `validate_margin_type` 归一化 `ISOLATED` / `CROSSED`。
+  - `change_position_mode(dual_side)`：`POST /fapi/v1/positionSide/dual`，
+    `dualSidePosition` = `"true"` / `"false"`。
+  - 有持仓或挂单时 Binance 返回错误码（如 -4046 / -4048），exchange 层不吞错。
+- `set-web/src/lib.rs`：
+  - `GET /api/account/futures/settings?exchange=binance`：只读，返回
+    `{exchange, position_mode: Option<bool>}`；Gate 调用返回“Gate 合约设置暂未支持”。
+  - `POST /api/account/futures/leverage`（symbol / leverage / confirm）、
+    `POST /api/account/futures/margin`（symbol / margin_type / confirm）、
+    `POST /api/account/futures/position-mode`（dual_side / confirm，无 symbol）。
+  - 错误映射 Auth 401 / 限流 429 / 其余 502；`map_futures_err` 对 Api 错误码 -4046、
+    -4048 翻译为“当前有持仓或挂单，无法切换保证金/持仓模式，请先平仓或撤单”，其余保留
+    原始错误文本与 code。
+- `terminal.html` 合约面板新增「账户设置」卡片（仅 Binance 且 `trading_enabled` 时按钮可
+  操作，否则只读展示当前模式）：全局持仓模式展示（单向/双向）+ 切换按钮（confirm 明确
+  提示“需先无持仓无挂单”）；按交易对的杠杆倍数输入（1–125）、保证金模式下拉（逐仓
+  ISOLATED / 全仓 CROSSED）与“应用杠杆 / 切换保证金”按钮，各自 confirm；成功后刷新
+  持仓与设置；失败展示后端中文原因。
+
+### Gate USDT 永续只读 / 撤单 / 历史适配（订单号字符串化）（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 订单号统一为字符串：`FuturesOrder.order_id`、`FuturesTrade.id/order_id`、
+  `FuturesOrderReceipt.order_id` 由 u64 改为 `String`（反序列化复用 `de::id_loose`，
+  数字 → `to_string`，不做 `as_u64`）；trait `cancel_futures_order(symbol, order_id:&str)`、
+  Web 撤单请求 `order_id:String`、前端撤单传字符串引号包裹，全链路编译点与测试同步。
+- 新增 `set-exchange/src/gate_futures.rs`（`GateFutures`，基址复用现货
+  `https://api.gateio.ws/api/v4`，路径前缀 `/futures/usdt`；HMAC-SHA512 签名口径与现货
+  `gate.rs` 一致：`METHOD\nrequest_path?query\nsha512_hex(body)\ntimestamp`，头部
+  `KEY/Timestamp/SIGN`；复用 `map_gate_error`）。实现 `FuturesTrading`：
+  - `futures_account`：`GET /futures/usdt/accounts`，汇总 total / available /
+    unrealised_pnl / position_margin / order_margin（缺失默认 0）。
+  - `positions`：`GET /futures/usdt/positions`；`size` 带符号（正多负空），`position_side`
+    由 size 符号推导；映射 entry/mark/unrealised_pnl/leverage/margin_mode/
+    liquidation_price/margin；`notional = |size| * mark_price`。
+  - `open_orders`：`GET /futures/usdt/orders?status=open`；side 由 size 正负推导；
+    `orig_qty = |size|`，`executed = |size| - |left|`；`create_time` 秒 → 毫秒。
+  - `order_history`：`GET /futures/usdt/orders?status=finished&contract=&limit=`（Gate
+    历史必须带 contract）。
+  - `trade_history`：`GET /futures/usdt/my_trades?contract=&limit=`，映射 id/order_id/
+    contract/price/size/realised_pnl/fee/fee_currency/create_time。
+  - `cancel_futures_order`：`DELETE /futures/usdt/orders/{order_id}?contract={symbol}`；
+    `allow_trading=false` 拒绝（与 Binance 一致）。**Gate 合约下单本轮不实现。**
+- `set-web/src/lib.rs`：合约客户端改为 `enum FutClient { Binance, Gate }` 工厂分发，
+  凭据复用；`account_futures` / `history` / `cancel` 按 exchange 分发；非 binance/gate
+  返回中文“合约暂不支持”。阶段 A 的杠杆/保证金/持仓模式路由仍仅 Binance，Gate 返回
+  “Gate 合约设置暂未支持（下一轮接入）”。
+- `terminal.html`：交易所选择器选 Gate 时，账户/持仓/挂单/历史/撤单可用；限价下单表单与
+  设置卡片隐藏并提示“Gate 合约下单与账户设置下一轮接入；当前仅支持账户/持仓/挂单/历史
+  查询与撤单”；时间/数字格式化复用现有函数。
+- 测试（离线，base `https://example.invalid`）：新增 8 个单测——Binance 杠杆边界
+  （0/1/125/126）、保证金模式大小写归一与非法枚举、订单/成交订单号字符串化；Gate 账户
+  字符串数字反序列化、订单符号方向与数量/已成交映射、成交 fee/realised_pnl 映射、签名
+  稳定（128 位 hex 相同）、`allow_trading=false` 撤单被拒。全工作区 **151 通过、
+  0 失败**（broker 36、core 11、data 5、decision 20、engine 12、exchange 55、web 12）；
+  `cargo fmt --all -- --check` 干净；`cargo build --offline -p set-cli` 通过；
+  `terminal.html` 内联脚本 `node --check` 通过。
+- 本轮未做（留待后续）：Gate 合约下单（限价/市价/条件单）；OKX / HTX 合约适配；真实联网
+  联调与分页 / 时间区间查询；用成交历史回填当日已实现盈亏。Gate 字段口径不确定点：历史
+  订单 `left`（剩余数量）与成交数量字段、`fill_price` 平均成交价在不同订单类型下是否存在；
+  账户条目在统一账户与多合约条目两种返回结构下的汇总口径；`margin` 字段在跨仓模式下的
+  语义——离线无法核对，需真实账户联网确认。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

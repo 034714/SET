@@ -20,8 +20,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use set_exchange::{
-    Balance, BinanceFutures, BinancePrivate, ExchangeError, ExchangeId, FuturesTrading,
-    GatePrivate, HuobiPrivate, MarketData, MarketSource, PrivateConfig, PrivateTrading, Symbol,
+    Balance, BinanceFutures, BinancePrivate, ExchangeError, ExchangeId, FuturesAccount,
+    FuturesOrder, FuturesTrade, FuturesTrading, GateFutures, GatePrivate, HuobiPrivate, MarketData,
+    MarketSource, PositionRisk, PrivateConfig, PrivateTrading, Symbol,
 };
 
 use set_broker::{
@@ -37,7 +38,7 @@ use set_engine::{BacktestRunner, EngineConfig};
 
 mod credentials;
 mod live;
-use credentials::{CredMask, CredentialStore};
+use credentials::{CredMask, CredentialStore, StoredCred};
 use live::{LiveManager, LiveStartReq};
 
 #[derive(RustEmbed)]
@@ -1355,24 +1356,157 @@ struct FuturesHistoryQ {
 struct FuturesCancelReq {
     exchange: String,
     symbol: String,
-    order_id: u64,
+    order_id: String,
 }
 
 /// 把合约私有接口错误映射为 HTTP 状态，口径与现货余额接口一致：
-/// Auth → 401，限流 → 429，其余 → 502。
+/// Auth → 401，限流 → 429，其余 → 502。常见 Binance 错误码翻译成中文。
+fn translate_api(code: i64, msg: &str) -> String {
+    match code {
+        // -4046：保证金模式切换被拒；-4048：持仓模式切换被拒（有持仓/挂单）。
+        -4046 | -4048 => "当前有持仓或挂单，无法切换保证金/持仓模式，请先平仓或撤单".to_string(),
+        _ => msg.to_string(),
+    }
+}
+
 fn map_futures_err(e: ExchangeError, ex: &str) -> (StatusCode, Json<Value>) {
     let code = match e {
         ExchangeError::Auth(_) => StatusCode::UNAUTHORIZED,
         ExchangeError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         _ => StatusCode::BAD_GATEWAY,
     };
-    (
-        code,
-        Json(json!({ "error": e.to_string(), "exchange": ex })),
-    )
+    let body = match e {
+        ExchangeError::Api { code, ref msg } => json!({
+            "error": translate_api(code, msg),
+            "exchange": ex,
+            "code": code,
+        }),
+        ref other => json!({ "error": other.to_string(), "exchange": ex }),
+    };
+    (code, Json(body))
 }
 
-/// 只读查询币安 USD-M 永续合约账户权益、持仓与当前挂单。
+/// 合约客户端工厂：按交易所分发到 Binance / Gate；其它交易所返回中文不支持。
+enum FutClient {
+    Binance(BinanceFutures),
+    Gate(GateFutures),
+}
+
+impl FutClient {
+    fn build(
+        ex: &str,
+        cred: &StoredCred,
+        allow_trading: bool,
+    ) -> Result<Self, (StatusCode, Json<Value>)> {
+        match ex {
+            "binance" => Ok(Self::Binance(BinanceFutures::new(PrivateConfig {
+                api_key: cred.api_key.clone(),
+                secret: cred.api_secret.clone(),
+                base_url: set_exchange::futures::DEFAULT_BASE.to_string(),
+                recv_window_ms: 5000,
+                allow_trading,
+            }))),
+            "gate" => Ok(Self::Gate(GateFutures::new(PrivateConfig {
+                api_key: cred.api_key.clone(),
+                secret: cred.api_secret.clone(),
+                base_url: set_exchange::gate_futures::DEFAULT_BASE.to_string(),
+                recv_window_ms: 5000,
+                allow_trading,
+            }))),
+            other => Err(bad(format!("{other} 合约暂不支持"))),
+        }
+    }
+
+    async fn futures_account(&self) -> Result<FuturesAccount, ExchangeError> {
+        match self {
+            Self::Binance(c) => c.futures_account().await,
+            Self::Gate(c) => c.futures_account().await,
+        }
+    }
+
+    async fn positions(&self) -> Result<Vec<PositionRisk>, ExchangeError> {
+        match self {
+            Self::Binance(c) => c.positions().await,
+            Self::Gate(c) => c.positions().await,
+        }
+    }
+
+    async fn open_orders(&self) -> Result<Vec<FuturesOrder>, ExchangeError> {
+        match self {
+            Self::Binance(c) => c.open_orders().await,
+            Self::Gate(c) => c.open_orders().await,
+        }
+    }
+
+    async fn order_history(
+        &self,
+        symbol: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<FuturesOrder>, ExchangeError> {
+        match self {
+            Self::Binance(c) => c.order_history(symbol, limit).await,
+            Self::Gate(c) => c.order_history(symbol, limit).await,
+        }
+    }
+
+    async fn trade_history(
+        &self,
+        symbol: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<FuturesTrade>, ExchangeError> {
+        match self {
+            Self::Binance(c) => c.trade_history(symbol, limit).await,
+            Self::Gate(c) => c.trade_history(symbol, limit).await,
+        }
+    }
+
+    async fn cancel(&self, symbol: &str, order_id: &str) -> Result<(), ExchangeError> {
+        match self {
+            Self::Binance(c) => c.cancel_futures_order(symbol, order_id).await,
+            Self::Gate(c) => c.cancel_futures_order(symbol, order_id).await,
+        }
+    }
+}
+
+/// 凭据闸门：未配置 → 409。
+fn require_cred<'a>(st: &AppState, ex: &str) -> Result<StoredCred, (StatusCode, Json<Value>)> {
+    let cred = { st.credentials.lock().unwrap().get(ex) };
+    match cred {
+        Some(cred) => Ok(cred),
+        None => Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "尚未配置该交易所的 API Key/Secret",
+                "configured": false,
+                "exchange": ex,
+            })),
+        )),
+    }
+}
+
+/// 交易开关闸门：未开启 → 409。
+fn require_trading(cred: &StoredCred) -> Result<(), (StatusCode, Json<Value>)> {
+    if !cred.allow_trading {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "未开启真实交易开关：请在凭据中勾选允许真实下单/撤单后再操作。",
+                "configured": true,
+            })),
+        ));
+    }
+    Ok(())
+}
+
+/// 二次确认闸门：confirm 必须为 true。
+fn require_confirm(confirm: Option<bool>) -> Result<(), (StatusCode, Json<Value>)> {
+    if confirm != Some(true) {
+        return Err(bad("需要前端二次确认（confirm=true）"));
+    }
+    Ok(())
+}
+
+/// 只读查询合约账户权益、持仓与当前挂单（Binance / Gate）。
 ///
 /// 即使凭据开启了交易开关，本接口也强制 `allow_trading = false`；
 /// 不提供下单能力，不接入实时引擎与风控。
@@ -1380,33 +1514,11 @@ async fn account_futures(State(st): State<AppState>, Query(q): Query<FuturesQ>) 
     let ex = q
         .exchange
         .unwrap_or_else(|| "binance".to_string())
+        .trim()
         .to_ascii_lowercase();
-    if ex != "binance" {
-        return Err(bad(format!(
-            "当前仅接入 Binance USD-M 永续合约；{ex} 合约暂不支持"
-        )));
-    }
-    let cred = { st.credentials.lock().unwrap().get(&ex) };
-    let Some(cred) = cred else {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "尚未配置该交易所的 API Key/Secret",
-                "configured": false,
-                "exchange": ex,
-            })),
-        ));
-    };
+    let cred = require_cred(&st, &ex)?;
     let trading_enabled = cred.allow_trading;
-    // 只读查询：合约账户/持仓/挂单接口不携带交易能力。
-    let cfg = PrivateConfig {
-        api_key: cred.api_key,
-        secret: cred.api_secret,
-        base_url: set_exchange::futures::DEFAULT_BASE.to_string(),
-        recv_window_ms: 5000,
-        allow_trading: false,
-    };
-    let client = BinanceFutures::new(cfg);
+    let client = FutClient::build(&ex, &cred, false)?;
     let account = client
         .futures_account()
         .await
@@ -1441,22 +1553,7 @@ async fn account_futures_history(
         .unwrap_or_else(|| "binance".to_string())
         .trim()
         .to_ascii_lowercase();
-    if ex != "binance" {
-        return Err(bad(format!(
-            "当前仅接入 Binance USD-M 永续合约；{ex} 合约暂不支持"
-        )));
-    }
-    let cred = { st.credentials.lock().unwrap().get(&ex) };
-    let Some(cred) = cred else {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "尚未配置该交易所的 API Key/Secret",
-                "configured": false,
-                "exchange": ex,
-            })),
-        ));
-    };
+    let cred = require_cred(&st, &ex)?;
     let kind = q
         .kind
         .clone()
@@ -1470,14 +1567,7 @@ async fn account_futures_history(
     if symbol.is_empty() {
         return Err(bad("交易对不能为空"));
     }
-    let cfg = PrivateConfig {
-        api_key: cred.api_key,
-        secret: cred.api_secret,
-        base_url: set_exchange::futures::DEFAULT_BASE.to_string(),
-        recv_window_ms: 5000,
-        allow_trading: false,
-    };
-    let client = BinanceFutures::new(cfg);
+    let client = FutClient::build(&ex, &cred, false)?;
     match kind.as_str() {
         "trades" => {
             let trades = client
@@ -1507,54 +1597,157 @@ async fn account_futures_history(
 }
 
 /// 撤合约挂单（写操作）：必须凭据开启交易开关；前端二次确认后再调用。
-/// 本轮仅开放撤单，不开放下单路由。
 async fn account_futures_cancel(
     State(st): State<AppState>,
     Json(req): Json<FuturesCancelReq>,
 ) -> ApiResult {
     let ex = req.exchange.trim().to_ascii_lowercase();
-    if ex != "binance" {
-        return Err(bad(format!(
-            "当前仅接入 Binance USD-M 永续合约；{ex} 合约暂不支持"
-        )));
-    }
     let symbol = req.symbol.trim().to_string();
     if symbol.is_empty() {
         return Err(bad("交易对不能为空"));
     }
-    let cred = { st.credentials.lock().unwrap().get(&ex) };
-    let Some(cred) = cred else {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "尚未配置该交易所的 API Key/Secret",
-                "configured": false,
-                "exchange": ex,
-            })),
-        ));
-    };
-    if !cred.allow_trading {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "未开启真实交易开关：请在凭据中勾选允许真实下单/撤单后再撤单。",
-                "configured": true,
-                "exchange": ex,
-            })),
-        ));
-    }
-    let cfg = PrivateConfig {
-        api_key: cred.api_key,
-        secret: cred.api_secret,
-        base_url: set_exchange::futures::DEFAULT_BASE.to_string(),
-        recv_window_ms: 5000,
-        allow_trading: true,
-    };
-    BinanceFutures::new(cfg)
-        .cancel_futures_order(&symbol, req.order_id)
+    let cred = require_cred(&st, &ex)?;
+    require_trading(&cred)?;
+    let client = FutClient::build(&ex, &cred, true)?;
+    client
+        .cancel(&symbol, req.order_id.trim())
         .await
         .map_err(|e| map_futures_err(e, &ex))?;
     ok(json!({ "ok": true }))
+}
+
+/// 只读查询合约账户设置（当前仅 Binance：全局持仓模式）。
+async fn account_futures_settings(
+    State(st): State<AppState>,
+    Query(q): Query<FuturesQ>,
+) -> ApiResult {
+    let ex = q
+        .exchange
+        .clone()
+        .unwrap_or_else(|| "binance".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    if ex != "binance" {
+        return Err(bad("Gate 合约设置暂未支持（下一轮接入）"));
+    }
+    let cred = require_cred(&st, &ex)?;
+    let client = FutClient::build(&ex, &cred, false)?;
+    let position_mode = match &client {
+        FutClient::Binance(c) => Some(
+            c.position_mode()
+                .await
+                .map_err(|e| map_futures_err(e, &ex))?,
+        ),
+        FutClient::Gate(_) => None,
+    };
+    ok(json!({
+        "exchange": ex,
+        "position_mode": position_mode,
+    }))
+}
+
+#[derive(Deserialize)]
+struct FuturesLeverageReq {
+    exchange: String,
+    symbol: String,
+    leverage: u32,
+    confirm: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct FuturesMarginReq {
+    exchange: String,
+    symbol: String,
+    margin_type: String,
+    confirm: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct FuturesPositionModeReq {
+    exchange: String,
+    dual_side: bool,
+    confirm: Option<bool>,
+}
+
+fn futures_only_binance(ex: &str) -> Result<(), (StatusCode, Json<Value>)> {
+    if ex != "binance" {
+        return Err(bad("Gate 合约设置暂未支持（下一轮接入）"));
+    }
+    Ok(())
+}
+
+/// 修改指定交易对杠杆（写操作）：凭据 → 交易开关 → 二次确认 → 参数校验。
+async fn account_futures_leverage(
+    State(st): State<AppState>,
+    Json(req): Json<FuturesLeverageReq>,
+) -> ApiResult {
+    let ex = req.exchange.trim().to_ascii_lowercase();
+    futures_only_binance(&ex)?;
+    let symbol = req.symbol.trim().to_string();
+    if symbol.is_empty() {
+        return Err(bad("交易对不能为空"));
+    }
+    let cred = require_cred(&st, &ex)?;
+    require_trading(&cred)?;
+    require_confirm(req.confirm)?;
+    BinanceFutures::validate_leverage(req.leverage).map_err(|e| bad(e.to_string()))?;
+    let client = match FutClient::build(&ex, &cred, true)? {
+        FutClient::Binance(c) => c,
+        FutClient::Gate(_) => unreachable!(),
+    };
+    let receipt = client
+        .change_leverage(&symbol, req.leverage)
+        .await
+        .map_err(|e| map_futures_err(e, &ex))?;
+    ok(json!({ "ok": true, "receipt": receipt }))
+}
+
+/// 修改指定交易对保证金模式（逐仓/全仓，写操作）。
+async fn account_futures_margin(
+    State(st): State<AppState>,
+    Json(req): Json<FuturesMarginReq>,
+) -> ApiResult {
+    let ex = req.exchange.trim().to_ascii_lowercase();
+    futures_only_binance(&ex)?;
+    let symbol = req.symbol.trim().to_string();
+    if symbol.is_empty() {
+        return Err(bad("交易对不能为空"));
+    }
+    let cred = require_cred(&st, &ex)?;
+    require_trading(&cred)?;
+    require_confirm(req.confirm)?;
+    let margin_type = BinanceFutures::validate_margin_type(req.margin_type.trim())
+        .map_err(|e| bad(e.to_string()))?;
+    let client = match FutClient::build(&ex, &cred, true)? {
+        FutClient::Binance(c) => c,
+        FutClient::Gate(_) => unreachable!(),
+    };
+    client
+        .change_margin_type(&symbol, margin_type)
+        .await
+        .map_err(|e| map_futures_err(e, &ex))?;
+    ok(json!({ "ok": true, "symbol": symbol, "margin_type": margin_type }))
+}
+
+/// 切换全局持仓模式（单向/双向，写操作）。
+async fn account_futures_position_mode(
+    State(st): State<AppState>,
+    Json(req): Json<FuturesPositionModeReq>,
+) -> ApiResult {
+    let ex = req.exchange.trim().to_ascii_lowercase();
+    futures_only_binance(&ex)?;
+    let cred = require_cred(&st, &ex)?;
+    require_trading(&cred)?;
+    require_confirm(req.confirm)?;
+    let client = match FutClient::build(&ex, &cred, true)? {
+        FutClient::Binance(c) => c,
+        FutClient::Gate(_) => unreachable!(),
+    };
+    client
+        .change_position_mode(req.dual_side)
+        .await
+        .map_err(|e| map_futures_err(e, &ex))?;
+    ok(json!({ "ok": true, "dual_side": req.dual_side }))
 }
 
 #[derive(Deserialize, Default)]
@@ -1826,6 +2019,19 @@ pub fn router(state: AppState) -> Router {
         .route("/api/account/futures/history", get(account_futures_history))
         .route("/api/account/futures/cancel", post(account_futures_cancel))
         .route("/api/account/futures/order", post(account_futures_order))
+        .route(
+            "/api/account/futures/settings",
+            get(account_futures_settings),
+        )
+        .route(
+            "/api/account/futures/leverage",
+            post(account_futures_leverage),
+        )
+        .route("/api/account/futures/margin", post(account_futures_margin))
+        .route(
+            "/api/account/futures/position-mode",
+            post(account_futures_position_mode),
+        )
         .with_state(state)
 }
 

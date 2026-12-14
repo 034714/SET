@@ -348,7 +348,7 @@ impl PrivateTrading for GatePrivate {
     }
 }
 
-fn map_gate_error(status: u16, text: &str) -> ExchangeError {
+pub(crate) fn map_gate_error(status: u16, text: &str) -> ExchangeError {
     if status == 401 || status == 403 {
         return ExchangeError::Auth(format!("HTTP {status}: {text}"));
     }
