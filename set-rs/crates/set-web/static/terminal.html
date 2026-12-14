@@ -1340,9 +1340,16 @@ async function submitFuturesOrder(){
   try{
     const d=await api('/api/account/futures/order',{method:'POST',body:JSON.stringify(body)});
     const r=d.receipt||{};
-    if(d.duplicate){
-      notify('重复提交已拦截', `${body.symbol} ${body.side} 窗口内相同单号，未重复下单`, 'warn');
+    if(d.recovered){
+      // 对账命中：返回交易所原订单，未重复下单。
+      notify('已恢复返回原订单', `${body.symbol} ${body.side} 客户端单号 ${body.client_order_id} 已在交易所查到`, 'ok');
+      $('foMsg').innerHTML=`<span style="color:var(--green)">订单号 ${esc(r.order_id||'—')}；状态 ${esc(r.status||'—')}（按客户端单号对账恢复，未重复下单）</span>`;
+      S.futPendingCid=null;
+      queryFutures();
+    }else if(d.duplicate){
+      notify('重复提交已拦截', `${body.symbol} ${body.side} 相同单号已存在成功回执，未重复下单`, 'warn');
       $('foMsg').innerHTML='<span style="color:var(--amber)">重复请求已被幂等拦截，未重复下单</span>';
+      S.futPendingCid=null;
       queryFutures();
     }else{
       let detail=`订单号 ${r.order_id||'—'}；状态 ${r.status||'—'}`;
@@ -1357,12 +1364,13 @@ async function submitFuturesOrder(){
       const note=d.note?'；'+d.note:'';
       notify('限价单已提交', `${body.symbol} ${body.side} 名义 ${fmtNum(d.order_notional,2)} USDT${note}`, 'ok');
       $('foMsg').innerHTML=`<span style="color:var(--green)">${esc(detail)}</span>`;
+      S.futPendingCid=null;
       queryFutures();
     }
-    S.futPendingCid=null;
   }catch(e){
+    // 状态未知 / 被阻止：保留客户端单号，下次重试复用同一单号走对账，避免重复下单。
     $('foMsg').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
-    notify('下单失败', e.message, 'err');
+    notify('下单未确认', e.message, 'err');
   }finally{
     S.futOrderBusy=false;
     refreshFutOrderForm();

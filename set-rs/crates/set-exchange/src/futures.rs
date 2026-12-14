@@ -629,6 +629,17 @@ pub trait FuturesTrading {
     /// 按订单号撤单。需开启交易开关。
     async fn cancel_futures_order(&self, symbol: &str, order_id: &str)
         -> Result<(), ExchangeError>;
+    /// 按客户端单号（clientOrderId / clOrdId / text）反查订单；找不到返回 `Ok(None)`；
+    /// 不支持的交易所返回 `Unsupported`。默认实现返回 Unsupported。
+    async fn find_order_by_client_id(
+        &self,
+        _symbol: &str,
+        _cid: &str,
+    ) -> Result<Option<FuturesOrder>, ExchangeError> {
+        Err(ExchangeError::Unsupported(
+            "该交易所暂不支持按客户端单号反查订单".into(),
+        ))
+    }
     /// 限价下单（统一入口）。`position_side` 仅 Binance 双向持仓使用；Gate 单向持仓忽略。
     /// `client_order_id` 为客户端幂等键（Binance `newClientOrderId` / Gate `text`）；
     /// `None` 时由交易所生成。需开启交易开关；风控与二次确认由 Web 层在调用前完成。
@@ -773,6 +784,14 @@ impl BinanceFutures {
             params.push(("fromId".to_string(), a));
         }
         params
+    }
+
+    /// 按客户端单号反查的请求参数（纯函数，便于离线断言 symbol / clientOrderId）。
+    fn find_params(symbol: &str, cid: &str) -> Vec<(String, String)> {
+        vec![
+            ("symbol".to_string(), symbol.to_string()),
+            ("clientOrderId".to_string(), cid.to_string()),
+        ]
     }
 
     /// 杠杆倍数纯校验：1..=125（交易所还会按交易对/名义价值进一步限制，错误原样上抛）。
@@ -1107,6 +1126,27 @@ impl FuturesTrading for BinanceFutures {
             .await?;
         let orders: Vec<FuturesOrder> = serde_json::from_value(value)?;
         Ok(orders)
+    }
+
+    async fn find_order_by_client_id(
+        &self,
+        symbol: &str,
+        cid: &str,
+    ) -> Result<Option<FuturesOrder>, ExchangeError> {
+        let params = Self::find_params(symbol, cid);
+        match self
+            .signed_request(reqwest::Method::GET, "/fapi/v1/order", params)
+            .await
+        {
+            Ok(value) => Ok(Some(serde_json::from_value::<FuturesOrder>(value)?)),
+            // -2013：订单不存在；其它错误（鉴权 / 网络 / 限流）不得据此判定订单缺失。
+            Err(ExchangeError::Api { code, msg })
+                if code == -2013 || msg.contains("Order does not exist") =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn order_history_page(
@@ -1792,6 +1832,13 @@ mod tests {
         assert!(p.contains(&("fromId".to_string(), "9".to_string())));
         let plain = BinanceFutures::history_params("BTCUSDT", &q, None);
         assert!(!plain.iter().any(|(k, _)| k == "fromId"));
+    }
+
+    #[test]
+    fn binance_find_params_carry_symbol_and_client_id() {
+        let p = BinanceFutures::find_params("BTCUSDT", "cid-9");
+        assert!(p.contains(&("symbol".to_string(), "BTCUSDT".to_string())));
+        assert!(p.contains(&("clientOrderId".to_string(), "cid-9".to_string())));
     }
 
     #[test]

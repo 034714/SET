@@ -85,6 +85,11 @@ pub fn okx_swap_inst_id(flat: &str) -> String {
     }
 }
 
+/// OKX 按客户端单号反查的查询串（纯函数）：`clOrdId`；`instId` 可选，本接口按单号查询。
+fn okx_find_query(clord_id: &str) -> String {
+    format!("clOrdId={clord_id}")
+}
+
 /// OKX 历史分页查询片段（纯函数）：`begin`/`end` 毫秒，`after` 为上一页最后一条 ordId/tradeId。
 fn okx_history_parts(inst: &str, q: &HistoryQuery, anchor: Option<String>) -> Vec<String> {
     let mut parts = vec![
@@ -662,6 +667,22 @@ impl FuturesTrading for OkxFutures {
         Ok(parse_orders(Self::data_array(&value)?))
     }
 
+    async fn find_order_by_client_id(
+        &self,
+        _symbol: &str,
+        cid: &str,
+    ) -> Result<Option<FuturesOrder>, ExchangeError> {
+        let query = okx_find_query(cid);
+        let value = self
+            .signed(reqwest::Method::GET, "/api/v5/trade/order", &query, None)
+            .await?;
+        let arr = Self::data_array(&value)?;
+        match arr.first() {
+            Some(v) => Ok(Some(serde_json::from_value::<FuturesOrder>(v.clone())?)),
+            None => Ok(None),
+        }
+    }
+
     async fn order_history_page(
         &self,
         query: &HistoryQuery,
@@ -960,6 +981,11 @@ mod tests {
         assert!(joined.contains("after=o-9"));
         let plain = okx_history_parts(&inst, &q, None);
         assert!(!plain.iter().any(|p| p.starts_with("after=")));
+    }
+
+    #[test]
+    fn okx_find_query_carries_clord_id() {
+        assert_eq!(okx_find_query("cid9"), "clOrdId=cid9");
     }
 
     #[test]

@@ -1007,6 +1007,34 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   - Gate 合约历史订单 / 成交是否存在当前代码未使用的服务端时间查询参数；`offset` 上限与空页判定。
   - datetime-local 浏览器值不含时区，后端按 UTC 解释，是否与用户本地时间预期一致；Gate 秒级时间在边界秒内的毫秒截断口径。
 
+### 合约下单幂等持久化与单号对账（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 背景：上一轮 `FUTURES_IDEM` 为内存 `HashMap`、120s 窗口、仅缓存成功回执；重启即丢，且“请求已到交易所但响应丢失”时无法按 `clientOrderId` 找回订单。本轮改为**磁盘权威持久层 + 内存热缓存**，并在下单前按客户端单号向交易所反查对账。历史接口只读语义不变；本链路仍是真实下单链路（受交易开关 / 风控 / 二次确认约束）。
+- 存储文件：数据目录（`SET_DATA_DIR` > `~/.set` > `set_data`，与 `credentials.json` / `trades.jsonl` 同目录）下的 `futures_idem.json`（JSON 快照，先写 `futures_idem.json.tmp` 再删除目标 + rename 原子替换）。**只存**交易所、symbol、client_order_id、side/qty/price/positionSide/reduceOnly 摘要、状态、回执 JSON、创建 / 更新时间；**不保存 API Key / Secret / Passphrase**。损坏 JSON 备份为 `<file>.corrupt-<ts>` 后重建空表，不阻断启动；写盘失败只 `eprintln!` 降级，不阻断下单主流程。
+- 状态机（`set-web/src/idem_store.rs`）：
+  - `in_flight`：已发起请求、尚未拿到确定结果（响应丢失 / 超时 / 连接错误）。
+  - `success`：已收到成功回执，回执 JSON 存于记录。
+  - `failed`：交易所明确拒绝（`Api` 错误码）或本地校验明确失败（`Invalid`）；失败记录不阻塞同单号后续重试。
+  - 保留时长（常量写在模块顶部）：`success` / `failed` 各 24h；`in_flight` 保留 7 天等待对账；启动加载后按状态裁剪过期记录。
+- 下单流程（`account_futures_order`）：
+  1. 生成 / 复用 `client_order_id` 并做字符与长度校验。
+  2. 纯函数 `decide` 依据记录状态与年龄决策：`Cached`（成功回执，直接返回首笔回执 + `duplicate:true`，不再下单）；`Reconcile`（`in_flight` 且在安全窗口，先反查）；`Allow`（无记录、失败记录、或已过期的陈旧 `in_flight`）。
+  3. `Reconcile`：调用 `FuturesTrading::find_order_by_client_id`；查到 → 回填 `success` 并返回交易所原订单（`duplicate:true`、`recovered:true`）；未查到且仍在窗口 → 保守阻止，中文提示“该单号订单状态未知，请先在交易所核对或稍后重试”；网络 / 鉴权 / 限流错误**不判定订单不存在**，同样保守阻止，等待下次对账。
+  4. 允许下单时先持久化 `in_flight` 记录，再发请求；成功迁移 `success` 并存完整响应体；`Api` / `Invalid` 迁移 `failed`；其余（超时 / 连接 / 鉴权 / 限流 / 解析）保持 `in_flight`。
+- 各家反查支持：
+  - **Binance**：`GET /fapi/v1/order?symbol=&clientOrderId=`；`-2013` / “Order does not exist” → `Ok(None)`；其它错误上抛，不视为不存在。
+  - **OKX**：`GET /api/v5/trade/order?clOrdId=`（`instId` 可选，本接口按单号查询）；`data` 空数组 → `Ok(None)`。
+  - **Gate**：合约订单查询主要按 `order_id`；当前未实现按 `text`（客户端单号）过滤的列表查询，trait 默认返回 `Unsupported`。因此 Gate 只能“窗口内保守阻止 + 持久化 `in_flight`”，**无法自动对账找回订单**；需人工在交易所核对。
+- 前端（`terminal.html`）：`recovered`（对账恢复原订单）与 `duplicate`（重复命中成功回执）分开提示；状态未知 / 被阻止时保留 `futPendingCid`，下次重试复用同一单号走对账；成功 / 重复 / 恢复后清空。
+- 测试（离线 `example.invalid`，不联网）：存储往返保存 / 加载、按状态 TTL 裁剪、损坏文件备份重建、原子写无残留 tmp、决策映射（Cached / Reconcile / Allow / 失败可重试）；Binance `symbol` / `clientOrderId` 参数、OKX `clOrdId` 查询串纯函数断言；Web 层记录状态迁移与交易所 + 单号隔离。
+  - 全工作区 **207 通过、0 失败**（broker 36、core 11、data 5、decision 20、engine 12、exchange 104、web 19；上一轮 201）；`cargo fmt --all -- --check` 干净；`cargo build --offline -p set-cli` 通过；`terminal.html` 内联脚本 `node --check` 通过。
+- 本轮未做：跨重启的后台自动对账任务（当前仅在下次提交同单号时触发反查）；本地记录与交易所成交逐笔核对（仅反查到订单条目，不比对成交明细）；Gate 按 `text` 反查；多进程 / 多标签页并发下单的分布式锁；真实账户联网核对反查字段名、不存在错误码与排序口径。
+- 接口字段 / 口径不确定点（离线无法核对，需真实账户联网确认）：
+  - Binance `/fapi/v1/order` 是否必须传 `symbol`；仅给 `clientOrderId` 能否查询；不存在订单的确切错误码 / 文案。
+  - OKX `/api/v5/trade/order` 按 `clOrdId` 查询是否要求 `instId`；空 `data` 与错误信封的区分；`clOrdId` 唯一性范围（账户内 / 合约内）。
+  - Gate 合约订单列表是否支持 `text` 过滤参数；`text` 前缀规则与历史订单保留期。
+  - `in_flight` 7 天保留期是否足够覆盖交易所订单历史可回溯窗口；陈旧 `in_flight` 允许重试时是否需要二次确认提示。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

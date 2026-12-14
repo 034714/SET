@@ -39,8 +39,10 @@ use set_decision::{
 use set_engine::{BacktestRunner, EngineConfig};
 
 mod credentials;
+mod idem_store;
 mod live;
 use credentials::{CredMask, CredentialStore, StoredCred};
+use idem_store::{decide, IdemDecision, IdemRecord, IdemStatus, IdemStore};
 use live::{LiveManager, LiveStartReq};
 
 #[derive(RustEmbed)]
@@ -64,6 +66,8 @@ pub struct AppState {
     pub ai_history: Arc<Mutex<Vec<AiDecisionRecord>>>,
     /// 交易所 API 凭据（AES-GCM 加密存 credentials.json，接口只返回掩码）。
     pub credentials: Arc<Mutex<CredentialStore>>,
+    /// 合约下单幂等记录（磁盘权威持久层 + 内存热缓存；不保存密钥）。
+    pub idem: Arc<Mutex<IdemStore>>,
 }
 
 /// 持久化的 AI 模型配置。
@@ -158,34 +162,6 @@ fn order_idem() -> &'static std::sync::Mutex<std::collections::HashMap<String, (
     ORDER_IDEM.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// 合约下单幂等表：`client_order_id -> (写入秒级时间戳, 首次成功回执 JSON)`。
-/// 仅缓存成功请求；失败不缓存以允许重试。表仅驻留内存，重启清空，不落盘。
-static FUTURES_IDEM: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, (i64, String)>>,
-> = std::sync::OnceLock::new();
-
-fn futures_idem() -> &'static std::sync::Mutex<std::collections::HashMap<String, (i64, String)>> {
-    FUTURES_IDEM.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-/// 合约幂等窗口（秒）：窗口内相同 client_order_id 的重复提交直接返回首笔回执。
-const FUTURES_IDEM_WINDOW_SECS: i64 = 120;
-
-/// 窗口内命中：返回首笔成功回执 JSON；过期条目顺带清理。
-fn futures_idem_lookup(cid: &str, now: i64) -> Option<String> {
-    let mut cache = futures_idem().lock().unwrap();
-    cache.retain(|_, (ts, _)| now - *ts < FUTURES_IDEM_WINDOW_SECS);
-    cache.get(cid).map(|(_, body)| body.clone())
-}
-
-/// 下单成功后写入幂等表（失败请求禁止调用）。
-fn futures_idem_put(cid: &str, body: &str, now: i64) {
-    futures_idem()
-        .lock()
-        .unwrap()
-        .insert(cid.to_string(), (now, body.to_string()));
-}
-
 impl AppState {
     fn load(data_dir: PathBuf) -> Self {
         let cards = CardStore::new(data_dir.join("cards"));
@@ -257,6 +233,11 @@ impl AppState {
 
         let credentials = Arc::new(Mutex::new(CredentialStore::new(&data_dir)));
 
+        // 合约幂等记录：启动加载磁盘快照并裁剪过期条目；磁盘为权威层，内存为热缓存。
+        let idem_path = data_dir.join("futures_idem.json");
+        let mut idem = IdemStore::load(idem_path);
+        idem.prune(now_secs());
+
         Self {
             cards,
             journal: Arc::new(Mutex::new(journal)),
@@ -269,6 +250,7 @@ impl AppState {
             ai_config: Arc::new(Mutex::new(ai_config)),
             ai_history: Arc::new(Mutex::new(ai_history)),
             credentials,
+            idem: Arc::new(Mutex::new(idem)),
         }
     }
 
@@ -372,6 +354,14 @@ impl AppState {
         // Windows 上 rename 不能覆盖已存在文件，先删除目标。
         let _ = std::fs::remove_file(&target);
         let _ = std::fs::rename(&tmp, &target);
+    }
+
+    /// 持久化合约幂等记录；写盘失败只记录日志，不阻断下单主流程。
+    fn save_idem(&self) {
+        let store = self.idem.lock().unwrap();
+        if let Err(e) = store.save() {
+            eprintln!("合约幂等记录写入失败（不阻断下单）: {e}");
+        }
     }
 }
 
@@ -1541,6 +1531,18 @@ impl FutClient {
         }
     }
 
+    async fn find_order_by_client_id(
+        &self,
+        symbol: &str,
+        cid: &str,
+    ) -> Result<Option<FuturesOrder>, ExchangeError> {
+        match self {
+            Self::Binance(c) => c.find_order_by_client_id(symbol, cid).await,
+            Self::Gate(c) => c.find_order_by_client_id(symbol, cid).await,
+            Self::Okx(c) => c.find_order_by_client_id(symbol, cid).await,
+        }
+    }
+
     async fn cancel(&self, symbol: &str, order_id: &str) -> Result<(), ExchangeError> {
         match self {
             Self::Binance(c) => c.cancel_futures_order(symbol, order_id).await,
@@ -2047,16 +2049,6 @@ async fn account_futures_order(
         validate_client_order_id(&cid, cid_max_len).map_err(bad)?;
     }
 
-    // 幂等去重：窗口内相同 client_order_id 的成功提交直接返回首笔回执，不再调用交易所；
-    // 失败请求不写入本表，允许前端重试。
-    let now = now_secs();
-    if let Some(cached) = futures_idem_lookup(&cid, now) {
-        let mut body: Value = serde_json::from_str(&cached).unwrap_or(Value::Null);
-        body["duplicate"] = json!(true);
-        body["client_order_id"] = json!(cid);
-        return Ok(Json(body));
-    }
-
     // Gate 交易对归一化为下划线（BTCUSDT → BTC_USDT）；Binance 保持原样。
     let pair = if ex == "gate" {
         set_exchange::gate::gate_pair(&input.symbol)
@@ -2064,6 +2056,7 @@ async fn account_futures_order(
         input.symbol.clone()
     };
 
+    let now = now_secs();
     let order_notional = input.qty * input.price;
 
     // 先读取风控配置，释放锁后再发网络请求，避免持锁等待 IO。
@@ -2078,6 +2071,54 @@ async fn account_futures_order(
 
     // 只读客户端读取真实持仓（Binance / Gate 同一工厂分发）。
     let readonly_client = FutClient::build(&ex, &cred, false)?;
+
+    // 幂等对账：已有成功回执直接返回；in_flight 先按单号反查；失败 / 陈旧记录允许继续下单。
+    let decision = {
+        let store = st.idem.lock().unwrap();
+        decide(store.get(&ex, &cid), now)
+    };
+    match decision {
+        IdemDecision::Cached => {
+            let cached = {
+                let store = st.idem.lock().unwrap();
+                store.get(&ex, &cid).and_then(|r| r.receipt.clone())
+            }
+            .unwrap_or(Value::Null);
+            let mut body = cached;
+            body["duplicate"] = json!(true);
+            body["client_order_id"] = json!(cid);
+            return Ok(Json(body));
+        }
+        IdemDecision::Reconcile => {
+            match readonly_client.find_order_by_client_id(&pair, &cid).await {
+                Ok(Some(order)) => {
+                    // 反查命中：回填为成功记录并返回交易所原订单（recovered）。
+                    let receipt = serde_json::to_value(&order).unwrap_or(Value::Null);
+                    {
+                        let mut store = st.idem.lock().unwrap();
+                        store.set_success(&ex, &cid, receipt, now);
+                    }
+                    st.save_idem();
+                    let body = json!({
+                        "ok": true,
+                        "exchange": ex,
+                        "receipt": order,
+                        "client_order_id": cid,
+                        "duplicate": true,
+                        "recovered": true,
+                    });
+                    return Ok(Json(body));
+                }
+                Ok(None) => {
+                    // 反查未命中且仍在安全窗口：保守阻止，避免盲目再发一笔。
+                    return Err(bad("该单号订单状态未知，请先在交易所核对或稍后重试"));
+                }
+                // 网络 / 鉴权 / 限流错误不能判定订单不存在；保守阻止，等待下次对账。
+                Err(e) => return Err(map_futures_err(e, &ex)),
+            }
+        }
+        IdemDecision::Allow => {}
+    }
 
     // Binance：下单前拉取 exchangeInfo 精度规则，校验价格 tick / 数量 step / 上下限 /
     // 最小名义；规则拉取失败保守阻止下单，避免发出必然被拒或精度错误的单。
@@ -2220,7 +2261,25 @@ async fn account_futures_order(
         }
     }
 
-    let receipt = trade_client
+    // 下单前落 in_flight（持久化）：响应丢失 / 超时也能在下次提交时按单号对账。
+    {
+        let mut store = st.idem.lock().unwrap();
+        let rec = IdemRecord::new(
+            &ex,
+            &input.symbol,
+            &cid,
+            &input.side,
+            input.qty,
+            input.price,
+            &input.position_side,
+            input.reduce_only,
+            now,
+        );
+        store.upsert(rec);
+    }
+    st.save_idem();
+
+    let receipt = match trade_client
         .place_limit_order(
             &pair,
             &input.side,
@@ -2231,7 +2290,23 @@ async fn account_futures_order(
             Some(&cid),
         )
         .await
-        .map_err(|e| map_futures_err(e, &ex))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            // 交易所明确拒绝 / 本地校验失败 → Failed；超时 / 连接 / 鉴权 / 限流 / 解析等
+            // 结果未知的错误保持 InFlight，留给下次对账，不盲目重发。
+            let status = match &e {
+                ExchangeError::Api { .. } | ExchangeError::Invalid(_) => IdemStatus::Failed,
+                _ => IdemStatus::InFlight,
+            };
+            {
+                let mut store = st.idem.lock().unwrap();
+                store.set_status(&ex, &cid, status, now);
+            }
+            st.save_idem();
+            return Err(map_futures_err(e, &ex));
+        }
+    };
 
     let body = json!({
         "ok": true,
@@ -2251,9 +2326,12 @@ async fn account_futures_order(
         "note": "真实订单未计入本地模拟交易日志；杠杆与保证金模式以交易所账户设置为准。"
     });
 
-    // 仅成功请求写入幂等表；后续相同 client_order_id 在窗口内命中首笔回执。
-    let body_text = serde_json::to_string(&body).unwrap_or_default();
-    futures_idem_put(&cid, &body_text, now);
+    // 成功回执写入幂等记录（磁盘持久化）；后续相同单号命中首笔回执。
+    {
+        let mut store = st.idem.lock().unwrap();
+        store.set_success(&ex, &cid, body.clone(), now);
+    }
+    st.save_idem();
 
     ok(body)
 }
@@ -2543,24 +2621,41 @@ mod futures_order_req_tests {
     }
 
     #[test]
-    fn futures_idem_hit_within_window_expires_after() {
+    fn idem_record_transitions_and_exchange_isolation() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "set-web-idem-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut store = IdemStore::new(dir.join("futures_idem.json"));
         let now = 1_700_000_000i64;
-        let cid = "test-idem-1";
-        futures_idem_put(cid, "{\"ok\":true}", now);
+        let rec = IdemRecord::new(
+            "binance", "BTCUSDT", "cid-1", "BUY", 0.1, 100.0, "BOTH", false, now,
+        );
+        store.upsert(rec);
 
-        // 窗口内命中首笔回执。
-        let hit = futures_idem_lookup(cid, now);
-        assert_eq!(hit.as_deref(), Some("{\"ok\":true}"));
-
-        // 超过 120 秒窗口后过期，不再命中；旧条目被清理。
-        assert!(futures_idem_lookup(cid, now + FUTURES_IDEM_WINDOW_SECS + 1).is_none());
-    }
-
-    #[test]
-    fn futures_idem_does_not_cache_failed_requests() {
-        let now = 1_700_000_100i64;
-        let cid = "test-idem-fail";
-        // 失败请求不调用 futures_idem_put；表内不存在该键。
-        assert!(futures_idem_lookup(cid, now).is_none());
+        // 初次落库为 in_flight：需要反查对账。
+        assert_eq!(
+            decide(store.get("binance", "cid-1"), now),
+            IdemDecision::Reconcile
+        );
+        // 反查命中 / 下单成功：迁移成功，重复提交直接命中缓存。
+        store.set_success("binance", "cid-1", json!({"ok": true}), now);
+        assert_eq!(
+            decide(store.get("binance", "cid-1"), now),
+            IdemDecision::Cached
+        );
+        // 不同交易所即使复用同一单号也互不影响。
+        assert!(store.get("okx", "cid-1").is_none());
+        // 明确失败后允许同单号重试。
+        store.set_status("binance", "cid-1", IdemStatus::Failed, now);
+        assert_eq!(
+            decide(store.get("binance", "cid-1"), now),
+            IdemDecision::Allow
+        );
     }
 }
