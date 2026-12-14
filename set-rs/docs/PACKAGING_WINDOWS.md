@@ -35,7 +35,8 @@ set-cli.exe serve --port 9000 --no-open
 ## 2. 桌面壳（Tauri 2：窗口 + 托盘 + 单实例）
 
 ```powershell
-# 一次性安装 Tauri CLI（需要 Node 与 WebView2，Windows 10/11 一般自带）
+# 一次性安装 Tauri CLI（cargo 安装；前端为 rust-embed 静态文件，无需 npm / 前端构建链；
+# Windows 10/11 一般预装 WebView2 运行时）
 cargo install --locked tauri-cli --version "^2"
 
 # 构建 NSIS 安装包与 MSI

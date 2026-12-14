@@ -43,10 +43,12 @@ use set_engine::{BacktestRunner, EngineConfig};
 mod credentials;
 mod idem_store;
 mod live;
+pub mod notify;
 mod trigger_store;
 use credentials::{CredMask, CredentialStore, StoredCred};
 use idem_store::{decide, IdemDecision, IdemRecord, IdemStatus, IdemStore};
 use live::{LiveManager, LiveStartReq};
+use notify::{NotifyLevel, NotifySink};
 use trigger_store::{
     transition, CondEvent, CondStatus, ConditionalOrder, TriggerFilter, TriggerStore,
 };
@@ -76,6 +78,10 @@ pub struct AppState {
     pub idem: Arc<Mutex<IdemStore>>,
     /// 合约条件单本地记录与状态机（`conditional_orders.json`；不保存密钥）。
     pub triggers: Arc<Mutex<TriggerStore>>,
+    /// 通知出口（桌面壳注入 Tauri 事件转发；CLI / 测试默认 no-op）。
+    pub notifier: Option<Arc<dyn NotifySink>>,
+    /// 通知开关（持久化在 settings.json；默认开启）。
+    pub notify_enabled: Arc<Mutex<bool>>,
 }
 
 /// 持久化的 AI 模型配置。
@@ -171,7 +177,13 @@ fn order_idem() -> &'static std::sync::Mutex<std::collections::HashMap<String, (
 }
 
 impl AppState {
+    /// 构造无通知出口的状态（CLI / 浏览器版 / 测试默认）。
     fn load(data_dir: PathBuf) -> Self {
+        Self::load_with(data_dir, None)
+    }
+
+    /// 构造状态并注入通知出口；`None` 时使用 no-op sink。
+    fn load_with(data_dir: PathBuf, notifier: Option<Arc<dyn NotifySink>>) -> Self {
         let cards = CardStore::new(data_dir.join("cards"));
 
         let mut journal = TradeJournal::new();
@@ -209,6 +221,7 @@ impl AppState {
 
         let mut mode = TradingMode::Paper;
         let mut confirm = LiveConfirm::default();
+        let mut notify_enabled = true;
         let settings_path = data_dir.join("settings.json");
         if let Ok(text) = std::fs::read_to_string(&settings_path) {
             if let Ok(s) = serde_json::from_str::<Settings>(&text) {
@@ -217,6 +230,9 @@ impl AppState {
                 }
                 if let Some(c) = s.confirm.as_deref().and_then(LiveConfirm::from_str) {
                     confirm = c;
+                }
+                if let Some(n) = s.notifications {
+                    notify_enabled = n;
                 }
             }
         }
@@ -264,6 +280,18 @@ impl AppState {
             credentials,
             idem: Arc::new(Mutex::new(idem)),
             triggers: Arc::new(Mutex::new(triggers)),
+            notifier,
+            notify_enabled: Arc::new(Mutex::new(notify_enabled)),
+        }
+    }
+
+    /// best-effort 通知：开关关闭或无 sink 时直接跳过；不影响交易 / 下单主流程。
+    pub fn notify(&self, level: NotifyLevel, title: &str, body: &str) {
+        if !*self.notify_enabled.lock().unwrap() {
+            return;
+        }
+        if let Some(sink) = &self.notifier {
+            sink.notify(level, title, body);
         }
     }
 
@@ -343,6 +371,7 @@ impl AppState {
         let settings = Settings {
             mode: Some(self.mode.lock().unwrap().as_str().to_string()),
             confirm: Some(self.confirm.lock().unwrap().as_str().to_string()),
+            notifications: Some(*self.notify_enabled.lock().unwrap()),
         };
         let _ = std::fs::create_dir_all(&self.data_dir);
         let _ = std::fs::write(
@@ -390,6 +419,8 @@ impl AppState {
 struct Settings {
     mode: Option<String>,
     confirm: Option<String>,
+    /// 桌面 / 页面通知开关；缺省视为开启。
+    notifications: Option<bool>,
 }
 
 /// 风控持久化配置。
@@ -616,6 +647,7 @@ async fn get_risk(State(st): State<AppState>) -> ApiResult {
 }
 
 async fn set_risk(State(st): State<AppState>, Json(req): Json<RiskReq>) -> ApiResult {
+    let mut killed = false;
     {
         let mut rm = st.risk.lock().unwrap();
         let mut limits = rm.limits().clone();
@@ -644,12 +676,20 @@ async fn set_risk(State(st): State<AppState>, Json(req): Json<RiskReq>) -> ApiRe
         if let Some(k) = req.kill_switch {
             if k {
                 rm.kill();
+                killed = true;
             } else {
                 rm.resume();
             }
         }
     }
     st.save_risk();
+    if killed {
+        st.notify(
+            NotifyLevel::Warn,
+            "风控熔断已开启",
+            "一键熔断已开启，禁止新开仓；请在风控设置中解除。",
+        );
+    }
     let rm = st.risk.lock().unwrap();
     ok(json!({
         "ok": true,
@@ -657,6 +697,25 @@ async fn set_risk(State(st): State<AppState>, Json(req): Json<RiskReq>) -> ApiRe
         "enabled": rm.is_enabled(),
         "kill_switch": rm.is_killed(),
     }))
+}
+
+// ---------- 通知开关 ----------
+
+#[derive(Deserialize, Default)]
+struct NotifyReq {
+    enabled: Option<bool>,
+}
+
+async fn get_notifications(State(st): State<AppState>) -> ApiResult {
+    ok(json!({ "enabled": *st.notify_enabled.lock().unwrap() }))
+}
+
+async fn set_notifications(State(st): State<AppState>, Json(req): Json<NotifyReq>) -> ApiResult {
+    if let Some(enabled) = req.enabled {
+        *st.notify_enabled.lock().unwrap() = enabled;
+        st.save_settings();
+    }
+    ok(json!({ "ok": true, "enabled": *st.notify_enabled.lock().unwrap() }))
 }
 
 // ---------- 回测 ----------
@@ -1142,6 +1201,7 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
                 "当日已实现亏损达到上限，禁止新开仓。",
             ),
         };
+        st.notify(NotifyLevel::Error, "风控拦截", msg);
         return Err((
             code,
             Json(json!({
@@ -1926,24 +1986,37 @@ async fn account_futures_cancel(
     require_trading(&cred)?;
     let client = FutClient::build(&ex, &cred, true)?;
     let oid = req.order_id.trim().to_string();
-    client
-        .cancel(&symbol, &oid)
-        .await
-        .map_err(|e| map_futures_err(e, &ex))?;
-    // 回写条件单记录（按交易所订单号匹配）；普通限价挂单无本地记录则跳过。
-    {
-        let mut tstore = st.triggers.lock().unwrap();
-        if let Some(mut rec) = tstore.get_by_order_id(&ex, &oid).cloned() {
-            if let Ok(pending) = transition(rec.status, CondEvent::CancelRequested) {
-                rec.status = pending;
+    match client.cancel(&symbol, &oid).await {
+        Ok(_) => {
+            st.notify(
+                NotifyLevel::Info,
+                "撤单成功",
+                &format!("{symbol} 订单 {oid} 已提交撤单。"),
+            );
+            // 回写条件单记录（按交易所订单号匹配）；普通限价挂单无本地记录则跳过。
+            {
+                let mut tstore = st.triggers.lock().unwrap();
+                if let Some(mut rec) = tstore.get_by_order_id(&ex, &oid).cloned() {
+                    if let Ok(pending) = transition(rec.status, CondEvent::CancelRequested) {
+                        rec.status = pending;
+                    }
+                    rec.status = transition(rec.status, CondEvent::CancelOk).unwrap_or(rec.status);
+                    rec.updated_at = now_secs();
+                    tstore.upsert(rec);
+                }
             }
-            rec.status = transition(rec.status, CondEvent::CancelOk).unwrap_or(rec.status);
-            rec.updated_at = now_secs();
-            tstore.upsert(rec);
+            st.save_triggers();
+            ok(json!({ "ok": true }))
+        }
+        Err(e) => {
+            st.notify(
+                NotifyLevel::Error,
+                "撤单失败",
+                &format!("{symbol} 订单 {oid} 撤单失败：{e}"),
+            );
+            Err(map_futures_err(e, &ex))
         }
     }
-    st.save_triggers();
-    ok(json!({ "ok": true }))
 }
 
 /// 只读查询合约账户设置（当前仅 Binance：全局持仓模式）。
@@ -2360,6 +2433,7 @@ async fn account_futures_order(
                 "当日已实现亏损达到上限，禁止新开仓。",
             ),
         };
+        st.notify(NotifyLevel::Error, "风控拦截", msg);
         return Err((
             code,
             Json(json!({
@@ -3205,6 +3279,7 @@ async fn account_futures_trigger(
                 "当日已实现亏损达到上限，禁止新开仓。",
             ),
         };
+        st.notify(NotifyLevel::Error, "风控拦截", msg);
         return Err((
             code,
             Json(json!({
@@ -3278,6 +3353,11 @@ async fn account_futures_trigger(
                 tstore.upsert(cond);
             }
             st.save_triggers();
+            st.notify(
+                NotifyLevel::Error,
+                "条件单未适配",
+                &format!("{ex} 条件单暂未适配（触发单字段需联网核对）。"),
+            );
             return Err(trigger_unsupported(&ex));
         }
         Err(e) => {
@@ -3311,6 +3391,21 @@ async fn account_futures_trigger(
                 store.set_status(&ex, &cid, status, now);
             }
             st.save_idem();
+            let level = if rejected {
+                NotifyLevel::Error
+            } else {
+                NotifyLevel::Warn
+            };
+            let title = if rejected {
+                "条件单提交被拒"
+            } else {
+                "条件单状态未知"
+            };
+            st.notify(
+                level,
+                title,
+                &format!("{} {} 条件单结果：{e}", ex, order.symbol),
+            );
             return Err(map_futures_err(e, &ex));
         }
     };
@@ -3323,6 +3418,14 @@ async fn account_futures_trigger(
         tstore.upsert(cond);
     }
     st.save_triggers();
+    st.notify(
+        NotifyLevel::Info,
+        "条件单已提交",
+        &format!(
+            "{} {} 触发价 {} 条件单已下发交易所。",
+            ex, order.symbol, order.trigger_price
+        ),
+    );
 
     let body = json!({
         "ok": true,
@@ -3397,9 +3500,25 @@ async fn account_futures_triggers(
                 .await
             {
                 Ok(Some(order)) => {
+                    let prev = rec.status;
                     rec.reconcile_from_order(&order, now);
                     rec.last_error = None;
                     rec.updated_at = now;
+                    if rec.status != prev {
+                        let (level, title) = match rec.status {
+                            CondStatus::Filled => (NotifyLevel::Info, "条件单已成交"),
+                            CondStatus::PartiallyFilled => (NotifyLevel::Info, "条件单部分成交"),
+                            CondStatus::Canceled => (NotifyLevel::Info, "条件单已撤"),
+                            CondStatus::CancelFailed => (NotifyLevel::Error, "条件单撤单失败"),
+                            CondStatus::Unknown => (NotifyLevel::Warn, "条件单状态未知"),
+                            _ => continue,
+                        };
+                        st.notify(
+                            level,
+                            title,
+                            &format!("{} {} 条件单当前状态：{:?}。", ex, rec.symbol, rec.status),
+                        );
+                    }
                     let mut tstore = st.triggers.lock().unwrap();
                     tstore.upsert(rec);
                 }
@@ -3455,6 +3574,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/mode", get(get_mode).post(set_mode))
         .route("/api/rules", get(get_rules).post(set_rules))
         .route("/api/risk", get(get_risk).post(set_risk))
+        .route(
+            "/api/account/notifications",
+            get(get_notifications).post(set_notifications),
+        )
         .route("/api/backtest", post(run_backtest))
         .route("/api/live/start", post(live_start))
         .route("/api/live/stop", post(live_stop))
@@ -3535,9 +3658,13 @@ pub async fn serve(data_dir: PathBuf, addr: &str) -> std::io::Result<()> {
 /// 在随机本地端口启动控制台（供 Tauri 桌面壳使用），返回实际端口。
 ///
 /// 服务在当前 tokio runtime 上后台运行；调用方需保证 runtime 存活。
-pub async fn start_ephemeral(data_dir: PathBuf) -> std::io::Result<u16> {
+/// `notifier` 为桌面壳注入的通知出口；`None` 使用 no-op sink。
+pub async fn start_ephemeral(
+    data_dir: PathBuf,
+    notifier: Option<Arc<dyn NotifySink>>,
+) -> std::io::Result<u16> {
     std::fs::create_dir_all(&data_dir)?;
-    let state = AppState::load(data_dir);
+    let state = AppState::load_with(data_dir, notifier);
     let app = router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -3950,5 +4077,52 @@ mod futures_order_req_tests {
         let mut market = base_trigger();
         market.limit_price = Some(89.5);
         assert!(validate_futures_trigger_req(&market).is_err());
+    }
+}
+
+#[cfg(test)]
+mod notify_tests {
+    use super::*;
+    use notify::{NoopSink, RecordingSink};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("set_notify_test_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn notify_respects_enabled_switch() {
+        let dir = temp_dir("switch");
+        let sink = Arc::new(RecordingSink::new());
+        let st = AppState::load_with(dir.clone(), Some(sink.clone()));
+        st.notify(NotifyLevel::Error, "t1", "b1");
+        assert_eq!(sink.snapshot().len(), 1);
+
+        // 关闭开关后，后续通知直接跳过，sink 不再收到记录。
+        *st.notify_enabled.lock().unwrap() = false;
+        st.notify(NotifyLevel::Warn, "t2", "b2");
+        assert_eq!(sink.snapshot().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notify_setting_persists_across_reload() {
+        let dir = temp_dir("persist");
+        let st = AppState::load_with(dir.clone(), None);
+        *st.notify_enabled.lock().unwrap() = false;
+        st.save_settings();
+
+        let st2 = AppState::load(dir.clone());
+        assert!(!*st2.notify_enabled.lock().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn noop_sink_drops_notify() {
+        let sink = NoopSink;
+        sink.notify(NotifyLevel::Info, "x", "y");
     }
 }

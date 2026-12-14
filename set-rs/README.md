@@ -7,7 +7,8 @@
 > + 实时模拟盘轮询会话（AI 逐根决策、EMA 回退、限频、持仓/挂单跨重启快照）已完成，111 个单测通过；
 > + 私有接口：币安（HMAC-SHA256）、Gate（HMAC-SHA512）、火币/HTX（HMAC-SHA256+Base64）
 >   余额/限价下单/撤单，默认只读、显式开启交易；
-> Tauri 2 桌面壳已接入单实例与系统托盘（关闭最小化到托盘、菜单退出），
+> Tauri 2 桌面壳已接入单实例、系统托盘（关闭最小化到托盘、菜单退出）与通知事件转发
+> （后端 `NotifySink` → Tauri 事件 → 浏览器 Notification / 页面 toast；托盘可切换通知开关），
 > 自动更新提供签名/更新源配置模板（`tauri.conf.updater.example.json`，需密钥后启用）；
 > Windows CI 打包 NSIS/MSI；Bybit/OKX 私有签名仍在完善中；MT5 需本地终端桥接（见 `docs/MT5_BRIDGE.md`）。
 
@@ -57,7 +58,8 @@ Gate / OKX 触发单字段需联网核对，trait 显式返回 `Unsupported`，W
 配置保存后图表分析、CSV 分析与实时 AI 决策都会复用，详见 [`docs/AI_CONFIG.md`](docs/AI_CONFIG.md)。
 
 数据默认存于 `%APPDATA%\SET`（`cards/` 经验卡、`trades.jsonl` 交易日志、
-`settings.json` 模式与确认级别、`ai_config.json` / `ai_decisions.jsonl` AI 配置与记录）；
+`settings.json` 模式 / 确认级别 / 通知开关、`conditional_orders.json` 条件单记录、
+`ai_config.json` / `ai_decisions.jsonl` AI 配置与记录）；
 也可用 `--data-dir` 或环境变量 `SET_DATA_DIR` 指定。前端资源已内嵌进单个 exe，
 无需 Node/Python 或额外配置文件。
 控制台提供：交易总览（胜率/累计 R/逐笔平仓）、经验卡增删改备注/归档/清空、
@@ -82,8 +84,8 @@ TradingView lightweight-charts，提供 K 线/成交量、MA/EMA/BOLL 与 MACD/R
 多周期与十字光标、画线工具（水平线/趋势线/矩形/斐波那契/文字，本地持久化）、
 入场/止损/止盈订单线拖拽改价与实时风险估算、下单确认弹窗（一键下单默认关闭）。
 行情优先走公共接口 `GET /api/market/klines`，失败时回退明确标注的本地模拟数据；
-持仓/委托/成交读实时会话状态；断线指数退避重连、成交/平仓/断线 toast 与系统通知；
-手动下单带前端提交锁与 `client_order_id` 幂等去重。截图见 `docs/screenshots/terminal-*.png`。
+持仓/委托/成交读实时会话状态；断线指数退避重连；风控拦截、撤单成败、条件单成交/撤单失败/状态未知等
+后端事件经通知出口推送 toast，授权后再发浏览器系统通知；手动下单带前端提交锁与 `client_order_id` 幂等去重。截图见 `docs/screenshots/terminal-*.png`。
 信号口径（仅收盘 K 线触发、下根开盘成交、同根双触保守按止损）见
 [`docs/SIGNAL_SEMANTICS.md`](docs/SIGNAL_SEMANTICS.md)；
 托盘后台/重连/告警与可靠性边界见 [`docs/BACKGROUND_TRAY.md`](docs/BACKGROUND_TRAY.md)；
@@ -102,6 +104,22 @@ cd set-rs
 cargo test --workspace
 cargo build --release
 ```
+
+### 桌面壳（Tauri 2，可选 feature）
+
+前端为 rust-embed 内嵌静态文件，**无需 npm / 前端构建链**；Windows 10/11 一般预装
+WebView2 运行时。
+
+```powershell
+cd set-rs
+cargo check --features desktop -p set-desktop
+cargo build --release -p set-desktop --features desktop
+# 安装包（NSIS / MSI）：target\release\bundle\nsis\*.exe、target\release\bundle\msi\*.msi
+```
+
+安装包当前**未做代码签名**，首次运行 Windows SmartScreen 会提示「未知发布者」，杀软也可能误报；
+正式分发需购买代码签名证书并在 CI 配置签名（见 `docs/PACKAGING_WINDOWS.md`）。托盘后台、
+通知与可靠性边界见 `docs/BACKGROUND_TRAY.md`。
 
 ## 工作区结构（规划）
 

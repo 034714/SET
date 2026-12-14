@@ -1163,6 +1163,31 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - 测试（离线，纯函数 + 内存 store）：合法生命周期（Pending → Triggered → PartialFill → Filled）与非法迁移（Triggered 直跳 Filled、Unknown 拒绝推进）；撤单成功 / 失败 / 拒绝路径；超时 → Unknown；成交数量加权均价 / 手续费 / 盈亏汇总；持久化往返与同单号重放不重复；损坏文件备份重建；过滤与分页；交易所状态映射（无证据状态保留）；终态不回退。
   - 全工作区 **249 通过、0 失败**（broker 49、core 11、data 5、decision 20、engine 13、exchange 115、web 36；上一轮 240，本轮 +9：web +9，exchange 不变）；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace` 计数 62，与上一轮基线持平，新增业务代码零 warning；两个 HTML 内联脚本 `node --check` 通过；`cargo build -p set-cli` 通过。
 
+### 通知桥接、托盘开关与 Windows CI 构建（2026-12-15，分支 feat/rust-full-rewrite）
+
+- 背景：上一轮桌面壳只有单实例 + 托盘显示/退出；条件单/风控/撤单失败等关键事件没有统一通知出口。本轮在 set-web 定义通知抽象并注入桌面壳；`tauri-plugin-notification` 在离线 registry 无缓存、未引入，桌面通知先走「set-web `NotifySink` → Tauri 事件 `set-notification` → 前端 Notification / 页面 toast」的可离线链路；原生 OS 通知插件列为联网后跟进。
+- 改动文件：
+  - `crates/set-web/src/notify.rs`（新建）：`NotifyLevel`（Info / Warn / Error）、`NotifySink` trait（同步 fire-and-forget，best-effort，不阻塞 axum handler）、`NoopSink` 默认空实现、`RecordingSink`（离线测试断言）。
+  - `crates/set-web/src/lib.rs`：`AppState` 新增 `notifier: Option<Arc<dyn NotifySink>>` 与 `notify_enabled: Arc<Mutex<bool>>`；开关持久化到 `settings.json`（字段 `notifications`，缺省开启）；`AppState::load_with` 注入出口；`start_ephemeral(data_dir, notifier)` 透传；新增 `GET /api/account/notifications` 与 `POST /api/account/notifications`。
+  - 事件钩子（关闭开关或无 sink 时直接跳过，通知失败不影响交易主流程）：风控拦截（手动下单 / 合约下单 / 条件单三处 approve 拒绝）、一键熔断开启、撤单成功 / 失败、条件单提交成功 / 被拒 / 状态未知、对账后状态变为 Filled / PartiallyFilled / Canceled / CancelFailed / Unknown。
+  - `crates/set-desktop/Cargo.toml`：desktop feature 增加 `serde` / `serde_json`；`crates/set-desktop/src/main.rs`：`TauriSink` 实现 `NotifySink`，经 `AppHandle::emit("set-notification", payload)` 转发（独立 tokio runtime 只发事件句柄，不直接操作窗口）；托盘新增「桌面通知」勾选项（CheckMenuItem），点击切换勾选并 `emit("set-notification-toggle", {enabled})`；单实例聚焦、关闭最小化到托盘、左键切换逻辑保持不变。
+  - `crates/set-web/static/terminal.html`：通知开关复选框（`notifyToggle`）经 `/api/account/notifications` 读写；`setupTauriBridge()` 在检测到 `window.__TAURI__.event.listen` 时订阅 `set-notification` / `set-notification-toggle`，否则浏览器环境静默跳过；页面 `notify(title, body, kind)` 为统一呈现入口（浏览器 Notification 授权后再发系统通知，未授权仅 toast）。
+- 持久化与运行口径：
+  - 数据目录解析沿用 `default_data_dir()`：`SET_DATA_DIR` > Windows `%APPDATA%\SET` > `~/.set`；本轮未新增文件日志，运行日志仅进程标准错误（eprintln），未引入日志轮转依赖。
+  - axum 服务运行在桌面壳独立 tokio runtime，不依赖窗口可见性；隐藏到托盘后轮询 / 会话继续运行。
+  - 通知级别与前端 toast 样式映射：Info → ok、Warn → warn、Error → err。
+- CI（`.github/workflows/`，既有工作流基础上补充）：
+  - `ci.yml`：ubuntu/windows matrix 跑 `cargo test --workspace`；ubuntu 增加 `cargo fmt --all -- --check` 与内联脚本 `node --check`；clippy 为 advisory（`continue-on-error: true`，不带 `-D warnings`）——当前存在 62 条历史 warning，不能用严格告警阻断 CI。
+  - `tauri.yml`：windows runner `cargo check --features desktop -p set-desktop` 后 `cargo tauri build`，上传 `target/release/bundle/nsis/*.exe` 与 `target/release/bundle/msi/*.msi`；前端为 rust-embed 静态文件，无 npm 构建步骤。
+- 未建模 / 未验证项：
+  - 原生 OS 通知插件（`tauri-plugin-notification`）、托盘图标状态变色、声音告警未接入；需联网补依赖并补各平台权限。
+  - Tauri 前端 API（`@tauri-apps/api`）未打包进 webview；当前事件监听为特性探测的最小实现，外部 URL 注入受限环境下托盘/事件链路需真机复核。
+  - 文件日志与按大小轮转（如 5MB 保留 1 份旧文件）未做；当前无文件 logger，日志位置/级别见本节上文。
+  - Tauri 自动更新、崩溃后自动重启、开机自启未配置；安装包未做代码签名，Windows SmartScreen 会提示「未知发布者」，杀软可能误报（签名需购买证书并在 CI 配置，当前未配置）。
+  - CI 桌面构建未在本机（Linux）实跑；Windows runner 上 WebView2 运行时一般预装，真机安装/托盘/通知行为仍需 Windows 验证。
+- 测试（离线）：开关关闭后 sink 不收到记录；开关设置跨进程重载保持；no-op sink 正常丢弃通知。
+  - 全工作区 **252 通过、0 失败**（broker 49、core 11、data 5、decision 20、engine 13、exchange 115、web 39；上一轮 249，本轮 +3：web +3，其余不变）；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace` 计数 62，与基线持平；两个 HTML 内联脚本 `node --check` 通过；`cargo check --offline -p set-desktop --features desktop` 通过。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

@@ -181,7 +181,8 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
     <span class="pill" id="srcPill">加载中</span>
     <span class="health"><span class="dot" id="healthDot"></span><span id="healthText">—</span></span>
     <button id="refreshBtn">刷新行情</button>
-    <button id="notifyBtn" title="开启浏览器/桌面系统通知（断线、成交、平仓告警）">开启通知</button>
+    <label id="notifyToggleWrap" title="关闭后不再推送页面 toast / 系统通知"><input type="checkbox" id="notifyToggle" checked> 通知</label>
+    <button id="notifyBtn" title="开启浏览器/桌面系统通知（断线、成交、平仓告警）">请求通知权限</button>
     <a href="/" style="font-size:12px">旧控制台</a>
   </header>
 
@@ -525,6 +526,8 @@ const S={
   acctMode:'spot', futures:null, futOrderBusy:false, futPendingCid:null,
   // 本地条件单记录（状态机 + 对账）；busy 防重复查询。
   triggers:{rows:[], busy:false, statusFilter:'', supports:true},
+  // 通知开关（后端 settings.json 持久化）；busy 防重复保存。
+  notify:{enabled:true, busy:false},
   // 合约设置：当前全局持仓模式（true=双向对冲）；busy 防重复提交。
   futSettings:{mode:null, busy:false},
   // 合约历史：orders 历史委托 / trades 历史成交；busy 防重复查询；cursor 分页锚点。
@@ -1857,6 +1860,40 @@ function requestNotifyPermission(){
     else notify('未授予通知权限','仍会在页面内显示 toast 告警。','warn');
   });
 }
+
+/* ---------- 通知开关（后端 settings.json 持久化）与 Tauri 事件桥接 ---------- */
+function syncNotifyToggle(){
+  const box=$('notifyToggle'); if(box) box.checked=S.notify.enabled;
+}
+async function loadNotifyPref(){
+  try{
+    const d=await api('/api/account/notifications');
+    S.notify.enabled=!!d.enabled;
+  }catch(e){ S.notify.enabled=true; }
+  syncNotifyToggle();
+}
+async function saveNotifyPref(enabled){
+  S.notify.enabled=enabled;
+  syncNotifyToggle();
+  if(S.notify.busy) return;
+  S.notify.busy=true;
+  try{ await api('/api/account/notifications',{method:'POST',body:JSON.stringify({enabled})}); }
+  catch(e){ log('通知开关保存失败：'+e.message,'warn'); }
+  S.notify.busy=false;
+}
+// Tauri 桌面壳：监听 set-notification / set-notification-toggle；浏览器环境无 __TAURI__ 时直接跳过。
+function setupTauriBridge(){
+  const t=window.__TAURI__;
+  if(!t||!t.event||typeof t.event.listen!=='function') return;
+  t.event.listen('set-notification',e=>{
+    const p=(e&&e.payload)||{};
+    notify(p.title||'SET 通知', p.body||'', p.kind||'');
+  }).catch(()=>{});
+  t.event.listen('set-notification-toggle',e=>{
+    const enabled=!!(e.payload&&e.payload.enabled);
+    saveNotifyPref(enabled);
+  }).catch(()=>{});
+}
 function renderLiveRisk(){
   const el=$('liveRiskLine'); if(!el) return;
   const st=S.live||{};
@@ -2027,9 +2064,11 @@ function init(){
   initChart(); renderWatch(); loadDrawings(); renderModeBanner();
   document.querySelectorAll('[data-ind]').forEach(b=>b.classList.toggle('active',S.ind[b.dataset.ind]));
   loadBars(); loadLive(); loadTrades(); ping(); loadAiConfig(); loadAiHistory(); loadRisk(); loadCredentials();
+  loadNotifyPref(); setupTauriBridge();
   setInterval(ping,30000); setInterval(loadLive,5000); setInterval(loadTrades,8000);
   $('refreshBtn').onclick=()=>{loadBars();log('手动刷新行情');};
   $('notifyBtn').onclick=requestNotifyPermission;
+  $('notifyToggle').onchange=e=>saveNotifyPref(e.target.checked);
   log('终端已启动（图表数据优先取真实公共行情，失败自动回退模拟数据）');
 }
 init();
