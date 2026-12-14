@@ -439,6 +439,28 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - 仍未做（如实）：真实交易所的挂单撤单/改单（需要密钥加密、私有路由与交易所 amend 接口）；
   本地模型是"即时成交"，没有未成交限价单的挂单/撤单生命周期；手动平仓未扣手续费。
 
+### 账户只读联调地基：凭据加密存储 + 余额路由（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 此前私有 HMAC 客户端（`set-exchange`）已能签名，但 web 层没有凭据存储与余额路由，
+  密钥只能明文写在配置里。本轮补齐"只读账户"地基：
+  - 新增 `set-web/src/credentials.rs`：`CredentialStore` 用 **AES-256-GCM** 加密，每条记录
+    随机 12B nonce；主密钥优先取 machine-id 经 **PBKDF2-HMAC-SHA256（100000 次）** 派生，
+    无 machine-id 时回退数据目录 `master.key`（0600）。密文落 `credentials.json`（文件 0600），
+    接口只返回掩码（前 4 + … + 后 2）；`secret` 留空保存表示保留原值；损坏/解密失败按空库启动。
+  - `set-exchange` 的 `Balance` 派生 `Serialize/Deserialize`。
+  - Web 路由：`GET/POST /api/account/credentials`（列表掩码/保存）、
+    `DELETE /api/account/credentials/{exchange}`、
+    `GET /api/account/balances?exchange=`（**强制只读**，复用三家 `account_balances`；
+    未配置 409 `configured:false`，鉴权失败 401、限频 429、其他上游错误 502）。
+  - 终端新增「账户」tab：交易所选择、Key/Secret（留空不修改）、只读开关、保存/删除、
+    掩码列表、余额查询表（可用/冻结）。
+- 安全边界（如实）：加密防的是明文泄露与备份外泄；**不防**同时拿到数据目录与主密钥的本机攻击者。
+  当前仅现货余额只读；`PrivateTrading` trait 尚无持仓/挂单/成交查询，真实下单/撤单路由、
+  IP 白名单、tick/lot 精度、订单状态同步仍缺；Gate/HTX 余额路由已接但未用真实密钥联调（无网络/无 key）。
+- 测试：凭据往返/掩码/磁盘无明文、更新保留 secret/删除、错误主密钥打开失败 3 个单测；
+  全工作区 **120 通过**。端到端实测：保存→列表掩码、`credentials.json` 无明文且 0600、
+  未配置交易所余额返回 409、空 secret 更新后 `has_secret` 仍为 true、删除后清空。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

@@ -19,7 +19,10 @@ use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use set_exchange::{ExchangeId, MarketData, MarketSource, Symbol};
+use set_exchange::{
+    Balance, BinancePrivate, ExchangeError, ExchangeId, GatePrivate, HuobiPrivate, MarketData,
+    MarketSource, PrivateConfig, PrivateTrading, Symbol,
+};
 
 use set_broker::{
     AmendError, CloseError, LiveConfirm, OrderKind, RiskError, RiskLimits, RiskManager, RulePolicy,
@@ -32,7 +35,9 @@ use set_decision::{
 };
 use set_engine::{BacktestRunner, EngineConfig};
 
+mod credentials;
 mod live;
+use credentials::{CredMask, CredentialStore};
 use live::{LiveManager, LiveStartReq};
 
 #[derive(RustEmbed)]
@@ -54,6 +59,8 @@ pub struct AppState {
     pub ai_config: Arc<Mutex<AiConfig>>,
     /// AI 决策历史（内存缓存 + ai_decisions.jsonl 追加持久化）。
     pub ai_history: Arc<Mutex<Vec<AiDecisionRecord>>>,
+    /// 交易所 API 凭据（AES-GCM 加密存 credentials.json，接口只返回掩码）。
+    pub credentials: Arc<Mutex<CredentialStore>>,
 }
 
 /// 持久化的 AI 模型配置。
@@ -217,6 +224,8 @@ impl AppState {
             }
         }
 
+        let credentials = Arc::new(Mutex::new(CredentialStore::new(&data_dir)));
+
         Self {
             cards,
             journal: Arc::new(Mutex::new(journal)),
@@ -228,6 +237,7 @@ impl AppState {
             live: LiveManager::new(),
             ai_config: Arc::new(Mutex::new(ai_config)),
             ai_history: Arc::new(Mutex::new(ai_history)),
+            credentials,
         }
     }
 
@@ -1165,6 +1175,150 @@ async fn close_trade(
     }
 }
 
+/* ---------- 账户凭据与只读余额 ---------- */
+
+#[derive(Deserialize, Default)]
+struct CredSaveReq {
+    exchange: String,
+    /// 留空表示不修改原 Key。
+    api_key: Option<String>,
+    /// 留空表示不修改原 Secret。
+    api_secret: Option<String>,
+    /// 是否允许真实下单/撤单；默认 false（只读）。
+    allow_trading: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct BalancesQ {
+    exchange: Option<String>,
+}
+
+fn supported_exchange(ex: &str) -> bool {
+    matches!(ex, "binance" | "gate" | "huobi")
+}
+
+fn default_base(ex: &str) -> &'static str {
+    match ex {
+        "gate" => set_exchange::gate::DEFAULT_BASE,
+        "huobi" => set_exchange::huobi::DEFAULT_BASE,
+        _ => "https://api.binance.com",
+    }
+}
+
+/// 列出已配置交易所（仅掩码）。
+async fn account_credentials_list(State(st): State<AppState>) -> ApiResult {
+    let store = st.credentials.lock().unwrap();
+    let creds: Vec<CredMask> = store.list_masked();
+    ok(json!({ "credentials": creds }))
+}
+
+/// 新增/更新凭据（加密落盘）。
+async fn account_credentials_save(
+    State(st): State<AppState>,
+    Json(req): Json<CredSaveReq>,
+) -> ApiResult {
+    let ex = req.exchange.trim().to_ascii_lowercase();
+    if !supported_exchange(&ex) {
+        return Err(bad("仅支持 binance / gate / huobi"));
+    }
+    let api_key = req.api_key.unwrap_or_default().trim().to_string();
+    let api_secret = req.api_secret.unwrap_or_default();
+    let mut store = st.credentials.lock().unwrap();
+    let existing = store.get(&ex);
+    let allow_trading = req
+        .allow_trading
+        .unwrap_or_else(|| existing.as_ref().map(|c| c.allow_trading).unwrap_or(false));
+    // Key 与 Secret 留空时保留原值；首次配置必须提供 Key。
+    let final_key = if api_key.is_empty() {
+        existing
+            .as_ref()
+            .map(|c| c.api_key.clone())
+            .unwrap_or_default()
+    } else {
+        api_key
+    };
+    if final_key.is_empty() {
+        return Err(bad("API Key 不能为空（首次配置需填写）"));
+    }
+    store.upsert(&ex, &final_key, &api_secret, allow_trading);
+    if let Err(e) = store.save() {
+        return Err(bad(format!("凭据加密保存失败：{e}")));
+    }
+    let creds = store.list_masked();
+    ok(json!({ "ok": true, "credentials": creds }))
+}
+
+/// 删除某交易所凭据。
+async fn account_credentials_delete(
+    State(st): State<AppState>,
+    Path(exchange): Path<String>,
+) -> ApiResult {
+    let ex = exchange.trim().to_ascii_lowercase();
+    let mut store = st.credentials.lock().unwrap();
+    store.remove(&ex);
+    store
+        .save()
+        .map_err(|e| bad(format!("凭据删除后保存失败：{e}")))?;
+    ok(json!({ "ok": true, "credentials": store.list_masked() }))
+}
+
+/// 只读查询现货余额（不携带下单能力；allow_trading 强制 false）。
+async fn account_balances(State(st): State<AppState>, Query(q): Query<BalancesQ>) -> ApiResult {
+    let ex = q
+        .exchange
+        .unwrap_or_else(|| "binance".to_string())
+        .to_ascii_lowercase();
+    if !supported_exchange(&ex) {
+        return Err(bad("仅支持 binance / gate / huobi"));
+    }
+    let cred = {
+        let store = st.credentials.lock().unwrap();
+        store.get(&ex)
+    };
+    let Some(cred) = cred else {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "尚未配置该交易所的 API Key/Secret",
+                "configured": false,
+                "exchange": ex,
+            })),
+        ));
+    };
+    // 只读查询：即使凭据里开了交易开关，余额接口也强制关闭交易能力。
+    let cfg = PrivateConfig {
+        api_key: cred.api_key,
+        secret: cred.api_secret,
+        base_url: default_base(&ex).to_string(),
+        recv_window_ms: 5000,
+        allow_trading: false,
+    };
+    let result: Result<Vec<Balance>, ExchangeError> = match ex.as_str() {
+        "binance" => BinancePrivate::new(cfg).account_balances().await,
+        "gate" => GatePrivate::new(cfg).account_balances().await,
+        "huobi" => HuobiPrivate::new(cfg).account_balances().await,
+        _ => unreachable!(),
+    };
+    match result {
+        Ok(balances) => ok(json!({
+            "exchange": ex,
+            "read_only": true,
+            "balances": balances,
+        })),
+        Err(e) => {
+            let code = match e {
+                ExchangeError::Auth(_) => StatusCode::UNAUTHORIZED,
+                ExchangeError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            Err((
+                code,
+                Json(json!({ "error": e.to_string(), "exchange": ex })),
+            ))
+        }
+    }
+}
+
 fn rand_suffix() -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -1203,6 +1357,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/orders/manual", post(manual_order))
         .route("/api/trades/{id}/amend", post(amend_trade))
         .route("/api/trades/{id}/close", post(close_trade))
+        .route(
+            "/api/account/credentials",
+            get(account_credentials_list).post(account_credentials_save),
+        )
+        .route(
+            "/api/account/credentials/{exchange}",
+            delete(account_credentials_delete),
+        )
+        .route("/api/account/balances", get(account_balances))
         .with_state(state)
 }
 

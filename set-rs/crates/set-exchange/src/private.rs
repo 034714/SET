@@ -57,7 +57,7 @@ impl PrivateConfig {
 }
 
 /// 账户余额（仅返回非零资产）。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Balance {
     pub asset: String,
     pub free: f64,

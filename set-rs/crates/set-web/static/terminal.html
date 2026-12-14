@@ -243,6 +243,7 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
       <button data-rt="pos">持仓</button>
       <button data-rt="orders">委托</button>
       <button data-rt="fills">成交</button>
+      <button data-rt="account">账户</button>
       <button data-rt="ai">AI</button>
     </div>
     <div class="rbody">
@@ -309,6 +310,43 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
           <tbody id="fillsBody"></tbody>
         </table></div>
       </div>
+      <!-- 账户：凭据管理 + 只读余额 -->
+      <div class="rpane" id="rp-account">
+        <div class="sim-banner" style="margin-top:0">
+          密钥经 AES-256-GCM 加密存于本机 <code>credentials.json</code>，接口只返回掩码；默认只读，不提供提币。
+        </div>
+
+        <label>交易所</label>
+        <select id="acctExchange">
+          <option value="binance">Binance 币安</option>
+          <option value="gate">Gate 芝麻开门</option>
+          <option value="huobi">HTX 火币</option>
+        </select>
+        <label>API Key（留空保存则不修改）</label>
+        <input id="acctKey" type="text" autocomplete="off" placeholder="例如 abc123…">
+        <label>API Secret（留空保存则不修改）</label>
+        <input id="acctSecret" type="password" autocomplete="off" placeholder="••••••••">
+        <label class="row" style="display:flex;align-items:center;gap:8px;margin:8px 0;color:var(--txt)">
+          <input type="checkbox" id="acctAllowTrade" style="width:auto"> 允许真实下单/撤单（默认关闭；当前 web 尚未开放实盘下单路由）
+        </label>
+        <button class="primary" id="acctSaveBtn" style="width:100%;padding:9px">加密保存凭据</button>
+        <div class="mini" id="acctMsg"></div>
+
+        <div style="margin:14px 0 6px;font-size:13px;font-weight:600">已配置交易所</div>
+        <div id="credList"></div>
+
+        <div style="margin:14px 0 6px;display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <strong style="font-size:13px">现货余额（只读）</strong>
+          <button class="small" id="balQueryBtn">查询余额</button>
+        </div>
+        <div id="balStatus" class="mini"></div>
+        <div style="overflow-x:auto"><table>
+          <thead><tr><th>资产</th><th>可用</th><th>冻结</th></tr></thead>
+          <tbody id="balBody"></tbody>
+        </table></div>
+        <div class="mini" style="margin-top:8px">当前仅查询现货余额；合约持仓、挂单与成交历史的查询接口待补齐。</div>
+      </div>
+
       <!-- AI 模型与决策记录 -->
       <div class="rpane" id="rp-ai">
         <div class="sim-banner" style="margin-top:0">模型配置与每次 AI 决策保存在本机数据目录（<code>ai_config.json</code> / <code>ai_decisions.jsonl</code>），重启后自动复用；密钥仅存本地、不会随仓库提交。</div>
@@ -831,6 +869,67 @@ document.querySelectorAll('#sideSeg button').forEach(b=>b.addEventListener('clic
   buildLines();
 }));
 
+/* ---------- 账户凭据 / 只读余额 ---------- */
+function renderCreds(list){
+  S.creds=list||[];
+  $('credList').innerHTML=S.creds.length?S.creds.map(c=>`
+    <div class="kv" style="align-items:center">
+      <span class="k">${esc(c.exchange)} ${c.allow_trading?'<span class="tag" style="color:#ff8a8a;border-color:#5a2b2b">可交易</span>':'<span class="tag">只读</span>'}</span>
+      <span class="v" style="display:flex;gap:8px;align-items:center">
+        <span style="font-family:ui-monospace,monospace;font-size:12px">${esc(c.api_key_masked)}</span>
+        <button class="small" onclick="deleteCred('${c.exchange}')">删除</button>
+      </span>
+    </div>`).join(''):'<div class="empty">尚未配置任何交易所密钥。</div>';
+  syncAcctTradeFlag();
+}
+function syncAcctTradeFlag(){
+  const c=(S.creds||[]).find(x=>x.exchange===$('acctExchange').value);
+  $('acctAllowTrade').checked=c?!!c.allow_trading:false;
+}
+async function loadCredentials(){
+  try{ const d=await api('/api/account/credentials'); renderCreds(d.credentials); }
+  catch(e){ $('credList').innerHTML='<div class="empty">凭据读取失败：'+esc(e.message)+'</div>'; }
+}
+async function saveCred(){
+  const ex=$('acctExchange').value;
+  const k=$('acctKey').value.trim(), s=$('acctSecret').value;
+  const body={exchange:ex, allow_trading:$('acctAllowTrade').checked};
+  if(k) body.api_key=k;
+  if(s) body.api_secret=s;
+  if(!k&&!s){ $('acctMsg').innerHTML='<span style="color:var(--amber)">首次配置需填写 API Key 与 Secret；之后修改可留空。</span>'; return; }
+  try{
+    const d=await api('/api/account/credentials',{method:'POST',body:JSON.stringify(body)});
+    $('acctKey').value=''; $('acctSecret').value='';
+    $('acctMsg').innerHTML='<span style="color:var(--green)">已加密保存到本机。</span>';
+    renderCreds(d.credentials);
+  }catch(e){ $('acctMsg').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`; }
+}
+async function deleteCred(ex){
+  modal({title:`删除 ${ex} 凭据`, body:'确定删除该交易所的本地加密凭据？', okText:'删除',
+    onOk:async()=>{
+      try{ const d=await api(`/api/account/credentials/${encodeURIComponent(ex)}`,{method:'DELETE'}); renderCreds(d.credentials); }
+      catch(e){ notify(e.message,'err'); }
+    }});
+}
+async function queryBalances(){
+  const ex=$('acctExchange').value;
+  $('balStatus').textContent='查询中…'; $('balBody').innerHTML='';
+  try{
+    const d=await api(`/api/account/balances?exchange=${encodeURIComponent(ex)}`);
+    const rows=d.balances||[];
+    $('balStatus').innerHTML=`<span style="color:var(--green)">${esc(ex)} 只读余额（${rows.length} 项）</span>`;
+    $('balBody').innerHTML=rows.length
+      ? rows.map(b=>`<tr><td>${esc(b.asset)}</td><td>${fmtNum(b.free,6)}</td><td>${fmtNum(b.locked,6)}</td></tr>`).join('')
+      : '<tr><td colspan="3" class="empty">无非零资产。</td></tr>';
+  }catch(e){
+    $('balStatus').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
+    $('balBody').innerHTML='';
+  }
+}
+$('acctSaveBtn').addEventListener('click',saveCred);
+$('balQueryBtn').addEventListener('click',queryBalances);
+$('acctExchange').addEventListener('change',syncAcctTradeFlag);
+
 /* ---------- 行情加载 ---------- */
 async function loadBars(){
   S.loading=true; $('loading').classList.add('show'); $('loadingText').textContent='正在加载 K 线…';
@@ -1116,7 +1215,7 @@ $('aiClear').addEventListener('click',async()=>{
 function init(){
   initChart(); renderWatch(); loadDrawings(); renderModeBanner();
   document.querySelectorAll('[data-ind]').forEach(b=>b.classList.toggle('active',S.ind[b.dataset.ind]));
-  loadBars(); loadLive(); loadTrades(); ping(); loadAiConfig(); loadAiHistory(); loadRisk();
+  loadBars(); loadLive(); loadTrades(); ping(); loadAiConfig(); loadAiHistory(); loadRisk(); loadCredentials();
   setInterval(ping,30000); setInterval(loadLive,5000); setInterval(loadTrades,8000);
   $('refreshBtn').onclick=()=>{loadBars();log('手动刷新行情');};
   $('notifyBtn').onclick=requestNotifyPermission;

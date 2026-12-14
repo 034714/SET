@@ -3200,6 +3200,7 @@ name = "set-web"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "ring",
  "rust-embed",
  "serde",
  "serde_json",

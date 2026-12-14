@@ -14,6 +14,7 @@ model_cfg.json
 ai_config.json
 ai_decisions.jsonl
 risk.json
+credentials.json
 
 # 密钥与环境变量（严禁提交）
 .env
@@ -22,6 +23,7 @@ risk.json
 *.pem
 *.key
 *.p12
+master.key
 
 # 日志与临时文件
 *.log
