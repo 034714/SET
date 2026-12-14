@@ -30,7 +30,7 @@ pub use futures::{
     FuturesTrade, FuturesTrading, PositionRisk,
 };
 pub use gate::{GatePrivate, GateSpot};
-pub use gate_futures::GateFutures;
+pub use gate_futures::{GateContractSpec, GateFutures};
 pub use huobi::{HuobiPrivate, HuobiSpot};
 pub use market::MarketData;
 pub use okx::OkxSpot;

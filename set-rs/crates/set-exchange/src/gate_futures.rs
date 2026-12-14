@@ -1,23 +1,46 @@
-//! Gate.io USDT 永续合约只读接入（账户 / 持仓 / 当前挂单 / 历史委托 / 历史成交 / 撤单）。
+//! Gate.io USDT 永续合约接入（账户 / 持仓 / 当前挂单 / 历史委托 / 历史成交 / 撤单 / 限价下单）。
 //!
 //! 基址复用现货 `PrivateConfig.base_url`（默认 `https://api.gateio.ws/api/v4`），路径前缀
 //! `/futures/usdt`。签名口径与 Gate 现货一致：HMAC-SHA512
 //! `METHOD\nrequest_path?query\nsha512_hex(body)\ntimestamp`，头部 `KEY/Timestamp/SIGN`。
 //!
-//! 安全边界：默认 `allow_trading = false`；本轮不实现合约下单，不提供杠杆/保证金/持仓模式
-//! 修改接口。密钥不写入日志、响应或 git；测试使用 `https://example.invalid`，不联网。
+//! 安全边界：默认 `allow_trading = false`；限价下单需交易开关 + Web 层风控与二次确认；
+//! 本轮不提供杠杆/保证金/持仓模式修改，不支持市价单、条件单与双向持仓。密钥不写入日志、
+//! 响应或 git；测试使用 `https://example.invalid`，不联网。
 
 use reqwest::Client;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::crypto::{hex_lower, hmac_sha512, sha512};
 use crate::http::build_client;
 use crate::private::PrivateConfig;
 use crate::types::ExchangeError;
 
-use super::futures::{FuturesAccount, FuturesOrder, FuturesTrade, FuturesTrading, PositionRisk};
+use super::futures::{
+    FuturesAccount, FuturesOrder, FuturesOrderReceipt, FuturesTrade, FuturesTrading, PositionRisk,
+};
 
 pub const DEFAULT_BASE: &str = "https://api.gateio.ws/api/v4";
+
+/// Gate 合约规格（`GET /futures/usdt/contracts/{contract}`）。字段宽松解析，缺失默认 0 / None。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GateContractSpec {
+    /// 合约名（如 `BTC_USDT`）。
+    pub name: String,
+    /// 每张对应的标的币数量（quanto multiplier）。
+    #[serde(default)]
+    pub quanto_multiplier: f64,
+    /// 最小下单张数（整数张）。
+    #[serde(default)]
+    pub order_size_min: f64,
+    /// 最大下单张数（整数张）；0 表示接口未返回上限。
+    #[serde(default)]
+    pub order_size_max: f64,
+    /// 最大杠杆（可选，接口未返回时为 None）。
+    #[serde(default)]
+    pub leverage_max: Option<f64>,
+}
 
 #[derive(Debug, Clone)]
 pub struct GateFutures {
@@ -35,6 +58,33 @@ impl GateFutures {
 
     pub fn config(&self) -> &PrivateConfig {
         &self.cfg
+    }
+
+    /// 查询合约规格（乘数 / 最小最大张数 / 最大杠杆）。下单前必须先取到规格，无法安全换算
+    /// 张数时直接返回错误，不猜测乘数。
+    pub async fn contract_spec(&self, contract: &str) -> Result<GateContractSpec, ExchangeError> {
+        let value = self
+            .signed(
+                reqwest::Method::GET,
+                &format!("/futures/usdt/contracts/{contract}"),
+                "",
+                None,
+            )
+            .await?;
+        Ok(GateContractSpec {
+            name: value
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(contract)
+                .to_string(),
+            quanto_multiplier: f64_of(value.get("quanto_multiplier")),
+            order_size_min: f64_of(value.get("order_size_min")),
+            order_size_max: f64_of(value.get("order_size_max")),
+            leverage_max: match value.get("leverage_max") {
+                Some(v) if !v.is_null() => Some(f64_of(Some(v))),
+                _ => None,
+            },
+        })
     }
 
     fn now_secs() -> u64 {
@@ -118,6 +168,44 @@ fn bool_of(v: Option<&Value>) -> bool {
         Some(Value::Number(n)) => n.as_i64().map(|x| x != 0).unwrap_or(false),
         _ => false,
     }
+}
+
+/// 把标的币数量换算为 Gate 整数张数。
+///
+/// `size = qty / quanto_multiplier`；换算结果必须为整数（容差 1e-6 内），否则返回中文错误，
+/// 不静默四舍五入改变用户数量。随后校验最小 / 最大张数。返回错误为中文描述。
+pub fn gate_size_from_qty(qty: f64, multiplier: f64, min: f64, max: f64) -> Result<i64, String> {
+    if !(multiplier > 0.0) {
+        return Err("合约乘数非法（quanto_multiplier ≤ 0），无法换算张数".into());
+    }
+    if !(qty > 0.0) {
+        return Err("数量必须大于 0".into());
+    }
+    let raw = qty / multiplier;
+    let size = raw.round();
+    if (raw - size as f64).abs() > 1e-6 {
+        return Err("数量不是合约最小步长的整数倍（每张=quanto_multiplier 个币）".into());
+    }
+    let size = size as i64;
+    if size < min as i64 {
+        return Err(format!("张数 {size} 低于合约最小下单量 {min} 张"));
+    }
+    if max > 0.0 && size > max as i64 {
+        return Err(format!("张数 {size} 超过合约最大下单量 {max} 张"));
+    }
+    Ok(size)
+}
+
+/// 构造 Gate 限价单 JSON body。`size` 已带符号：BUY/做多为正，SELL/做空为负。
+/// Gate 单向持仓，不发送 positionSide；双向持仓模式下的下单本轮不支持。
+pub fn gate_order_body(contract: &str, size: i64, price: f64, reduce_only: bool) -> Value {
+    json!({
+        "contract": contract,
+        "size": size,
+        "price": format!("{price}"),
+        "tif": "gtc",
+        "reduce_only": reduce_only,
+    })
 }
 
 impl FuturesTrading for GateFutures {
@@ -304,6 +392,76 @@ impl FuturesTrading for GateFutures {
             .await?;
         Ok(())
     }
+
+    async fn place_limit_order(
+        &self,
+        symbol: &str,
+        side: &str,
+        qty: f64,
+        price: f64,
+        reduce_only: bool,
+        _position_side: Option<&str>,
+    ) -> Result<FuturesOrderReceipt, ExchangeError> {
+        if !self.cfg.allow_trading {
+            return Err(ExchangeError::Invalid(
+                "真实合约下单未启用：需显式 allow_trading 并通过风控/二次确认".into(),
+            ));
+        }
+        let side = side.trim().to_uppercase();
+        if side != "BUY" && side != "SELL" {
+            return Err(ExchangeError::Invalid("side 仅支持 BUY/SELL".into()));
+        }
+        if !(price > 0.0) {
+            return Err(ExchangeError::Invalid("价格必须大于 0".into()));
+        }
+        if !(qty > 0.0) {
+            return Err(ExchangeError::Invalid("数量必须大于 0".into()));
+        }
+        // 先取合约规格；取不到规格（网络/解析失败）则阻止下单，不猜测乘数。
+        let spec = self.contract_spec(symbol).await?;
+        let size = gate_size_from_qty(
+            qty,
+            spec.quanto_multiplier,
+            spec.order_size_min,
+            spec.order_size_max,
+        )
+        .map_err(ExchangeError::Invalid)?;
+        let signed_size = if side == "BUY" { size } else { -size };
+        let body = gate_order_body(symbol, signed_size, price, reduce_only);
+        let value = self
+            .signed(
+                reqwest::Method::POST,
+                "/futures/usdt/orders",
+                "",
+                Some(body.to_string()),
+            )
+            .await?;
+        let price_v = value
+            .get("price")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .or_else(|| value.get("price").and_then(|v| v.as_f64()));
+        Ok(FuturesOrderReceipt {
+            order_id: value
+                .get("id")
+                .map(super::futures::de_id_to_string)
+                .unwrap_or_default(),
+            symbol: value
+                .get("contract")
+                .and_then(|v| v.as_str())
+                .unwrap_or(symbol)
+                .to_string(),
+            side,
+            position_side: String::new(),
+            price: price_v,
+            qty: size as f64 * spec.quanto_multiplier,
+            status: value
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
+    }
 }
 
 /// Gate 订单（当前挂单 / 历史委托共用）字段归一化。
@@ -482,6 +640,54 @@ mod tests {
             .unwrap();
         let err = rt
             .block_on(c.cancel_futures_order("BTC_USDT", "g-1001"))
+            .unwrap_err();
+        assert!(matches!(err, ExchangeError::Invalid(_)));
+    }
+
+    #[test]
+    fn gate_size_exact_division() {
+        // 乘数 0.01：0.5 币 = 50 张；乘数 1：1 币 = 1 张。
+        assert_eq!(gate_size_from_qty(0.5, 0.01, 1.0, 1000.0).unwrap(), 50);
+        assert_eq!(gate_size_from_qty(1.0, 1.0, 1.0, 100.0).unwrap(), 1);
+    }
+
+    #[test]
+    fn gate_size_rejects_non_integer_and_bounds() {
+        // 50.5 张：非整数倍。
+        assert!(gate_size_from_qty(0.505, 0.01, 1.0, 1000.0).is_err());
+        // 0.5 张：低于最小张数。
+        assert!(gate_size_from_qty(0.005, 0.01, 1.0, 1000.0).is_err());
+        // 5000 张：超过最大张数。
+        assert!(gate_size_from_qty(50.0, 0.01, 1.0, 100.0).is_err());
+        // 乘数为 0 / 负；数量为 0。
+        assert!(gate_size_from_qty(1.0, 0.0, 1.0, 100.0).is_err());
+        assert!(gate_size_from_qty(1.0, -0.01, 1.0, 100.0).is_err());
+        assert!(gate_size_from_qty(0.0, 0.01, 1.0, 100.0).is_err());
+    }
+
+    #[test]
+    fn gate_order_body_signed_size_and_price_string() {
+        let buy = gate_order_body("BTC_USDT", 50, 60000.0, false);
+        assert_eq!(buy["size"], json!(50));
+        assert_eq!(buy["contract"], json!("BTC_USDT"));
+        assert_eq!(buy["price"], json!("60000"));
+        assert_eq!(buy["tif"], json!("gtc"));
+        assert_eq!(buy["reduce_only"], json!(false));
+
+        let sell = gate_order_body("BTC_USDT", -50, 60000.0, true);
+        assert_eq!(sell["size"], json!(-50));
+        assert_eq!(sell["reduce_only"], json!(true));
+    }
+
+    #[test]
+    fn trading_disabled_blocks_place() {
+        let c = test_client(false);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(c.place_limit_order("BTC_USDT", "BUY", 0.5, 60000.0, false, None))
             .unwrap_err();
         assert!(matches!(err, ExchangeError::Invalid(_)));
     }

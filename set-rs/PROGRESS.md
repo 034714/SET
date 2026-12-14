@@ -705,6 +705,50 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   账户条目在统一账户与多合约条目两种返回结构下的汇总口径；`margin` 字段在跨仓模式下的
   语义——离线无法核对，需真实账户联网确认。
 
+### Gate 合约限价下单（合约乘数换算 + 风控 + 二次确认）（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 统一下单抽象：`FuturesTrading` trait 新增 `place_limit_order(symbol, side, qty, price,
+  reduce_only, position_side: Option<&str>) -> FuturesOrderReceipt`。Binance 实现委托现有
+  `place_futures_order`（`position_side` 缺省 BOTH；双向 + reduce-only 冲突仍按既有校验
+  拒绝）；Web 层只走统一入口，不再持有 Binance 私有下单方法的第二套调用路径。
+- Gate 合约规格与张数换算（`set-exchange/src/gate_futures.rs`）：
+  - `GateContractSpec { name, quanto_multiplier, order_size_min, order_size_max,
+    leverage_max: Option<f64> }`，字段宽松解析、缺失默认 0 / None。
+  - `contract_spec(contract)`：`GET /futures/usdt/contracts/{contract}`；取不到规格（网络 /
+    解析失败）即阻止下单，不猜测乘数。
+  - 纯函数 `gate_size_from_qty(qty, multiplier, min, max) -> Result<i64, String>`：
+    `size = qty / quanto_multiplier`，换算结果必须为整数（容差 1e-6 内），非整数倍返回中文
+    错误“数量不是合约最小步长的整数倍（每张=quanto_multiplier 个币）”；随后校验最小 / 最大
+    张数；不静默四舍五入改变用户数量。
+  - `POST /futures/usdt/orders`，JSON body：`contract`、`size`（整数张数，BUY/做多为正、
+    SELL/做空为负）、`price`（字符串）、`tif:"gtc"`、`reduce_only`（布尔）。Gate 单向持仓，
+    不发送 positionSide；回执映射 `id`（字符串）、`contract`、`size`、`price`、`status`。
+- Web `account_futures_order` 去掉“仅 Binance”硬编码：凭据 → `require_trading` →
+  `require_confirm` → 参数校验 → 真实持仓名义（Gate `positions` 复用同一工厂）→
+  `risk.approve` → `place_limit_order`。风控口径不变（order_notional = qty × price；
+  持仓名义来自真实持仓；持仓读取失败且开启持仓限额则保守阻止）。Gate 交易对经
+  `gate_pair` 归一化（BTCUSDT → BTC_USDT）；响应新增 `exchange`，Gate 额外返回
+  `contract_multiplier`（每张标的币数量）与 `contract_size`（实际提交张数）；不写本地
+  模拟 journal。
+- 前端 `terminal.html`：Gate 时隐藏“持仓方向 BOTH/LONG/SHORT”下拉，展示张数换算提示
+  （每张 = quanto_multiplier 个标的币，提交前校验最小 / 最大张数）；Binance 保持现有
+  positionSide 与 reduceOnly 冲突提示。提交后回执展示订单号 / 状态 / 张数（或数量）；
+  失败展示后端中文错误（数量步长、规格读取失败、风控拦截）。Gate 下单同样要求
+  trading_enabled 与确认勾选，复用现有禁用与防重复提交逻辑。
+- 测试（离线 example.invalid）：新增 4 个 exchange 单测——`gate_size_from_qty` 整除 / 非
+  整除 / 低于 min / 高于 max / 乘数 0 或负 / 数量 0；下单 body（BUY 正 size、SELL 负
+  size、reduce_only、price 字符串、tif gtc）；`allow_trading=false` 下单被拒。全工作区
+  **155 通过、0 失败**（broker 36、core 11、data 5、decision 20、engine 12、
+  exchange 59、web 12）；`cargo fmt --all -- --check` 干净；`cargo build --offline -p set-cli`
+  通过；`terminal.html` 内联脚本 `node --check` 通过。
+- 本轮未做（留待后续）：Gate 双向持仓（positionSide）下单；Gate 市价单、止盈止损条件单；
+  OKX / HTX 合约适配；真实联网联调、分页与时间区间查询；成交历史回填当日已实现盈亏。
+- Gate 字段 / 口径不确定点（离线无法核对，需真实账户联网确认）：合约规格接口实际返回的
+  `quanto_multiplier`、`order_size_min/max` 字段名与单位（张数 vs 标的币）；`size` 精度
+  （整数张数与标的币数量的换算容差）；reduce-only 平仓时 Gate 是否另有 `close` /
+  `reduce_only` 字段组合要求；历史订单 `left` 与成交数量、`fill_price` 在不同订单类型下的
+  存在性。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

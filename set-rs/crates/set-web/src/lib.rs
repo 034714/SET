@@ -21,8 +21,8 @@ use serde_json::{json, Value};
 
 use set_exchange::{
     Balance, BinanceFutures, BinancePrivate, ExchangeError, ExchangeId, FuturesAccount,
-    FuturesOrder, FuturesTrade, FuturesTrading, GateFutures, GatePrivate, HuobiPrivate, MarketData,
-    MarketSource, PositionRisk, PrivateConfig, PrivateTrading, Symbol,
+    FuturesOrder, FuturesOrderReceipt, FuturesTrade, FuturesTrading, GateFutures, GatePrivate,
+    HuobiPrivate, MarketData, MarketSource, PositionRisk, PrivateConfig, PrivateTrading, Symbol,
 };
 
 use set_broker::{
@@ -1466,6 +1466,27 @@ impl FutClient {
             Self::Gate(c) => c.cancel_futures_order(symbol, order_id).await,
         }
     }
+
+    async fn place_limit_order(
+        &self,
+        symbol: &str,
+        side: &str,
+        qty: f64,
+        price: f64,
+        reduce_only: bool,
+        position_side: Option<&str>,
+    ) -> Result<FuturesOrderReceipt, ExchangeError> {
+        match self {
+            Self::Binance(c) => {
+                c.place_limit_order(symbol, side, qty, price, reduce_only, position_side)
+                    .await
+            }
+            Self::Gate(c) => {
+                c.place_limit_order(symbol, side, qty, price, reduce_only, position_side)
+                    .await
+            }
+        }
+    }
 }
 
 /// 凭据闸门：未配置 → 409。
@@ -1842,66 +1863,42 @@ async fn account_futures_order(
         .unwrap_or_else(|| "binance".to_string())
         .trim()
         .to_ascii_lowercase();
-    if ex != "binance" {
-        return Err(bad(format!(
-            "当前仅接入 Binance USD-M 永续合约；{ex} 合约暂不支持"
-        )));
-    }
-    let cred = { st.credentials.lock().unwrap().get(&ex) };
-    let Some(cred) = cred else {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "尚未配置该交易所的 API Key/Secret",
-                "configured": false,
-                "exchange": ex,
-            })),
-        ));
-    };
-    if !cred.allow_trading {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "未开启真实交易开关：请在凭据中勾选允许真实下单/撤单后再下单。",
-                "configured": true,
-                "exchange": ex,
-            })),
-        ));
-    }
+    let cred = require_cred(&st, &ex)?;
+    require_trading(&cred)?;
     let input = validate_futures_order_req(&req).map_err(bad)?;
+
+    // Gate 交易对归一化为下划线（BTCUSDT → BTC_USDT）；Binance 保持原样。
+    let pair = if ex == "gate" {
+        set_exchange::gate::gate_pair(&input.symbol)
+    } else {
+        input.symbol.clone()
+    };
 
     let order_notional = input.qty * input.price;
 
-    // 只读客户端读取真实持仓，计算当前持仓名义价值（各持仓 |数量| × 标记价 之和）。
-    let readonly_cfg = PrivateConfig {
-        api_key: cred.api_key.clone(),
-        secret: cred.api_secret.clone(),
-        base_url: set_exchange::futures::DEFAULT_BASE.to_string(),
-        recv_window_ms: 5000,
-        allow_trading: false,
-    };
-    let (positions, position_check_degraded) =
-        match BinanceFutures::new(readonly_cfg).positions().await {
-            Ok(p) => (p, false),
-            Err(e) => {
-                // 风控开启且配置了持仓限额时，读不到持仓就保守阻止下单；风控关闭持仓限额
-                // 时降级为持仓名义按 0 处理并打标记，避免静默放过持仓限额口径。
-                let rm = st.risk.lock().unwrap();
-                if rm.is_enabled() && rm.limits().max_position_notional > 0.0 {
-                    return Err((
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({
-                            "error": "无法读取真实持仓以校验持仓名义价值，已阻止下单；请稍后重试。",
-                            "position_check_degraded": true,
-                            "exchange": ex,
-                        })),
-                    ));
-                }
-                drop(rm);
-                let _ = e;
-                (Vec::new(), true)
+    // 只读客户端读取真实持仓（Binance / Gate 同一工厂分发）。
+    let readonly_client = FutClient::build(&ex, &cred, false)?;
+    let (positions, position_check_degraded) = match readonly_client.positions().await {
+        Ok(p) => (p, false),
+        Err(e) => {
+            // 风控开启且配置了持仓限额时，读不到持仓就保守阻止下单；风控关闭持仓限额
+            // 时降级为持仓名义按 0 处理并打标记，避免静默放过持仓限额口径。
+            let rm = st.risk.lock().unwrap();
+            if rm.is_enabled() && rm.limits().max_position_notional > 0.0 {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "error": "无法读取真实持仓以校验持仓名义价值，已阻止下单；请稍后重试。",
+                        "position_check_degraded": true,
+                        "exchange": ex,
+                    })),
+                ));
             }
-        };
+            drop(rm);
+            let _ = e;
+            (Vec::new(), true)
+        }
+    };
     let position_notional: f64 = positions
         .iter()
         .map(|p| p.position_amt.abs() * p.mark_price)
@@ -1944,29 +1941,49 @@ async fn account_futures_order(
         ));
     }
 
-    let cfg = PrivateConfig {
-        api_key: cred.api_key,
-        secret: cred.api_secret,
-        base_url: set_exchange::futures::DEFAULT_BASE.to_string(),
-        recv_window_ms: 5000,
-        allow_trading: true,
-    };
-    let receipt = BinanceFutures::new(cfg)
-        .place_futures_order(
-            &input.symbol,
+    let trade_client = FutClient::build(&ex, &cred, true)?;
+
+    // Gate：下单前取合约规格，回填乘数与实际提交张数，便于前端 / 日志核对。
+    let mut contract_multiplier: Option<f64> = None;
+    let mut contract_size: Option<i64> = None;
+    if ex == "gate" {
+        if let FutClient::Gate(c) = &trade_client {
+            let spec = c
+                .contract_spec(&pair)
+                .await
+                .map_err(|e| map_futures_err(e, &ex))?;
+            contract_multiplier = Some(spec.quanto_multiplier);
+            contract_size = Some(
+                set_exchange::gate_futures::gate_size_from_qty(
+                    input.qty,
+                    spec.quanto_multiplier,
+                    spec.order_size_min,
+                    spec.order_size_max,
+                )
+                .map_err(|msg| bad(msg))?,
+            );
+        }
+    }
+
+    let receipt = trade_client
+        .place_limit_order(
+            &pair,
             &input.side,
-            &input.position_side,
             input.qty,
             input.price,
             input.reduce_only,
+            Some(&input.position_side),
         )
         .await
         .map_err(|e| map_futures_err(e, &ex))?;
 
     ok(json!({
         "ok": true,
+        "exchange": ex,
         "receipt": receipt,
         "order_notional": order_notional,
+        "contract_multiplier": contract_multiplier,
+        "contract_size": contract_size,
         "risk": {
             "position_notional": position_notional,
             "realized_pnl_today": 0.0,

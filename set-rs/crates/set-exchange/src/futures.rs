@@ -338,6 +338,17 @@ pub trait FuturesTrading {
     /// 按订单号撤单。需开启交易开关。
     async fn cancel_futures_order(&self, symbol: &str, order_id: &str)
         -> Result<(), ExchangeError>;
+    /// 限价下单（统一入口）。`position_side` 仅 Binance 双向持仓使用；Gate 单向持仓忽略。
+    /// 需开启交易开关；风控与二次确认由 Web 层在调用前完成。
+    async fn place_limit_order(
+        &self,
+        symbol: &str,
+        side: &str,
+        qty: f64,
+        price: f64,
+        reduce_only: bool,
+        position_side: Option<&str>,
+    ) -> Result<FuturesOrderReceipt, ExchangeError>;
 }
 
 /// 币安 USD-M 永续合约私有客户端。
@@ -721,6 +732,20 @@ impl FuturesTrading for BinanceFutures {
         self.signed_request(reqwest::Method::DELETE, "/fapi/v1/order", params)
             .await?;
         Ok(())
+    }
+
+    async fn place_limit_order(
+        &self,
+        symbol: &str,
+        side: &str,
+        qty: f64,
+        price: f64,
+        reduce_only: bool,
+        position_side: Option<&str>,
+    ) -> Result<FuturesOrderReceipt, ExchangeError> {
+        let ps = position_side.unwrap_or("BOTH");
+        self.place_futures_order(symbol, side, ps, qty, price, reduce_only)
+            .await
     }
 }
 

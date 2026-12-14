@@ -25,6 +25,23 @@ pub fn gate_symbol(symbol: &Symbol) -> String {
     format!("{}_{}", symbol.base, symbol.quote)
 }
 
+/// 将 Binance 风格扁平交易对（`BTCUSDT`）归一化为 Gate 下划线交易对（`BTC_USDT`）；
+/// 已含下划线则原样返回。仅用于 USDT/USDC/USD 计价的永续合约。
+pub fn gate_pair(flat: &str) -> String {
+    let s = flat.trim();
+    if s.contains('_') {
+        return s.to_string();
+    }
+    for q in ["USDT", "USDC", "USD"] {
+        if let Some(base) = s.strip_suffix(q) {
+            if !base.is_empty() {
+                return format!("{base}_{q}");
+            }
+        }
+    }
+    s.to_string()
+}
+
 #[derive(Debug, Clone)]
 pub struct GateSpot {
     http: Client,

@@ -407,10 +407,11 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
           <div id="futOrderBox" style="border:1px solid var(--line);border-radius:10px;padding:10px;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
             <div><label>交易对</label><input id="foSymbol" value="BTCUSDT" autocomplete="off" /></div>
             <div><label>方向</label><select id="foSide"><option value="BUY">BUY（买入开多）</option><option value="SELL">SELL（卖出开空）</option></select></div>
-            <div><label>数量（合约张数/币量）</label><input id="foQty" type="number" min="0" step="any" placeholder="0.1" /></div>
+            <div><label>数量（标的币数量）</label><input id="foQty" type="number" min="0" step="any" placeholder="0.1" /></div>
             <div><label>限价（USDT）</label><input id="foPrice" type="number" min="0" step="any" placeholder="60000" /></div>
-            <div><label>持仓方向</label><select id="foPosSide"><option value="BOTH">BOTH（单向持仓）</option><option value="LONG">LONG（双向多）</option><option value="SHORT">SHORT（双向空）</option></select></div>
+            <div id="foPosSideRow"><label>持仓方向</label><select id="foPosSide"><option value="BOTH">BOTH（单向持仓）</option><option value="LONG">LONG（双向多）</option><option value="SHORT">SHORT（双向空）</option></select></div>
             <div><label>下单名义价值（USDT）</label><input id="foNotional" readonly /></div>
+            <div id="foGateHint" class="mini" style="grid-column:span 3;color:var(--txt);display:none">Gate 合约按整数张数成交：提交前会读取合约规格并校验最小 / 最大张数（每张 = quanto_multiplier 个标的币）；Gate 本轮为单向持仓，不支持选择持仓方向。</div>
             <div style="grid-column:span 3;display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap">
               <label style="margin:0;display:flex;align-items:center;gap:6px"><input type="checkbox" id="foReduce" style="width:auto" /> reduce-only 平仓单（仅单向持仓 BOTH 可用）</label>
               <label style="margin:0;display:flex;align-items:center;gap:6px;line-height:1.5"><input type="checkbox" id="foConfirm" style="width:auto" /> 我已知晓：本单使用真实资金，类型为限价 GTC；杠杆与保证金模式沿用交易所账户现有设置；勾选 reduce-only 为平仓单。</label>
@@ -1234,21 +1235,17 @@ function foNotional(){
 function refreshFutOrderForm(){
   const enabled=futuresTradingEnabled();
   const busy=S.futOrderBusy;
+  const gate=futEx()==='gate';
   const reduce=$('foReduce').checked;
-  const posSide=$('foPosSide').value;
+  const posSide=gate?'BOTH':$('foPosSide').value;
   const conflict=reduce&&posSide!=='BOTH';
   const qtyOk=(Number($('foQty').value)||0)>0;
   const priceOk=(Number($('foPrice').value)||0)>0;
   const confirmOk=$('foConfirm').checked;
 
-  // Gate 合约本轮不提供下单与账户设置，隐藏限价下单表单。
-  const gate=futEx()==='gate';
-  $('futOrderBox').style.display=gate?'none':'';
-  if(gate){
-    $('foDisabledNote').style.display='';
-    $('foDisabledNote').textContent='Gate 合约下单与账户设置下一轮接入；当前仅支持账户/持仓/挂单/历史查询与撤单。';
-    return;
-  }
+  // Gate 单向持仓：隐藏持仓方向下拉，展示张数换算提示；Binance 保持现有冲突提示。
+  $('foPosSideRow').style.display=gate?'none':'';
+  $('foGateHint').style.display=gate?'':'none';
 
   $('foNotional').value=fmtNum(foNotional(),2);
   $('foReduceWarn').style.display=conflict?'':'none';
@@ -1262,20 +1259,24 @@ function refreshFutOrderForm(){
   }
 
   const usable=enabled&&!busy&&!conflict;
-  ['foSymbol','foSide','foQty','foPrice','foPosSide','foReduce','foConfirm'].forEach(id=>{ $(id).disabled=!usable; });
+  const ids=gate
+    ? ['foSymbol','foSide','foQty','foPrice','foReduce','foConfirm']
+    : ['foSymbol','foSide','foQty','foPrice','foPosSide','foReduce','foConfirm'];
+  ids.forEach(id=>{ $(id).disabled=!usable; });
   $('foSubmit').disabled=!(usable&&confirmOk&&qtyOk&&priceOk);
   $('foSubmit').textContent=busy?'提交中…':'提交限价单';
 }
 async function submitFuturesOrder(){
   if(S.futOrderBusy) return;
   const ex=$('acctExchange').value;
+  const gate=ex==='gate';
   const body={
     exchange:ex,
     symbol:$('foSymbol').value.trim(),
     side:$('foSide').value,
     qty:Number($('foQty').value),
     price:Number($('foPrice').value),
-    position_side:$('foPosSide').value,
+    position_side:gate?'BOTH':$('foPosSide').value,
     reduce_only:$('foReduce').checked,
     confirm:$('foConfirm').checked,
   };
@@ -1284,9 +1285,16 @@ async function submitFuturesOrder(){
   $('foMsg').textContent='提交中…';
   try{
     const d=await api('/api/account/futures/order',{method:'POST',body:JSON.stringify(body)});
+    const r=d.receipt||{};
+    let detail=`订单号 ${r.order_id||'—'}；状态 ${r.status||'—'}`;
+    if(d.contract_size!=null){
+      detail+=`；${d.contract_size} 张（乘数 ${fmtNum(d.contract_multiplier,4)}）`;
+    }else if(r.qty!=null){
+      detail+=`；数量 ${fmtNum(r.qty,4)}`;
+    }
     const note=d.note?'；'+d.note:'';
     notify('限价单已提交', `${body.symbol} ${body.side} 名义 ${fmtNum(d.order_notional,2)} USDT${note}`, 'ok');
-    $('foMsg').textContent='';
+    $('foMsg').innerHTML=`<span style="color:var(--green)">${esc(detail)}</span>`;
     queryFutures();
   }catch(e){
     $('foMsg').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
