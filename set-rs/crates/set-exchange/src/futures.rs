@@ -281,21 +281,13 @@ impl BinanceFutures {
                 "position_side 仅支持 BOTH/LONG/SHORT".into(),
             ));
         }
-        // 双向持仓（对冲模式）下，reduce-only 平仓单方向必须与持仓方向相反。
-        if reduce_only {
-            match position_side.as_str() {
-                "LONG" if side != "SELL" => {
-                    return Err(ExchangeError::Invalid(
-                        "多头 reduce-only 平仓单方向必须为 SELL".into(),
-                    ));
-                }
-                "SHORT" if side != "BUY" => {
-                    return Err(ExchangeError::Invalid(
-                        "空头 reduce-only 平仓单方向必须为 BUY".into(),
-                    ));
-                }
-                _ => {}
-            }
+        // Binance 保守口径：双向持仓（LONG/SHORT）下 reduce-only 与 positionSide 同时
+        // 传入容易被交易所拒绝；本轮要求 reduce-only 仅用于单向持仓（BOTH），其余组合
+        // 直接拒绝、不发请求；双向平仓请使用对应方向的普通平仓单。
+        if reduce_only && position_side != "BOTH" {
+            return Err(ExchangeError::Invalid(
+                "双向持仓（LONG/SHORT）下不允许同时设置 reduce-only；请使用对应方向的普通平仓单，或将持仓方向设为 BOTH（单向持仓）。".into(),
+            ));
         }
         Ok(())
     }
@@ -597,9 +589,11 @@ mod tests {
     #[test]
     fn order_validation_accepts_valid_params() {
         assert!(BinanceFutures::validate_order("BUY", "LONG", 0.1, 60000.0, false).is_ok());
-        assert!(BinanceFutures::validate_order("SELL", "LONG", 0.1, 60000.0, true).is_ok());
-        assert!(BinanceFutures::validate_order("BUY", "SHORT", 0.1, 3000.0, true).is_ok());
+        assert!(BinanceFutures::validate_order("SELL", "LONG", 0.1, 60000.0, false).is_ok());
+        assert!(BinanceFutures::validate_order("BUY", "SHORT", 0.1, 3000.0, false).is_ok());
         assert!(BinanceFutures::validate_order("SELL", "BOTH", 1.0, 3000.0, false).is_ok());
+        // 单向持仓（BOTH）下 reduce-only 允许。
+        assert!(BinanceFutures::validate_order("SELL", "BOTH", 0.1, 60000.0, true).is_ok());
     }
 
     #[test]
@@ -624,14 +618,17 @@ mod tests {
             BinanceFutures::validate_order("BUY", "CROSS", 0.1, 60000.0, false),
             Err(ExchangeError::Invalid(_))
         ));
-        // 多头 reduce-only 必须 SELL
+        // 双向持仓 + reduce-only 冲突（无论方向是否相反，本轮一律拒绝）。
         assert!(matches!(
-            BinanceFutures::validate_order("BUY", "LONG", 0.1, 60000.0, true),
+            BinanceFutures::validate_order("SELL", "LONG", 0.1, 60000.0, true),
             Err(ExchangeError::Invalid(_))
         ));
-        // 空头 reduce-only 必须 BUY
         assert!(matches!(
-            BinanceFutures::validate_order("SELL", "SHORT", 0.1, 3000.0, true),
+            BinanceFutures::validate_order("BUY", "SHORT", 0.1, 3000.0, true),
+            Err(ExchangeError::Invalid(_))
+        ));
+        assert!(matches!(
+            BinanceFutures::validate_order("BUY", "LONG", 0.1, 60000.0, true),
             Err(ExchangeError::Invalid(_))
         ));
     }

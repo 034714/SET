@@ -25,7 +25,7 @@ use set_exchange::{
 };
 
 use set_broker::{
-    AmendError, CloseError, ExecutionCosts, LiveConfirm, OrderKind, RiskError, RiskLimits,
+    Account, AmendError, CloseError, ExecutionCosts, LiveConfirm, OrderKind, RiskError, RiskLimits,
     RiskManager, RulePolicy, Side, TradeJournal, TradeRecord, TradingMode,
 };
 use set_data::{BarSource, CsvBarSource};
@@ -1388,6 +1388,7 @@ async fn account_futures(State(st): State<AppState>, Query(q): Query<FuturesQ>) 
             })),
         ));
     };
+    let trading_enabled = cred.allow_trading;
     // 只读查询：合约账户/持仓/挂单接口不携带交易能力。
     let cfg = PrivateConfig {
         api_key: cred.api_key,
@@ -1412,6 +1413,7 @@ async fn account_futures(State(st): State<AppState>, Query(q): Query<FuturesQ>) 
     ok(json!({
         "exchange": ex,
         "read_only": true,
+        "trading_enabled": trading_enabled,
         "account": account,
         "positions": positions,
         "open_orders": open_orders,
@@ -1469,6 +1471,232 @@ async fn account_futures_cancel(
     ok(json!({ "ok": true }))
 }
 
+#[derive(Deserialize, Default)]
+struct FuturesOrderReq {
+    exchange: Option<String>,
+    symbol: String,
+    side: String,
+    qty: f64,
+    price: f64,
+    position_side: Option<String>,
+    reduce_only: Option<bool>,
+    /// 前端二次确认勾选；必须为 true 才允许真实下单。
+    confirm: Option<bool>,
+    /// 客户端幂等键（本轮预留：尚未发给交易所，见 PROGRESS 未做项）。
+    #[allow(dead_code)]
+    client_order_id: Option<String>,
+}
+
+/// 校验通过后的归一化限价合约单参数。
+struct FuturesOrderInput {
+    symbol: String,
+    side: String,
+    position_side: String,
+    qty: f64,
+    price: f64,
+    reduce_only: bool,
+}
+
+/// 合约限价下单请求的纯函数校验（便于离线单测覆盖各分支）。
+///
+/// 返回中文错误信息；HTTP 层统一映射为 400。杠杆、保证金模式不在此校验，
+/// 沿用交易所账户现有设置。
+fn validate_futures_order_req(req: &FuturesOrderReq) -> Result<FuturesOrderInput, String> {
+    if !req.confirm.unwrap_or(false) {
+        return Err("需要二次确认：请勾选确认框后再提交真实订单。".into());
+    }
+    let symbol = req.symbol.trim().to_string();
+    if symbol.is_empty() {
+        return Err("交易对不能为空".into());
+    }
+    if !(req.qty > 0.0) {
+        return Err("数量必须为正数".into());
+    }
+    if !(req.price > 0.0) {
+        return Err("限价价格必须为正数".into());
+    }
+    let side = req.side.trim().to_uppercase();
+    if side != "BUY" && side != "SELL" {
+        return Err("side 仅支持 BUY/SELL".into());
+    }
+    let position_side = req
+        .position_side
+        .clone()
+        .unwrap_or_default()
+        .trim()
+        .to_uppercase();
+    let position_side = if position_side.is_empty() {
+        "BOTH".to_string()
+    } else {
+        position_side
+    };
+    if position_side != "BOTH" && position_side != "LONG" && position_side != "SHORT" {
+        return Err("position_side 仅支持 BOTH/LONG/SHORT".into());
+    }
+    let reduce_only = req.reduce_only.unwrap_or(false);
+    // 保守口径：双向持仓（LONG/SHORT）下 reduce-only 与 positionSide 同时传入
+    // 容易被交易所拒绝；仅单向持仓（BOTH）允许 reduce-only。
+    if reduce_only && position_side != "BOTH" {
+        return Err(
+            "双向持仓（LONG/SHORT）下不允许同时设置 reduce-only；请使用对应方向的普通平仓单，或将持仓方向设为 BOTH（单向持仓）。".into(),
+        );
+    }
+    Ok(FuturesOrderInput {
+        symbol,
+        side,
+        position_side,
+        qty: req.qty,
+        price: req.price,
+        reduce_only,
+    })
+}
+
+/// 合约限价下单（写操作）：凭据交易开关 + 二次确认 + 风控通过后才提交。
+/// 仅限价 GTC；不调用杠杆/保证金模式接口；真实订单不写入本地模拟交易日志。
+async fn account_futures_order(
+    State(st): State<AppState>,
+    Json(req): Json<FuturesOrderReq>,
+) -> ApiResult {
+    let ex = req
+        .exchange
+        .clone()
+        .unwrap_or_else(|| "binance".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    if ex != "binance" {
+        return Err(bad(format!(
+            "当前仅接入 Binance USD-M 永续合约；{ex} 合约暂不支持"
+        )));
+    }
+    let cred = { st.credentials.lock().unwrap().get(&ex) };
+    let Some(cred) = cred else {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "尚未配置该交易所的 API Key/Secret",
+                "configured": false,
+                "exchange": ex,
+            })),
+        ));
+    };
+    if !cred.allow_trading {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "未开启真实交易开关：请在凭据中勾选允许真实下单/撤单后再下单。",
+                "configured": true,
+                "exchange": ex,
+            })),
+        ));
+    }
+    let input = validate_futures_order_req(&req).map_err(bad)?;
+
+    let order_notional = input.qty * input.price;
+
+    // 只读客户端读取真实持仓，计算当前持仓名义价值（各持仓 |数量| × 标记价 之和）。
+    let readonly_cfg = PrivateConfig {
+        api_key: cred.api_key.clone(),
+        secret: cred.api_secret.clone(),
+        base_url: set_exchange::futures::DEFAULT_BASE.to_string(),
+        recv_window_ms: 5000,
+        allow_trading: false,
+    };
+    let (positions, position_check_degraded) =
+        match BinanceFutures::new(readonly_cfg).positions().await {
+            Ok(p) => (p, false),
+            Err(e) => {
+                // 风控开启且配置了持仓限额时，读不到持仓就保守阻止下单；风控关闭持仓限额
+                // 时降级为持仓名义按 0 处理并打标记，避免静默放过持仓限额口径。
+                let rm = st.risk.lock().unwrap();
+                if rm.is_enabled() && rm.limits().max_position_notional > 0.0 {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({
+                            "error": "无法读取真实持仓以校验持仓名义价值，已阻止下单；请稍后重试。",
+                            "position_check_degraded": true,
+                            "exchange": ex,
+                        })),
+                    ));
+                }
+                drop(rm);
+                let _ = e;
+                (Vec::new(), true)
+            }
+        };
+    let position_notional: f64 = positions
+        .iter()
+        .map(|p| p.position_amt.abs() * p.mark_price)
+        .sum();
+
+    // 当日已实现盈亏本轮无成交历史接口，先填 0（见 PROGRESS 限制说明）。
+    let account = Account {
+        cash: 0.0,
+        equity: 0.0,
+        realized_pnl_today: 0.0,
+        position_notional,
+    };
+    if let Err(e) = st.risk.lock().unwrap().approve(order_notional, &account) {
+        let (code, msg) = match e {
+            RiskError::KillSwitchActive => (
+                StatusCode::FORBIDDEN,
+                "一键熔断已开启，禁止新开仓；请在风控设置中解除。",
+            ),
+            RiskError::OrderNotionalTooLarge => {
+                (StatusCode::FORBIDDEN, "单笔名义价值超过风控上限。")
+            }
+            RiskError::PositionNotionalTooLarge => {
+                (StatusCode::FORBIDDEN, "累计持仓名义价值超过风控上限。")
+            }
+            RiskError::DailyLossExceeded => (
+                StatusCode::FORBIDDEN,
+                "当日已实现亏损达到上限，禁止新开仓。",
+            ),
+        };
+        return Err((
+            code,
+            Json(json!({
+                "ok": false,
+                "risk_blocked": true,
+                "error": msg,
+                "risk_error": format!("{e:?}"),
+                "order_notional": order_notional,
+                "position_notional": position_notional,
+            })),
+        ));
+    }
+
+    let cfg = PrivateConfig {
+        api_key: cred.api_key,
+        secret: cred.api_secret,
+        base_url: set_exchange::futures::DEFAULT_BASE.to_string(),
+        recv_window_ms: 5000,
+        allow_trading: true,
+    };
+    let receipt = BinanceFutures::new(cfg)
+        .place_futures_order(
+            &input.symbol,
+            &input.side,
+            &input.position_side,
+            input.qty,
+            input.price,
+            input.reduce_only,
+        )
+        .await
+        .map_err(|e| map_futures_err(e, &ex))?;
+
+    ok(json!({
+        "ok": true,
+        "receipt": receipt,
+        "order_notional": order_notional,
+        "risk": {
+            "position_notional": position_notional,
+            "realized_pnl_today": 0.0,
+            "position_check_degraded": position_check_degraded,
+        },
+        "note": "真实订单未计入本地模拟交易日志；杠杆与保证金模式以交易所账户设置为准。"
+    }))
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
@@ -1510,6 +1738,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/account/balances", get(account_balances))
         .route("/api/account/futures", get(account_futures))
         .route("/api/account/futures/cancel", post(account_futures_cancel))
+        .route("/api/account/futures/order", post(account_futures_order))
         .with_state(state)
 }
 
@@ -1626,5 +1855,97 @@ mod ai_persist_tests {
         assert_eq!(st2.ai_history.lock().unwrap().len(), 0);
         assert!(!dir.join("ai_decisions.jsonl").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod futures_order_req_tests {
+    use super::*;
+
+    fn base() -> FuturesOrderReq {
+        FuturesOrderReq {
+            exchange: Some("binance".into()),
+            symbol: "BTCUSDT".into(),
+            side: "BUY".into(),
+            qty: 0.1,
+            price: 60000.0,
+            position_side: None,
+            reduce_only: None,
+            confirm: Some(true),
+            client_order_id: None,
+        }
+    }
+
+    #[test]
+    fn accepts_valid_default_both_order() {
+        let out = validate_futures_order_req(&base()).unwrap();
+        assert_eq!(out.symbol, "BTCUSDT");
+        assert_eq!(out.side, "BUY");
+        assert_eq!(out.position_side, "BOTH");
+        assert!(!out.reduce_only);
+        assert_eq!(out.qty, 0.1);
+        assert_eq!(out.price, 60000.0);
+    }
+
+    #[test]
+    fn rejects_missing_confirm() {
+        let mut req = base();
+        req.confirm = None;
+        assert!(validate_futures_order_req(&req).is_err());
+        req.confirm = Some(false);
+        assert!(validate_futures_order_req(&req).is_err());
+    }
+
+    #[test]
+    fn rejects_nonpositive_qty() {
+        let mut req = base();
+        req.qty = 0.0;
+        assert!(validate_futures_order_req(&req).is_err());
+        req.qty = -1.0;
+        assert!(validate_futures_order_req(&req).is_err());
+    }
+
+    #[test]
+    fn rejects_nonpositive_price() {
+        let mut req = base();
+        req.price = 0.0;
+        assert!(validate_futures_order_req(&req).is_err());
+        req.price = -5.0;
+        assert!(validate_futures_order_req(&req).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_side() {
+        let mut req = base();
+        req.side = "LONG".into();
+        assert!(validate_futures_order_req(&req).is_err());
+        req.side = "buy".into();
+        let out = validate_futures_order_req(&req).unwrap();
+        assert_eq!(out.side, "BUY");
+    }
+
+    #[test]
+    fn rejects_bad_position_side() {
+        let mut req = base();
+        req.position_side = Some("CROSS".into());
+        assert!(validate_futures_order_req(&req).is_err());
+        req.position_side = Some("long".into());
+        let out = validate_futures_order_req(&req).unwrap();
+        assert_eq!(out.position_side, "LONG");
+    }
+
+    #[test]
+    fn rejects_hedge_position_side_with_reduce_only() {
+        for ps in ["LONG", "SHORT"] {
+            let mut req = base();
+            req.position_side = Some(ps.into());
+            req.reduce_only = Some(true);
+            assert!(validate_futures_order_req(&req).is_err());
+        }
+        // 单向持仓 BOTH 允许 reduce-only。
+        let mut req = base();
+        req.position_side = Some("BOTH".into());
+        req.reduce_only = Some(true);
+        assert!(validate_futures_order_req(&req).is_ok());
     }
 }

@@ -536,6 +536,58 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   reduce-only 平仓口径、下单类型（限价/止盈止损）与价格/数量精度及最小名义价值、二次确认
   文案与订单预览、风控限额（单笔/持仓/日亏）接入、API Key 权限范围与只读/交易权限核对。
 
+### 合约限价下单（默认关闭 + 风控 + 二次确认）（2026-12-14，分支 feat/rust-full-rewrite）
+
+- 本轮在只读/撤单切片之上开放 **Binance USD-M 永续合约限价单（LIMIT/GTC）**；现货接口、
+  模拟盘交易日志、实时引擎与已有撤单逻辑保持不变。真实合约单**不写入**本地 `TradeJournal`，
+  响应仅返回交易所回执并注明「真实订单未计入本地模拟交易日志」。
+- 保守默认与边界：
+  - 仅限价 `LIMIT` + `timeInForce=GTC`；`positionSide` 缺省 `BOTH`（单向持仓），前端可选
+    `LONG/SHORT`（双向），但后端/前端均**不调用** `leverage` / `marginType` / 持仓模式切换
+    接口；杠杆与保证金模式沿用交易所账户现有设置，前端表单明确提示。
+  - reduce-only：仅单向持仓 `BOTH` 允许；`position_side` 为 `LONG/SHORT` 且 `reduce_only=true`
+    时后端纯校验直接拒绝（中文说明，不发请求）；双向平仓请使用对应方向的普通平仓单。
+  - 下单四道闸门：①凭据存在；②凭据 `allow_trading=true`（否则 409「未开启真实交易开关」）；
+    ③请求体 `confirm=true`（否则 400，要求二次确认）；④风控 `approve` 通过。
+- 后端 `set-web/src/lib.rs`：
+  - 新增 `FuturesOrderReq { exchange, symbol, side, qty, price, position_side, reduce_only,
+    confirm, client_order_id(预留) }`；纯函数 `validate_futures_order_req` 归一化并校验
+    （交易对非空、数量/价格为正、side ∈ BUY/SELL、position_side ∈ BOTH/LONG/SHORT、
+    reduce-only 与持仓方向冲突拒绝、confirm 必须为 true），便于离线单测。
+  - 新增 handler `account_futures_order`，路由 `POST /api/account/futures/order`。流程：
+    exchange 默认 binance（gate/huobi 返回中文不支持）→ 凭据与交易开关 → 纯校验 →
+    `order_notional = qty*price` → 只读 `BinanceFutures::positions()` 取真实持仓，
+    `position_notional = Σ|position_amt|*mark_price`；`Account.realized_pnl_today` 本轮无成交
+    历史接口，填 0 → `risk.approve(order_notional, &account)`；风控错误文案与 HTTP 状态与
+    现货 `manual_order` 完全一致（KillSwitchActive / OrderNotionalTooLarge /
+    PositionNotionalTooLarge / DailyLossExceeded → 403）。
+  - 持仓读取失败降级规则：风控开启且配置了持仓限额（`max_position_notional > 0`）时，读不到
+    持仓**保守阻止下单**（502「无法读取真实持仓以校验持仓名义价值，已阻止下单；请稍后重试」）；
+    风控关闭持仓限额时降级为 `position_notional=0`，响应带 `risk.position_check_degraded=true`
+    与中文警告，仍执行单笔名义与熔断校验。
+  - 风控通过后以 `allow_trading=true` 配置调 `place_futures_order`；成功返回
+    `{ok, receipt, order_notional, risk:{position_notional, realized_pnl_today:0,
+    position_check_degraded}, note}`；交易所错误映射沿用 Auth 401 / 限流 429 / 其余 502，
+    错误信息不含 key/secret。
+  - `GET /api/account/futures` 响应新增 `trading_enabled: bool`（来自凭据 `allow_trading`），
+    供前端禁用下单/撤单控件。
+- 前端 `terminal.html` 合约面板新增「合约下单（限价 GTC）」区块：交易对（默认 BTCUSDT）、
+  BUY/SELL、数量、限价、持仓方向下拉（BOTH/LONG/SHORT）、reduce-only 勾选；实时显示名义价值
+  `qty*price`（USDT）；必须勾选的确认框（真实资金、限价 GTC、杠杆/保证金沿用账户设置、
+  reduce-only 含义），未勾选或输入不合法时提交按钮禁用；`trading_enabled=false` 时整表禁用并
+  提示去凭据区开启交易开关；提交中按钮 loading/禁用防重复点击；成功 toast 后刷新持仓与挂单；
+  失败显示后端中文错误（含风控拦截原因）。保持深色终端风格与正负盈亏着色，不影响现货模式。
+- 测试（离线、无真实网络）：新增 Web 纯校验单测 7 个（合法 BOTH 单、缺 confirm、数量非正、
+  价格非正、side 非法/小写归一、position_side 非法/小写归一、双向 + reduce-only 拒绝 3 例与
+  BOTH + reduce-only 通过）；`set-exchange` 校验用例按新口径调整（BOTH + reduceOnly 通过；
+  LONG/SHORT + reduceOnly 拒绝）。全工作区 **136 通过、0 失败**；`cargo fmt --all -- --check`
+  干净；`cargo build --offline -p set-cli` 通过；`terminal.html` 内联脚本 `node --check` 通过。
+- 本轮未做（留待后续 / 需用户确认）：市价单、止盈止损条件单；成交历史接口与当日已实现盈亏
+  真实回填；杠杆倍数、逐仓/全仓保证金模式、单向/双向持仓模式的切换；`newClientOrderId` 幂等
+  （请求字段已预留，尚未发给交易所，未做长度/字符合法性校验）；订单价格/数量精度与最小名义
+  价值校验；二次确认前的订单预览与持仓反向 side 自动建议；风控限额数值与 API Key 交易权限范围
+  的上线前核对。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

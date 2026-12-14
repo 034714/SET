@@ -375,6 +375,25 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
             <thead><tr><th>交易对</th><th>方向</th><th>持仓方向</th><th>类型</th><th>价格</th><th>数量</th><th>已成交</th><th>状态</th><th>操作</th></tr></thead>
             <tbody id="futOrdBody"></tbody>
           </table></div>
+          <div style="margin:10px 0 4px;font-size:12px;font-weight:600">合约下单（限价 GTC）</div>
+          <div id="futOrderBox" style="border:1px solid var(--line);border-radius:10px;padding:10px;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+            <div><label>交易对</label><input id="foSymbol" value="BTCUSDT" autocomplete="off" /></div>
+            <div><label>方向</label><select id="foSide"><option value="BUY">BUY（买入开多）</option><option value="SELL">SELL（卖出开空）</option></select></div>
+            <div><label>数量（合约张数/币量）</label><input id="foQty" type="number" min="0" step="any" placeholder="0.1" /></div>
+            <div><label>限价（USDT）</label><input id="foPrice" type="number" min="0" step="any" placeholder="60000" /></div>
+            <div><label>持仓方向</label><select id="foPosSide"><option value="BOTH">BOTH（单向持仓）</option><option value="LONG">LONG（双向多）</option><option value="SHORT">SHORT（双向空）</option></select></div>
+            <div><label>下单名义价值（USDT）</label><input id="foNotional" readonly /></div>
+            <div style="grid-column:span 3;display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap">
+              <label style="margin:0;display:flex;align-items:center;gap:6px"><input type="checkbox" id="foReduce" style="width:auto" /> reduce-only 平仓单（仅单向持仓 BOTH 可用）</label>
+              <label style="margin:0;display:flex;align-items:center;gap:6px;line-height:1.5"><input type="checkbox" id="foConfirm" style="width:auto" /> 我已知晓：本单使用真实资金，类型为限价 GTC；杠杆与保证金模式沿用交易所账户现有设置；勾选 reduce-only 为平仓单。</label>
+            </div>
+            <div style="grid-column:span 3;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <button class="primary" id="foSubmit">提交限价单</button>
+              <span id="foMsg" class="mini"></span>
+            </div>
+            <div id="foDisabledNote" class="mini" style="grid-column:span 3;color:var(--red);display:none"></div>
+            <div id="foReduceWarn" class="mini" style="grid-column:span 3;color:var(--red);display:none">双向持仓（LONG/SHORT）下不允许同时设置 reduce-only；请改用 BOTH（单向持仓）或对应方向的普通平仓单。</div>
+          </div>
           <div class="mini" style="margin-top:8px" id="futHint">合约账户、持仓与挂单为只读查询；撤单需在凭据中开启真实交易开关并二次确认。</div>
         </div>
       </div>
@@ -443,8 +462,8 @@ const S={
   submitting:false, pendingCid:null,
   // 当前选中、正在拖拽改止损/止盈的未平仓订单；null 表示表单是"新单草稿"。
   activeOrderId:null,
-  // 账户面板：spot 现货 / futures 合约；合约缓存最近一次只读查询结果。
-  acctMode:'spot', futures:null,
+  // 账户面板：spot 现货 / futures 合约；合约缓存最近一次只读查询结果；下单防重复提交标志。
+  acctMode:'spot', futures:null, futOrderBusy:false,
 };
 const IV_SEC={'1m':60,'5m':300,'15m':900,'30m':1800,'1h':3600,'4h':14400,'1d':86400};
 const WATCH=['BTC/USDT','ETH/USDT','SOL/USDT','BNB/USDT','XRP/USDT','DOGE/USDT','ADA/USDT','LINK/USDT','LTC/USDT','TRX/USDT'];
@@ -1040,6 +1059,7 @@ function renderFutures(d){
       </td>
     </tr>`).join('')
     : '<tr><td colspan="9" class="empty">当前无挂单。</td></tr>';
+  refreshFutOrderForm();
 }
 async function queryFutures(){
   const ex=$('acctExchange').value;
@@ -1064,6 +1084,78 @@ async function cancelFuturesOrder(symbol, orderId){
     queryFutures();
   }catch(e){ notify('撤单失败', e.message, 'err'); }
 }
+
+/* ---------- 合约限价下单（LIMIT/GTC；风控 + 二次确认；不修改杠杆/保证金模式） ---------- */
+function futuresTradingEnabled(){
+  if(S.futures && S.futures.trading_enabled!==undefined) return !!S.futures.trading_enabled;
+  return credAllowsTrading();
+}
+function foNotional(){
+  const q=Number($('foQty').value)||0, p=Number($('foPrice').value)||0;
+  return q>0&&p>0?q*p:0;
+}
+function refreshFutOrderForm(){
+  const enabled=futuresTradingEnabled();
+  const busy=S.futOrderBusy;
+  const reduce=$('foReduce').checked;
+  const posSide=$('foPosSide').value;
+  const conflict=reduce&&posSide!=='BOTH';
+  const qtyOk=(Number($('foQty').value)||0)>0;
+  const priceOk=(Number($('foPrice').value)||0)>0;
+  const confirmOk=$('foConfirm').checked;
+
+  $('foNotional').value=fmtNum(foNotional(),2);
+  $('foReduceWarn').style.display=conflict?'':'none';
+
+  const note=$('foDisabledNote');
+  if(!enabled){
+    note.style.display='';
+    note.textContent='当前未开启真实交易：请在凭据区勾选允许真实下单/撤单后再使用下单表单。';
+  }else{
+    note.style.display='none';
+  }
+
+  const usable=enabled&&!busy&&!conflict;
+  ['foSymbol','foSide','foQty','foPrice','foPosSide','foReduce','foConfirm'].forEach(id=>{ $(id).disabled=!usable; });
+  $('foSubmit').disabled=!(usable&&confirmOk&&qtyOk&&priceOk);
+  $('foSubmit').textContent=busy?'提交中…':'提交限价单';
+}
+async function submitFuturesOrder(){
+  if(S.futOrderBusy) return;
+  const ex=$('acctExchange').value;
+  const body={
+    exchange:ex,
+    symbol:$('foSymbol').value.trim(),
+    side:$('foSide').value,
+    qty:Number($('foQty').value),
+    price:Number($('foPrice').value),
+    position_side:$('foPosSide').value,
+    reduce_only:$('foReduce').checked,
+    confirm:$('foConfirm').checked,
+  };
+  S.futOrderBusy=true;
+  refreshFutOrderForm();
+  $('foMsg').textContent='提交中…';
+  try{
+    const d=await api('/api/account/futures/order',{method:'POST',body:JSON.stringify(body)});
+    const note=d.note?'；'+d.note:'';
+    notify('限价单已提交', `${body.symbol} ${body.side} 名义 ${fmtNum(d.order_notional,2)} USDT${note}`, 'ok');
+    $('foMsg').textContent='';
+    queryFutures();
+  }catch(e){
+    $('foMsg').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
+    notify('下单失败', e.message, 'err');
+  }finally{
+    S.futOrderBusy=false;
+    refreshFutOrderForm();
+  }
+}
+['foQty','foPrice','foSide','foPosSide','foReduce','foConfirm'].forEach(id=>{
+  $(id).addEventListener('input',refreshFutOrderForm);
+  $(id).addEventListener('change',refreshFutOrderForm);
+});
+$('foSubmit').addEventListener('click',submitFuturesOrder);
+
 $('modeSpotBtn').addEventListener('click',()=>setAcctMode('spot'));
 $('modeFuturesBtn').addEventListener('click',()=>setAcctMode('futures'));
 $('futQueryBtn').addEventListener('click',queryFutures);
