@@ -8,7 +8,12 @@
 
 - **Rust 工具链**：通过 [rustup.rs](https://rustup.rs) 安装（`winget install Rustlang.Rustup`）。工作区离线测试依赖本机 Cargo registry 缓存；首次需联网拉取依赖，之后可 `--offline` 重复构建。仓库不随附第三方 crate 源码。
 - **Node（仅检查 / 测试，非构建链）**：CI 用 Node 对 `crates/set-web/static/*.js` 与 HTML 内联脚本做 `node --check`，并运行 `node --test crates/set-web/tests/*.test.js`；桌面壳与 Web 服务二进制运行时**不调用 Node**，也没有 `npm install` / 前端打包步骤。
-- **WebView2 运行时**：Tauri 桌面壳使用系统 WebView2；Windows 10 / 11 一般预装。若窗口无法加载页面，需安装 WebView2 Evergreen Runtime（具体版本与企业分发策略需真机确认）。
+- **WebView2 运行时**：Tauri 桌面壳的界面由系统 WebView2（Chromium 内核）渲染，**它不是 Rust 编译产物的一部分**；Windows 10/11 一般预装 Evergreen Runtime。当前 `tauri.conf.json` 显式配置 `bundle.windows.webviewInstallMode = { type: "downloadBootstrapper", silent: true }`（即 Tauri 2 默认值）：安装时若检测不到 WebView2，会联网下载并静默运行微软引导程序，安装包体积小，但**安装过程需要联网**，Windows 7 支持不佳。可选模式（改 `webviewInstallMode.type`，需在 Windows 真机验证）：
+  - `embedBootstrapper`：内嵌引导程序（约 +1.8 MB），仍需联网下载运行时，对 Win7 更友好；
+  - `offlineInstaller`：内嵌完整离线安装器（约 +127 MB），安装无需联网；
+  - `fixedRuntime`：内嵌固定版本运行时（约 +180 MB），需提供解压后的运行时目录 `path`；
+  - `skip`：安装包不处理 WebView2，由用户/企业镜像自行预装。
+  企业环境可通过组策略/统一镜像预装 WebView2；若窗口白屏或提示缺少运行时，先安装 [WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。具体版本与企业分发策略需真机确认。
 - 前端静态资源（`static/`，含 `terminal.html`、`cond_orders_ui.js`、`trade_feedback_ui.js` 与 vendored 图表库）通过 `rust-embed` 编译进二进制，无需单独拷贝。
 
 ## 1. 命令行单 exe（set-cli）
@@ -58,11 +63,18 @@ cargo tauri build
 
 产物通常在：
 
-- `target\release\bundle\nsis\SET_*_x64-setup.exe`
-- `target\release\bundle\msi\SET_*_x64_en-US.msi`
+- `target\release\bundle\nsis\SET_*_x64-setup.exe`（NSIS 安装包；当前配置 `installMode: "currentUser"`，按当前用户安装，通常无需管理员权限）
+- `target\release\bundle\msi\SET_*_x64_en-US.msi`（MSI 安装包；默认按机器/系统策略安装，企业批量部署更常用）
+
+> 安装包内**不含** WebView2 运行时本体（除非选择 `offlineInstaller`/`fixedRuntime`）；首次安装若缺运行时，按上面的 `downloadBootstrapper` 策略联网引导安装。
 
 桌面壳在后台运行 axum 服务，关闭窗口最小化到托盘（见 `BACKGROUND_TRAY.md`）。
-GitHub Actions（`.github/workflows/`）已在 Windows runner 上执行 Tauri 构建并上传产物。
+
+GitHub Actions（`.github/workflows/`）：
+
+- `tauri.yml`：仅当 `set-desktop/`、`set-web/` 或该 workflow 本身变更，且 push 到 `main`/`feat/**`/`feature/**` 时，在 `windows-latest` 执行 `cargo check --features desktop` → `cargo tauri build`，上传 artifact **`SET-tauri-windows`**（NSIS `.exe` + MSI；`if-no-files-found: warn`，即没产出时只告警不失败）。
+- `ci.yml`：ubuntu+windows 跑测试/格式/前端检查；其 `build-windows` 任务只构建 **set-cli**（`cargo build --release --workspace`），上传 artifact **`SET-windows-x86_64`**（`SET.exe` + README + `.env.example`），**不是** Tauri 安装包。
+- `release.yml`：仅在推送 `v*` tag 时构建 set-cli 并发布 GitHub Release；普通 push 不会发布。
 
 > 本阶段在 Linux 云环境无法产出/验证 Windows exe；上述命令需在 Windows 或
 > 配置好的交叉编译环境执行。CI 成功可作为编译与打包链路的参考，但不能替代

@@ -1238,6 +1238,12 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - 测试（离线）：Rust 工作区 **259 通过、0 失败**（本轮未改动 Rust）；前端 `node --test` **19 pass / 0 fail**（基线 13 + 本轮 6）；`node --check` 全部 `static/*.js` 通过；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace --all-targets` 计数 **80**，与基线持平，新增前端代码不参与 Rust lint。
 
 
+### clippy 第一批安全清理 + WebView2 打包核对（2026-12-15，分支 feat/rust-full-rewrite）
+
+- clippy：仅清理无行为变化项（`unused_mut`、`clone_on_copy`、`redundant_closure`、未用导入/冗余转换、可折叠 if、`io::Error::other`、`is_multiple_of`、未用生命周期、文档缩进、`sort_by_key`（降序用 `Reverse` 保序）、`div_ceil`（非负 usize）、可派生 `Default`）。`cargo clippy --workspace --all-targets` 计数 **80 → 51**，无新增；negated comparison、参数过多、async-in-trait、from_str 命名、Default 字段赋值等需设计判断的项留待后续分批。
+- WebView2 / Windows 打包：`tauri.conf.json` 显式设置 `bundle.windows.webviewInstallMode = { type: "downloadBootstrapper", silent: true }`（Tauri 2 默认值，安装时联网引导 WebView2）；`PACKAGING_WINDOWS.md` 补全 `embedBootstrapper`/`offlineInstaller`/`fixedRuntime`/`skip` 的体积、联网与 Win7 差异，NSIS `currentUser` 与 MSI 区别，以及 `tauri.yml`（artifact `SET-tauri-windows`，路径过滤、`if-no-files-found: warn`）与 `ci.yml`（set-cli artifact `SET-windows-x86_64`）的分工。
+- 验证（离线）：Rust **259 通过 / 0 失败**；前端 `node --test` **19 pass / 0 fail**；`cargo fmt --check` 干净；`cargo check --features desktop -p set-desktop` 通过（tauri-build 成功解析配置）。Windows 真机安装、WebView2 引导与托盘行为仍需在 Windows runner/真机确认。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。
