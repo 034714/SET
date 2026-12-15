@@ -1,0 +1,67 @@
+name: Bug 报告
+description: 提交 Rust 版本运行或界面问题（不含 API 密钥）
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请勿在 Issue 中粘贴 API Key、密钥、`.env` 或含账户信息的运行日志；必要时用掩码替代。
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / 分支 / Commit
+      description: 例如 `feat/rust-full-rewrite @ 6de4b14`
+      placeholder: 分支名与最近 commit 哈希
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: 操作系统
+      placeholder: 例如 Windows 11 / Ubuntu 22.04 / macOS
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及模块
+      options:
+        - Web 控制台（set-web）
+        - CLI（set-cli）
+        - 桌面壳（set-desktop / Tauri）
+        - 交易所适配（set-exchange）
+        - 模拟券商 / 风控（set-broker）
+        - 回测引擎（set-engine / set-data）
+        - 前端纯函数（static JS）
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+      placeholder: 描述应当发生什么
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+      placeholder: 描述实际发生了什么，包含报错信息或界面表现（不要贴密钥）
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      placeholder: 1. 启动命令或界面入口\n2. 操作路径\n3. 出现问题的位置
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息
+      description: 相关截图、日志摘要、交易所与交易对等；日志请先脱敏
+    validations:
+      required: false

@@ -1,5 +1,7 @@
 # 架构说明
 
+> **现状提示**：本文描述旧 Python 版（`sim/`、`web/`、`microstructure/` 等）的分层与决策流程，作为历史设计保留。当前 Rust 重写的分层与 crate 职责以根目录 [README.md](../README.md) 为准；旧版代码与本文件一并追溯，未随 Rust 迁移。
+
 ## 1. 分层总览
 
 ```
