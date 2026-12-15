@@ -53,8 +53,8 @@ use idem_store::{decide, IdemDecision, IdemRecord, IdemStatus, IdemStore};
 use live::{LiveManager, LiveStartReq};
 use notify::{NotifyLevel, NotifySink};
 use reconcile::{
-    build_report, reconcile as run_reconcile, save_report, LocalOrder, OrderActionKind,
-    ReconcilePlan, ReconcileReport,
+    build_report, order_action_key, reconcile as run_reconcile, save_report, LocalOrder,
+    OrderActionKind, ReconcilePlan, ReconcileReport,
 };
 use trigger_store::{
     transition, CondEvent, CondStatus, ConditionalOrder, TriggerFilter, TriggerStore,
@@ -97,11 +97,36 @@ pub struct AppState {
 #[derive(Debug, Clone, Default)]
 pub struct ReconcileRuntime {
     pub interval_secs: u64,
+    /// 按需对账时是否允许自动应用「仅本地、无资金风险」的修正；后台任务恒为只读。
+    pub auto_apply_local: bool,
     pub last_at: Option<i64>,
     /// `disabled` / `idle` / `ok` / `error`。
     pub last_status: String,
     pub last_error: Option<String>,
     pub applied_count: usize,
+}
+
+/// 一条对账本地修正审计记录（追加写入 `reconcile_audit.jsonl`；只记录本地状态变更，
+/// 不含密钥 / 回执之外的敏感字段）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReconcileAuditEntry {
+    pub ts: i64,
+    /// 交易所短码。
+    pub exchange: String,
+    /// `on_demand`（按需触发）/ `scheduled`（后台只读）/ `manual`（人工确认后触发）。
+    pub source: String,
+    /// 关联对账报告 id（`ReconcileReport.generated_at` 的字符串形式）。
+    pub report_id: Option<String>,
+    pub client_order_id: Option<String>,
+    pub symbol: String,
+    /// `idem_order` / `trigger`。
+    pub record_kind: String,
+    /// 被修正的本地字段：`status` / `degraded` / `filled_qty`。
+    pub field: String,
+    pub before: String,
+    pub after: String,
+    pub reason: String,
+    pub action: String,
 }
 
 /// 持久化的 AI 模型配置。
@@ -243,6 +268,7 @@ impl AppState {
         let mut confirm = LiveConfirm::default();
         let mut notify_enabled = true;
         let mut reconcile_interval: u64 = 0;
+        let mut auto_apply_local = true;
         let settings_path = data_dir.join("settings.json");
         if let Ok(text) = std::fs::read_to_string(&settings_path) {
             if let Ok(s) = serde_json::from_str::<Settings>(&text) {
@@ -257,6 +283,9 @@ impl AppState {
                 }
                 if let Some(iv) = s.reconcile_interval_secs {
                     reconcile_interval = iv;
+                }
+                if let Some(a) = s.auto_apply_local {
+                    auto_apply_local = a;
                 }
             }
         }
@@ -308,6 +337,7 @@ impl AppState {
             notify_enabled: Arc::new(Mutex::new(notify_enabled)),
             reconcile: Arc::new(Mutex::new(ReconcileRuntime {
                 interval_secs: reconcile_interval,
+                auto_apply_local,
                 last_at: None,
                 last_status: if reconcile_interval == 0 {
                     "disabled".to_string()
@@ -379,6 +409,47 @@ impl AppState {
         let _ = std::fs::remove_file(self.data_dir.join("ai_decisions.jsonl"));
     }
 
+    /// 追加对账本地修正审计记录（行级 JSON，损坏行不影响既有记录；不保存密钥）。
+    pub fn append_reconcile_audit(&self, entries: &[ReconcileAuditEntry]) {
+        if entries.is_empty() {
+            return;
+        }
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let path = self.data_dir.join("reconcile_audit.jsonl");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            use std::io::Write;
+            for e in entries {
+                if let Ok(line) = serde_json::to_string(e) {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        }
+    }
+
+    /// 读取最近 `limit` 条对账审计记录（新的在前；损坏行跳过）。
+    pub fn read_reconcile_audit(&self, limit: usize) -> Vec<ReconcileAuditEntry> {
+        let mut out = Vec::new();
+        let path = self.data_dir.join("reconcile_audit.jsonl");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            for line in text.lines().rev() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(e) = serde_json::from_str::<ReconcileAuditEntry>(line) {
+                    out.push(e);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn save_rules(&self) {
         let rules = self.rules.lock().unwrap();
         let _ = std::fs::create_dir_all(&self.data_dir);
@@ -403,11 +474,16 @@ impl AppState {
     }
 
     fn save_settings(&self) {
+        let (reconcile_interval_secs, auto_apply_local) = {
+            let rt = self.reconcile.lock().unwrap();
+            (rt.interval_secs, rt.auto_apply_local)
+        };
         let settings = Settings {
             mode: Some(self.mode.lock().unwrap().as_str().to_string()),
             confirm: Some(self.confirm.lock().unwrap().as_str().to_string()),
             notifications: Some(*self.notify_enabled.lock().unwrap()),
-            reconcile_interval_secs: Some(self.reconcile.lock().unwrap().interval_secs),
+            reconcile_interval_secs: Some(reconcile_interval_secs),
+            auto_apply_local: Some(auto_apply_local),
         };
         let _ = std::fs::create_dir_all(&self.data_dir);
         let _ = std::fs::write(
@@ -459,6 +535,8 @@ struct Settings {
     notifications: Option<bool>,
     /// 定时对账间隔（秒）；`0` 表示关闭。后台任务只读拉取 + 本地自动修正关闭。
     reconcile_interval_secs: Option<u64>,
+    /// 按需对账时是否自动应用仅本地、无资金风险的修正；缺省视为开启。
+    auto_apply_local: Option<bool>,
 }
 
 /// 风控持久化配置。
@@ -3632,23 +3710,58 @@ async fn account_futures_triggers(
     }))
 }
 
-/// 按需对账查询参数：`exchange` 选择交易所；`apply=auto` 才执行本地自动修正（默认只读）。
+/// 按需对账查询参数：`exchange` 选择交易所；`apply` 取值 `none`（只读）/ `local`（仅本地
+/// 安全修正）/ `auto`（`local` 的兼容别名）；缺省时跟随 `auto_apply_local` 设置。
 #[derive(Deserialize, Default)]
 struct ReconcileQ {
     exchange: Option<String>,
-    apply: Option<bool>,
+    apply: Option<String>,
 }
 
-/// 对账计划的本地自动修正：仅更新幂等记录与条件单本地状态；不发起任何交易所写请求。
-/// 返回被修正的本地记录条数。超时 / Unknown / 冲突条目不会被自动推进。
+/// 本地修正模式：`None` 纯只读；`Local` 仅更新本地记录 / 快照 / 幂等状态，不发起交易所写请求。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyMode {
+    None,
+    Local,
+}
+
+/// 解析 `apply` 查询参数；未显式指定时跟随 `auto_apply_local` 设置。
+fn resolve_apply(param: &Option<String>, auto_apply_local: bool) -> ApplyMode {
+    match param.as_deref() {
+        Some("none") => ApplyMode::None,
+        Some("local") | Some("auto") => ApplyMode::Local,
+        _ => {
+            if auto_apply_local {
+                ApplyMode::Local
+            } else {
+                ApplyMode::None
+            }
+        }
+    }
+}
+
+fn idem_status_str(status: IdemStatus) -> &'static str {
+    match status {
+        IdemStatus::InFlight => "in_flight",
+        IdemStatus::Success => "success",
+        IdemStatus::Failed => "failed",
+    }
+}
+
+/// 对账计划的本地安全修正：仅更新幂等记录与条件单本地状态；不发起任何交易所写请求。
+/// 返回（被修正的本地记录条数，逐条审计记录）。超时 / Unknown / 冲突复核条目不会被自动推进。
+#[allow(clippy::too_many_arguments)]
 fn apply_reconcile_plan(
     st: &AppState,
     exchange: &str,
     plan: &ReconcilePlan,
     exchange_orders: &[FuturesOrder],
     now: i64,
-) -> usize {
+    report_id: Option<&str>,
+    source: &str,
+) -> (usize, Vec<ReconcileAuditEntry>) {
     let mut applied = 0;
+    let mut audits: Vec<ReconcileAuditEntry> = Vec::new();
     let exch_by_id: std::collections::HashMap<&str, &FuturesOrder> = exchange_orders
         .iter()
         .filter(|o| !o.order_id.is_empty())
@@ -3660,24 +3773,80 @@ fn apply_reconcile_plan(
         for o in &plan.orders {
             match o.action {
                 OrderActionKind::MarkFilled => {
+                    let before = idem
+                        .get(exchange, &o.client_order_id)
+                        .map(|r| (r.status, r.symbol.clone()));
                     let receipt = json!({
                         "order_id": o.exchange_order_id,
                         "executed_qty": o.executed_qty,
                         "avg_price": o.avg_price,
                     });
                     idem.set_success(exchange, &o.client_order_id, receipt, now);
+                    let (before_status, symbol) = before
+                        .map(|(s, sym)| (idem_status_str(s).to_string(), sym))
+                        .unwrap_or_else(|| ("—".to_string(), o.symbol.clone()));
+                    audits.push(ReconcileAuditEntry {
+                        ts: now,
+                        exchange: exchange.to_string(),
+                        source: source.to_string(),
+                        report_id: report_id.map(|s| s.to_string()),
+                        client_order_id: Some(o.client_order_id.clone()),
+                        symbol,
+                        record_kind: "idem_order".to_string(),
+                        field: "status".to_string(),
+                        before: before_status,
+                        after: "success".to_string(),
+                        reason: o.detail.clone(),
+                        action: order_action_key(o.action).to_string(),
+                    });
                     applied += 1;
                 }
                 OrderActionKind::MarkRejected => {
+                    let before = idem
+                        .get(exchange, &o.client_order_id)
+                        .map(|r| (r.status, r.symbol.clone()));
                     idem.set_status(exchange, &o.client_order_id, IdemStatus::Failed, now);
+                    let (before_status, symbol) = before
+                        .map(|(s, sym)| (idem_status_str(s).to_string(), sym))
+                        .unwrap_or_else(|| ("—".to_string(), o.symbol.clone()));
+                    audits.push(ReconcileAuditEntry {
+                        ts: now,
+                        exchange: exchange.to_string(),
+                        source: source.to_string(),
+                        report_id: report_id.map(|s| s.to_string()),
+                        client_order_id: Some(o.client_order_id.clone()),
+                        symbol,
+                        record_kind: "idem_order".to_string(),
+                        field: "status".to_string(),
+                        before: before_status,
+                        after: "failed".to_string(),
+                        reason: o.detail.clone(),
+                        action: order_action_key(o.action).to_string(),
+                    });
                     applied += 1;
                 }
                 OrderActionKind::Conflict => {
                     if let Some(rec) = idem.get(exchange, &o.client_order_id).cloned() {
+                        let before = format!("{}", rec.degraded);
+                        let symbol = rec.symbol.clone();
                         let mut rec = rec;
                         rec.degraded = true;
                         rec.updated_at = now;
                         idem.upsert(rec);
+                        audits.push(ReconcileAuditEntry {
+                            ts: now,
+                            exchange: exchange.to_string(),
+                            source: source.to_string(),
+                            report_id: report_id.map(|s| s.to_string()),
+                            client_order_id: Some(o.client_order_id.clone()),
+                            symbol,
+                            record_kind: "idem_order".to_string(),
+                            field: "degraded".to_string(),
+                            before,
+                            after: "true".to_string(),
+                            reason: o.detail.clone(),
+                            action: order_action_key(o.action).to_string(),
+                        });
                         applied += 1;
                     }
                 }
@@ -3703,15 +3872,33 @@ fn apply_reconcile_plan(
             let Some(mut rec) = tstore.get(exchange, cid).cloned() else {
                 continue;
             };
+            let before_status = rec.status.as_str().to_string();
+            let symbol = rec.symbol.clone();
             rec.reconcile_from_order(order, now);
             rec.last_error = None;
             rec.updated_at = now;
             tstore.upsert(rec);
+            if before_status != t.suggested_status {
+                audits.push(ReconcileAuditEntry {
+                    ts: now,
+                    exchange: exchange.to_string(),
+                    source: source.to_string(),
+                    report_id: report_id.map(|s| s.to_string()),
+                    client_order_id: Some(cid.to_string()),
+                    symbol,
+                    record_kind: "trigger".to_string(),
+                    field: "status".to_string(),
+                    before: before_status,
+                    after: t.suggested_status.clone(),
+                    reason: t.detail.clone(),
+                    action: "trigger_status".to_string(),
+                });
+            }
             applied += 1;
         }
     }
 
-    applied
+    (applied, audits)
 }
 
 /// 对账编排服务：只读拉取 → 本地快照比对 → 报告；`apply=true` 仅修正本地状态。
@@ -3722,7 +3909,8 @@ async fn run_reconciliation(
     st: &AppState,
     source: &ReconcileSource,
     exchange: &str,
-    apply: bool,
+    mode: ApplyMode,
+    source_tag: &str,
     now: i64,
 ) -> ReconcileReport {
     let orders_pull = (source.pull_orders)().await;
@@ -3762,19 +3950,36 @@ async fn run_reconciliation(
         pull_error.as_deref(),
     );
 
+    let report_id = report.generated_at.to_string();
     let mut applied = 0;
-    if apply {
-        applied = apply_reconcile_plan(st, exchange, &plan, &exchange_orders, now);
-        report.notes.push(format!(
-            "本地自动修正应用记录数：{applied}（仅本地状态；未发起下单 / 撤单 / 改单）"
-        ));
-        st.save_idem();
-        st.save_triggers();
-    } else {
-        report.notes.push(
-            "本次为只读对账：未写回本地存储；如需应用本地自动修正，使用 apply=auto（仍不触发任何交易所写操作）"
-                .to_string(),
-        );
+    match mode {
+        ApplyMode::Local => {
+            let (n, audits) = apply_reconcile_plan(
+                st,
+                exchange,
+                &plan,
+                &exchange_orders,
+                now,
+                Some(&report_id),
+                source_tag,
+            );
+            applied = n;
+            if !audits.is_empty() {
+                st.append_reconcile_audit(&audits);
+            }
+            report.notes.push(format!(
+                "本地自动修正应用记录数：{applied}（仅本地状态；未发起下单 / 撤单 / 改单；审计 {} 条）",
+                audits.len()
+            ));
+            st.save_idem();
+            st.save_triggers();
+        }
+        ApplyMode::None => {
+            report.notes.push(
+                "本次为只读对账：未写回本地存储；如需应用本地安全修正，使用 apply=local（仍不触发任何交易所写操作）"
+                    .to_string(),
+            );
+        }
     }
 
     if let Err(e) = save_report(&st.data_dir, &report) {
@@ -3799,8 +4004,8 @@ async fn run_reconciliation(
 
 /// 按需对账：拉取交易所挂单 / 持仓，与本地幂等记录、条件单比对并生成报告。
 ///
-/// 默认只读（不写回本地存储）；`apply=auto` 仅在有交易所明确证据时修正本地状态，
-/// 不调用下单 / 撤单 / 改单；冲突、超时、未知条目保持待人工确认。
+/// 模式由 `apply=none|local|auto` 或 `auto_apply_local` 设置决定；本地修正仅更新本地记录 /
+/// 快照 / 幂等状态，不调用下单 / 撤单 / 改单；冲突、超时、未知条目保持待人工确认。
 async fn account_reconcile(State(st): State<AppState>, Query(q): Query<ReconcileQ>) -> ApiResult {
     let ex = q
         .exchange
@@ -3812,15 +4017,18 @@ async fn account_reconcile(State(st): State<AppState>, Query(q): Query<Reconcile
     let client = Arc::new(FutClient::build(&ex, &cred, false)?);
     let source = FutClient::reconcile_source(client);
     let now = now_secs();
-    let report = run_reconciliation(&st, &source, &ex, q.apply == Some(true), now).await;
+    let auto_apply_local = st.reconcile.lock().unwrap().auto_apply_local;
+    let mode = resolve_apply(&q.apply, auto_apply_local);
+    let report = run_reconciliation(&st, &source, &ex, mode, "on_demand", now).await;
     ok(json!(report))
 }
 
-/// 定时对账间隔 / 最近一次运行状态查询。
+/// 定时对账间隔 / 自动应用开关 / 最近一次运行状态查询。
 async fn get_reconcile_settings(State(st): State<AppState>) -> ApiResult {
     let rt = st.reconcile.lock().unwrap();
     ok(json!({
         "interval_secs": rt.interval_secs,
+        "auto_apply_local": rt.auto_apply_local,
         "last_at": rt.last_at,
         "last_status": rt.last_status,
         "last_error": rt.last_error,
@@ -3831,16 +4039,17 @@ async fn get_reconcile_settings(State(st): State<AppState>) -> ApiResult {
 #[derive(Deserialize, Default)]
 struct ReconcileSettingsReq {
     interval_secs: Option<u64>,
+    auto_apply_local: Option<bool>,
 }
 
-/// 更新定时对账间隔；`0` 关闭后台任务。后台任务始终只读，不写本地状态。
+/// 更新定时对账间隔与本地自动应用开关；`interval_secs=0` 关闭后台任务。后台任务始终只读。
 async fn set_reconcile_settings(
     State(st): State<AppState>,
     Json(req): Json<ReconcileSettingsReq>,
 ) -> ApiResult {
-    if let Some(secs) = req.interval_secs {
-        {
-            let mut rt = st.reconcile.lock().unwrap();
+    {
+        let mut rt = st.reconcile.lock().unwrap();
+        if let Some(secs) = req.interval_secs {
             rt.interval_secs = secs;
             if secs == 0 {
                 rt.last_status = "disabled".to_string();
@@ -3848,16 +4057,34 @@ async fn set_reconcile_settings(
                 rt.last_status = "idle".to_string();
             }
         }
-        st.save_settings();
+        if let Some(a) = req.auto_apply_local {
+            rt.auto_apply_local = a;
+        }
     }
+    st.save_settings();
     let rt = st.reconcile.lock().unwrap();
     ok(json!({
         "interval_secs": rt.interval_secs,
+        "auto_apply_local": rt.auto_apply_local,
         "last_at": rt.last_at,
         "last_status": rt.last_status,
         "last_error": rt.last_error,
         "applied_count": rt.applied_count,
     }))
+}
+
+/// 对账审计记录查询（最近 `limit` 条，默认 100，上限 500）。
+#[derive(Deserialize, Default)]
+struct ReconcileAuditQ {
+    limit: Option<usize>,
+}
+
+async fn list_reconcile_audit(
+    State(st): State<AppState>,
+    Query(q): Query<ReconcileAuditQ>,
+) -> ApiResult {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    ok(json!(st.read_reconcile_audit(limit)))
 }
 
 /// 后台只读对账循环：间隔为 0 时低频轮询配置；开启后只拉取挂单 / 持仓并生成报告，
@@ -3917,7 +4144,15 @@ async fn reconcile_background(state: Arc<AppState>) {
         };
 
         let now = now_secs();
-        let report = run_reconciliation(&state, &source, &exchange, false, now).await;
+        let report = run_reconciliation(
+            &state,
+            &source,
+            &exchange,
+            ApplyMode::None,
+            "scheduled",
+            now,
+        )
+        .await;
         if report.reachable {
             failures = 0;
         } else {
@@ -4004,6 +4239,7 @@ pub fn router(state: AppState) -> Router {
             "/api/account/reconcile/settings",
             get(get_reconcile_settings).post(set_reconcile_settings),
         )
+        .route("/api/account/reconcile/audit", get(list_reconcile_audit))
         .with_state(state)
 }
 
@@ -4639,7 +4875,8 @@ mod reconcile_service_tests {
             )],
             ..Default::default()
         });
-        let report = run_reconciliation(&st, &source, "binance", false, 2_000).await;
+        let report =
+            run_reconciliation(&st, &source, "binance", ApplyMode::None, "on_demand", 2_000).await;
 
         let entry = report
             .entries
@@ -4668,7 +4905,15 @@ mod reconcile_service_tests {
             )],
             ..Default::default()
         });
-        let _ = run_reconciliation(&st, &source2, "binance", true, 2_000).await;
+        let _ = run_reconciliation(
+            &st,
+            &source2,
+            "binance",
+            ApplyMode::Local,
+            "on_demand",
+            2_000,
+        )
+        .await;
         let guard = st.idem.lock().unwrap();
         let rec = guard.get("binance", "cid-partial").unwrap();
         assert_eq!(rec.status, IdemStatus::InFlight);
@@ -4682,7 +4927,8 @@ mod reconcile_service_tests {
         seed_in_flight(&st, "cid-ghost", 1.0, "BUY");
 
         let source = build_mock(MockPull::default());
-        let report = run_reconciliation(&st, &source, "binance", false, 2_000).await;
+        let report =
+            run_reconciliation(&st, &source, "binance", ApplyMode::None, "on_demand", 2_000).await;
         let entry = report
             .entries
             .iter()
@@ -4696,7 +4942,15 @@ mod reconcile_service_tests {
             orders_fail: Some("network timeout".to_string()),
             ..Default::default()
         });
-        let report = run_reconciliation(&st, &fail_source, "binance", false, 2_001).await;
+        let report = run_reconciliation(
+            &st,
+            &fail_source,
+            "binance",
+            ApplyMode::None,
+            "on_demand",
+            2_001,
+        )
+        .await;
         let entry = report
             .entries
             .iter()
@@ -4721,7 +4975,8 @@ mod reconcile_service_tests {
             orders: vec![exch.clone()],
             ..Default::default()
         });
-        let report = run_reconciliation(&st, &source, "binance", false, 2_000).await;
+        let report =
+            run_reconciliation(&st, &source, "binance", ApplyMode::None, "on_demand", 2_000).await;
         let conflict = report
             .entries
             .iter()
@@ -4734,7 +4989,15 @@ mod reconcile_service_tests {
             orders: vec![exch],
             ..Default::default()
         });
-        let report = run_reconciliation(&st, &source2, "binance", true, 2_001).await;
+        let report = run_reconciliation(
+            &st,
+            &source2,
+            "binance",
+            ApplyMode::Local,
+            "on_demand",
+            2_001,
+        )
+        .await;
         assert!(report.notes.iter().any(|n| n.contains("本地自动修正")));
         let guard = st.idem.lock().unwrap();
         let rec = guard.get("binance", "cid-conf").unwrap();
@@ -4750,7 +5013,8 @@ mod reconcile_service_tests {
             positions: vec![mock_position(2.0, 30_000.0)],
             ..Default::default()
         });
-        let report = run_reconciliation(&st, &source, "binance", false, 2_000).await;
+        let report =
+            run_reconciliation(&st, &source, "binance", ApplyMode::None, "on_demand", 2_000).await;
         let pos = report
             .entries
             .iter()
@@ -4772,7 +5036,8 @@ mod reconcile_service_tests {
             positions_fail: Some("invalid api key".to_string()),
             ..Default::default()
         });
-        let report = run_reconciliation(&st, &source, "binance", false, 2_000).await;
+        let report =
+            run_reconciliation(&st, &source, "binance", ApplyMode::None, "on_demand", 2_000).await;
         assert!(!report.reachable);
         assert_eq!(report.summary.error, 1);
         assert_eq!(st.reconcile.lock().unwrap().last_status, "error");
@@ -4789,13 +5054,136 @@ mod reconcile_service_tests {
         let st = AppState::load(dir.clone());
         seed_in_flight(&st, "cid-empty", 1.0, "BUY");
         let source = build_mock(MockPull::default());
-        let report = run_reconciliation(&st, &source, "binance", false, 2_000).await;
+        let report =
+            run_reconciliation(&st, &source, "binance", ApplyMode::None, "on_demand", 2_000).await;
         assert!(report.reachable);
         assert_eq!(report.summary.error, 0);
         assert!(report
             .entries
             .iter()
             .any(|e| e.client_order_id == Some("cid-empty".to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_apply_writes_audit_entries_with_before_after() {
+        let dir = temp_dir("audit-filled");
+        let st = AppState::load(dir.clone());
+        seed_in_flight(&st, "cid-audit", 1.0, "BUY");
+        let source = build_mock(MockPull {
+            orders: vec![mock_order("cid-audit", "FILLED", 1.0, 1.0, 30_050.0, "BUY")],
+            ..Default::default()
+        });
+        let _ = run_reconciliation(
+            &st,
+            &source,
+            "binance",
+            ApplyMode::Local,
+            "on_demand",
+            2_000,
+        )
+        .await;
+
+        let audit = st.read_reconcile_audit(50);
+        assert_eq!(audit.len(), 1);
+        let e = &audit[0];
+        assert_eq!(e.client_order_id, Some("cid-audit".to_string()));
+        assert_eq!(e.record_kind, "idem_order");
+        assert_eq!(e.field, "status");
+        assert_eq!(e.before, "in_flight");
+        assert_eq!(e.after, "success");
+        assert_eq!(e.source, "on_demand");
+        assert_eq!(e.exchange, "binance");
+        assert_eq!(e.symbol, "BTCUSDT");
+        assert!(e.report_id.is_some());
+
+        let guard = st.idem.lock().unwrap();
+        assert_eq!(
+            guard.get("binance", "cid-audit").unwrap().status,
+            IdemStatus::Success
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_writes_no_audit_entries() {
+        let dir = temp_dir("audit-none");
+        let st = AppState::load(dir.clone());
+        seed_in_flight(&st, "cid-none", 1.0, "BUY");
+        let source = build_mock(MockPull {
+            orders: vec![mock_order("cid-none", "FILLED", 1.0, 1.0, 30_050.0, "BUY")],
+            ..Default::default()
+        });
+        let _ =
+            run_reconciliation(&st, &source, "binance", ApplyMode::None, "scheduled", 2_000).await;
+
+        assert!(st.read_reconcile_audit(50).is_empty());
+        let guard = st.idem.lock().unwrap();
+        assert_eq!(
+            guard.get("binance", "cid-none").unwrap().status,
+            IdemStatus::InFlight
+        );
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_apply_maps_param_and_fallback() {
+        assert_eq!(
+            resolve_apply(&Some("none".to_string()), true),
+            ApplyMode::None
+        );
+        assert_eq!(
+            resolve_apply(&Some("local".to_string()), false),
+            ApplyMode::Local
+        );
+        assert_eq!(
+            resolve_apply(&Some("auto".to_string()), false),
+            ApplyMode::Local
+        );
+        assert_eq!(resolve_apply(&None, true), ApplyMode::Local);
+        assert_eq!(resolve_apply(&None, false), ApplyMode::None);
+        assert_eq!(
+            resolve_apply(&Some("bogus".to_string()), true),
+            ApplyMode::Local
+        );
+        assert_eq!(
+            resolve_apply(&Some("bogus".to_string()), false),
+            ApplyMode::None
+        );
+    }
+
+    #[test]
+    fn audit_read_skips_bad_lines_and_returns_newest_first() {
+        let dir = temp_dir("audit-io");
+        let st = AppState::load(dir.clone());
+        let mk = |ts: i64| ReconcileAuditEntry {
+            ts,
+            exchange: "binance".to_string(),
+            source: "on_demand".to_string(),
+            report_id: None,
+            client_order_id: Some(format!("cid-{ts}")),
+            symbol: "BTCUSDT".to_string(),
+            record_kind: "idem_order".to_string(),
+            field: "status".to_string(),
+            before: "in_flight".to_string(),
+            after: "success".to_string(),
+            reason: "r".to_string(),
+            action: "mark_filled".to_string(),
+        };
+        st.append_reconcile_audit(&[mk(1), mk(2), mk(3)]);
+
+        let path = dir.join("reconcile_audit.jsonl");
+        let existing = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{existing}\n{{not json\n")).unwrap();
+
+        let all = st.read_reconcile_audit(50);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].client_order_id, Some("cid-3".to_string()));
+
+        let limited = st.read_reconcile_audit(2);
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].client_order_id, Some("cid-3".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

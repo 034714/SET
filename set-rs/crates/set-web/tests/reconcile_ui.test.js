@@ -127,3 +127,31 @@ test('间隔开关与描述、状态标签覆盖关闭 / 开启 / 成功 / 失�
   assert.match(UI.statusText('error'), /失败/);
   assert.match(UI.statusText('disabled'), /关闭/);
 });
+
+test('本地修正模式解析：none / local / auto 别名，缺省跟随开关', () => {
+  assert.equal(UI.resolveApplyMode('none', true), 'none');
+  assert.equal(UI.resolveApplyMode('local', false), 'local');
+  assert.equal(UI.resolveApplyMode('auto', false), 'local');
+  assert.equal(UI.resolveApplyMode(null, true), 'local');
+  assert.equal(UI.resolveApplyMode(null, false), 'none');
+  assert.equal(UI.resolveApplyMode('bogus', true), 'local');
+  assert.equal(UI.resolveApplyMode('bogus', false), 'none');
+});
+
+test('审计来源标签与变更摘要（before → after，附单号）', () => {
+  assert.equal(UI.sourceLabel('on_demand'), '按需触发');
+  assert.equal(UI.sourceLabel('scheduled'), '后台定时');
+  assert.equal(UI.sourceLabel('manual'), '人工确认');
+  assert.equal(UI.sourceLabel('other'), 'other');
+
+  const text = UI.auditText({
+    symbol: 'BTCUSDT',
+    field: 'status',
+    before: 'in_flight',
+    after: 'success',
+    client_order_id: 'cid-7'
+  });
+  assert.match(text, /in_flight → success/);
+  assert.match(text, /cid-7/);
+  assert.equal(UI.auditText(null), '');
+});

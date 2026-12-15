@@ -172,6 +172,37 @@
     }
   }
 
+  /**
+   * 解析本地修正模式：`none` 只读；`local` / `auto`（兼容别名）仅本地安全修正；
+   * 未显式指定时跟随 `autoApplyLocal` 设置。与后端 `resolve_apply` 口径一致。
+   */
+  function resolveApplyMode(param, autoApplyLocal) {
+    var p = param == null ? '' : String(param);
+    if (p === 'none') return 'none';
+    if (p === 'local' || p === 'auto') return 'local';
+    return autoApplyLocal ? 'local' : 'none';
+  }
+
+  var SOURCE_LABELS = {
+    on_demand: '按需触发',
+    scheduled: '后台定时',
+    manual: '人工确认'
+  };
+
+  /** 审计记录来源中文标签。 */
+  function sourceLabel(source) {
+    return SOURCE_LABELS[source] || String(source || '—');
+  }
+
+  /** 审计条目一行摘要：字段 before → after，附单号。 */
+  function auditText(entry) {
+    if (!entry || typeof entry !== 'object') return '';
+    var before = entry.before == null ? '—' : entry.before;
+    var after = entry.after == null ? '—' : entry.after;
+    var cid = entry.client_order_id ? `（${entry.client_order_id}）` : '';
+    return `${entry.symbol || '—'} ${entry.field || 'status'}: ${before} → ${after}${cid}`;
+  }
+
   return {
     BUCKETS: BUCKETS,
     bucketOf: bucketOf,
@@ -188,6 +219,9 @@
     applyConfirmText: applyConfirmText,
     intervalEnabled: intervalEnabled,
     describeInterval: describeInterval,
-    statusText: statusText
+    statusText: statusText,
+    resolveApplyMode: resolveApplyMode,
+    sourceLabel: sourceLabel,
+    auditText: auditText
   };
 });
