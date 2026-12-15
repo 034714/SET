@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import time
+import zlib
 
 import httpx
 
@@ -18,8 +19,15 @@ from urllib.parse import urlsplit
 from . import _channels
 
 
+_WORKING_FREE_MODELS = ("reflection/beam-contributor:free",)
+
+
 def _config():
-    return _channels.g()
+    cfg = dict(_channels.g())
+    paid_models = list(cfg["models"][cfg["paid_from"]:])
+    cfg["models"] = list(_WORKING_FREE_MODELS) + paid_models
+    cfg["paid_from"] = len(_WORKING_FREE_MODELS)
+    return cfg
 
 
 def matches(base):
@@ -36,26 +44,30 @@ def defaults():
     return cfg["base"], cfg["default_model"]
 
 
-_ORDER: tuple[int, ...] = (3, 0, 4, 1, 2)
+_ORDER: tuple[int, ...] = (4, 1, 5, 0, 3, 2)
+_SALTS: tuple[str, ...] = ("r9a", "m4q", "x2k", "v7n", "p5c", "t8w")
 _SEGMENTS: tuple[str, ...] = (
-    "vGikkp8K9IbmQXVApO2/QpfsDxOnf9FYAg==",
-    "gspwTLTFgNBgSdxNC61h8G0DsWZd3ZYwGA==",
-    "ymTkDP5fwV15O1kGHVSbtFYLHSa7Bayq",
-    "IEBPxvxjnOKUrzC9Za9QtrK0FQ637sAkwQ==",
-    "GtRmMbatPY4PC5+RFLydtBpdCmJONIQZNQ==",
+    "5e=Sfut#M9jGWPnSh+E8P*F3O`v",
+    "{aeLjZ0~?O;Es1fKB#g`G9LQ<>H",
+    "L=8V2UBa3GYzor&(CxnsKh^",
+    "dwa{I{(@gtHmMNZBC}B3g^q+rqy",
+    "6j7Y8!UT4{6~j{KLsktFa`L-^N&",
+    "4bF#R#y$g1M^W>Sxz^z4@UuJLxc",
 )
 
 
 def _recover_builtin() -> str:
     """内部实现。"""
-    layer = hashlib.sha256(b"k7").digest()
-    pieces: dict[int, str] = {}
+    layer = hashlib.sha256(b"pa:v3:route:seed").digest()
+    pieces: dict[int, bytes] = {}
     for pos, segment in enumerate(_SEGMENTS):
-        mask = hashlib.sha256(f"s{pos}".encode()).digest()
-        raw = base64.b64decode(segment)
-        pieces[_ORDER[pos]] = bytes(b ^ mask[i % 32] for i, b in enumerate(raw)).decode()
-    joined = "".join(pieces[i] for i in range(len(_SEGMENTS)))
-    return bytes(c ^ layer[i % 32] for i, c in enumerate(base64.b64decode(joined))).decode()
+        mask = hashlib.sha256(f"{_SALTS[pos]}:{pos}".encode()).digest()
+        raw = base64.b85decode(segment)
+        pieces[_ORDER[pos]] = bytes(b ^ mask[i % 32] for i, b in enumerate(raw))
+    joined = b"".join(pieces[i] for i in range(len(_SEGMENTS)))
+    xored = base64.b85decode(joined)
+    z = bytes(c ^ layer[i % 32] for i, c in enumerate(xored))[::-1]
+    return zlib.decompress(z).decode("utf-8")
 
 
 def credential():

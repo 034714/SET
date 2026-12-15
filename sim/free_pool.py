@@ -15,8 +15,14 @@ logger = logging.getLogger(__name__)
 
 LANES = _channels.fl()
 
-PLAN_ORDER = _channels.po()
-DECIDE_ORDER = _channels.do()
+_WORKING_CANDIDATES = (
+    ("nvidia/nemotron-3-ultra-550b-a55b:free", "lane"),
+    ("nvidia/nemotron-3.5-super-vl:free", "lane"),
+    ("kilo-auto/free", "lane"),
+)
+
+PLAN_ORDER = _WORKING_CANDIDATES
+DECIDE_ORDER = _WORKING_CANDIDATES
 CANDIDATES = DECIDE_ORDER
 
 
