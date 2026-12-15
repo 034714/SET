@@ -1256,6 +1256,28 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   - 后端幂等语义（同 clientOrderId 重放返回同一回执、不重复记账）由 `idem_store` 既有测试覆盖；前端重试只复用既有单号，不生成新单。
 - 测试（离线）：Rust 工作区 **259 通过、0 失败**（本轮未改动 Rust）；前端 `node --test` **26 pass / 0 fail**（基线 19 + 本轮 7）；`node --check` 全部 `static/*.js` 通过；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace --all-targets` 计数 **51**，与基线持平。
 
+### 订单 / 持仓对账恢复纯逻辑与 mock 测试（2026-12-15，分支 feat/rust-full-rewrite）
+
+- 范围：新增**不依赖网络、输入为本地状态 + 交易所拉取结果**的对账模块，只产出修正计划（`ReconcilePlan`），不发起请求、不自动下单 / 撤单 / 改单、不直接改写本地存储；未新增依赖、未改交易默认开关、前端本轮未改。
+- 改动文件：
+  - `crates/set-web/src/reconcile.rs`（新建，`pub mod reconcile`）：
+    - 委托对账 `reconcile_orders(local, exchange, reachable)`：按 `clientOrderId` 匹配；`FILLED / PARTIALLY_FILLED / CANCELED / REJECTED / NEW` 分别映射成交、部分成交、已撤、拒绝、保持挂单；部分成交按 `executed_qty / avg_price` 记录证据并计算剩余量；`reachable=false`（查询不可达 / 超时未查到）保留未知状态（`QueryAgain`），`reachable=true` 仍未查到标记「需人工核对的确认缺失」，不臆造成交或撤单。
+    - 撤单超时专项 `reconcile_cancel(local, exchange, cancel_timed_out)`：超时后交易所仍挂单 → 保持待确认；已撤 → 标记已撤；超时期间成交 → 以成交记录为准；未查到 → `QueryAgain`，不谎报已撤。
+    - 幂等冲突 `detect_conflicts`：同一 `clientOrderId` 的方向 / 数量 / 价格 / 持仓方向与交易所记录不一致时输出 `ConflictRecord`，动作 `Conflict`，以交易所记录为准，不重复下单、不重复记账；本地成功（终态）记录只核对冲突，不产生状态推进动作。
+    - 持仓对账 `reconcile_positions(local, exchange)`：按 `symbol + positionSide` 配对，输出数量差 / 均价差与缺失侧（本地缺 / 交易所缺）；交易所均价缺失而本地有均价时 `Skip` 保守跳过；只计算差异与建议，不输出杠杆 / 保证金调整。
+    - 条件单联动 `reconcile_triggers(local, exchange)`：交易所成交 / 部分成交 / 已撤 / 拒绝时给出建议状态与剩余量；挂单状态保持本地状态；**触发 ≠ 成交**，无成交证据不推进成交类状态。
+    - 汇总入口 `reconcile(...)` 合并委托、持仓、条件单计划与备注；`LocalOrder::from_idem` 从既有 `IdemRecord` 构造快照（不复制回执之外的敏感字段）。
+  - `crates/set-web/src/lib.rs`：仅新增 `pub mod reconcile;`；未改动任何既有路由、`FutClient` 分发或请求参数。
+- 对账规则与边界：
+  - 终态（已成交 / 已撤 / 已拒绝）不回退；缺均价 / 缺字段不用空值覆盖本地已有成交汇总；`Unknown` 只能由对账证据改变。
+  - 计划中的动作均为描述性枚举（`MarkFilled / MarkPartiallyFilled / MarkCanceled / MarkRejected / KeepPending / QueryAgain / ConfirmedAbsentManualCheck / Conflict`）；当前没有应用入口，模块只做纯计算与离线测试。
+- 测试（`#[cfg(test)] mod tests`，构造数据、不联网，共 **11** 个用例）：全部成交证据、部分成交剩余量、终态与挂单保持、不可达未知 / 可达缺失人工核对、幂等冲突标记且不重复下单、成功记录仅核对冲突、撤单超时三种分支、持仓一致 / 数量缺失 / 本地缺失、均价缺失保守跳过、条件单仅在成交证据下推进、空交易所列表不 panic 且不覆盖已有成交汇总。
+- 未接入与待后续：
+  - **未接入路由 / 应用入口**：Web 层当前无独立本地持仓表，对账结果也没有对应展示位；本轮按约束只交付纯计算 + 测试。接入时需要先明确「计划 → 显式确认 → 应用到 `TriggerStore / IdemStore`」的入口与确认 UI。
+  - 路由级 HTTP 时序（真实断线重连顺序、超时触发、分页历史补齐）离线无法覆盖，列为后续项；如需测路由编排，再评估最小 trait mock 实现（本轮未改 `FuturesTrading` trait 签名、未引入 mock 框架）。
+  - 真实 API 的状态字符串、成交字段口径与持仓方向归一化需在联网环境回归核对。
+- 测试（离线）：Rust 工作区 **270 通过 / 0 失败**（基线 259 + 本轮 11；set-web 57 = 基线 46 + 11）；前端 `node --test` **26 pass / 0 fail**（本轮未改前端）；`node --check` 全部 `static/*.js` 通过；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace --all-targets` 无 `reconcile.rs` 诊断，新增代码零告警，存量告警与基线持平。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

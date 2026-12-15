@@ -44,6 +44,7 @@ mod credentials;
 mod idem_store;
 mod live;
 pub mod notify;
+pub mod reconcile;
 mod trigger_store;
 use credentials::{CredMask, CredentialStore, StoredCred};
 use idem_store::{decide, IdemDecision, IdemRecord, IdemStatus, IdemStore};
