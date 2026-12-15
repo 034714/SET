@@ -1244,6 +1244,18 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - WebView2 / Windows 打包：`tauri.conf.json` 显式设置 `bundle.windows.webviewInstallMode = { type: "downloadBootstrapper", silent: true }`（Tauri 2 默认值，安装时联网引导 WebView2）；`PACKAGING_WINDOWS.md` 补全 `embedBootstrapper`/`offlineInstaller`/`fixedRuntime`/`skip` 的体积、联网与 Win7 差异，NSIS `currentUser` 与 MSI 区别，以及 `tauri.yml`（artifact `SET-tauri-windows`，路径过滤、`if-no-files-found: warn`）与 `ci.yml`（set-cli artifact `SET-windows-x86_64`）的分工。
 - 验证（离线）：Rust **259 通过 / 0 失败**；前端 `node --test` **19 pass / 0 fail**；`cargo fmt --check` 干净；`cargo check --features desktop -p set-desktop` 通过（tauri-build 成功解析配置）。Windows 真机安装、WebView2 引导与托盘行为仍需在 Windows runner/真机确认。
 
+### 提交状态机与幂等重试判定（2026-12-15，分支 feat/rust-full-rewrite）
+
+- 范围：新增无 DOM / 网络依赖的 UMD 纯函数模块与 `node:test`；未新增网络请求、未改下单 / 风控默认开关、未引入依赖；请求参数与既有客户端单号（`pendingCid` / `futPendingCid`）逻辑保持不变。
+- 改动文件：
+  - `crates/set-web/static/submit_state_ui.js`（新建，UMD：浏览器挂 `window.SubmitStateUI`，Node 走 `module.exports`）：状态 `idle / submitting / succeeded / failed / timeout / duplicate`；`transition(state, event)` 返回 `{ state, ok, reason }`，非法迁移保持原状态且不抛异常；`canSubmit`（仅 idle / failed / timeout 可发起）；`retryDecision(state, { idempotent, sameKey })`（仅失败 / 超时且同一幂等键允许安全重试；duplicate 不自动重试，提示对账；succeeded 不重试）；`buttonDisabled` 与中文 `hint`。
+  - `crates/set-web/tests/submit_state_ui.test.js`（新建，7 个 `node:test` 断言）：重复点击被拒、成功后不可再提交、超时同键可重试 / 换键不重试、duplicate 不自动重试、非法迁移不改变状态、reset 回 idle、提示与禁用口径一致。
+  - `crates/set-web/static/terminal.html`：仅引入 `submit_state_ui.js` 供浏览器全局使用；既有 `S.submitting` / `S.futOrderBusy` 布尔防重复标志与 fetch 流程保持原样，未接入状态机。
+- 未接入与待真机验证：
+  - 现有 `api()` 不区分网络超时与普通错误，三条提交流程（现货下单、合约下单、改单 / 条件单）各自维护独立忙碌标志；把布尔标志替换为状态机、并按超时 / 失败 / 幂等冲突更新按钮禁用与提示，会牵动现有 fetch 路径，无头环境无法验证，本轮未做。模块纯函数已就绪，待真机 / 截图接入：提交期间禁用按钮、成功后锁定、超时同键重试、duplicate 引导对账。
+  - 后端幂等语义（同 clientOrderId 重放返回同一回执、不重复记账）由 `idem_store` 既有测试覆盖；前端重试只复用既有单号，不生成新单。
+- 测试（离线）：Rust 工作区 **259 通过、0 失败**（本轮未改动 Rust）；前端 `node --test` **26 pass / 0 fail**（基线 19 + 本轮 7）；`node --check` 全部 `static/*.js` 通过；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace --all-targets` 计数 **51**，与基线持平。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。
