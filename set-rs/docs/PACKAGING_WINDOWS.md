@@ -4,6 +4,13 @@
 因此**不需要** PyInstaller/Nuitka 这类 Python 打包工具。PyInstaller/Nuitka 仅适用于
 仓库根目录保留的旧 Python 版（`sim/`、`web/`），不是当前发布路径。
 
+## 前置依赖（Windows 本地构建 / 运行）
+
+- **Rust 工具链**：通过 [rustup.rs](https://rustup.rs) 安装（`winget install Rustlang.Rustup`）。工作区离线测试依赖本机 Cargo registry 缓存；首次需联网拉取依赖，之后可 `--offline` 重复构建。仓库不随附第三方 crate 源码。
+- **Node（仅检查 / 测试，非构建链）**：CI 用 Node 对 `crates/set-web/static/*.js` 与 HTML 内联脚本做 `node --check`，并运行 `node --test crates/set-web/tests/*.test.js`；桌面壳与 Web 服务二进制运行时**不调用 Node**，也没有 `npm install` / 前端打包步骤。
+- **WebView2 运行时**：Tauri 桌面壳使用系统 WebView2；Windows 10 / 11 一般预装。若窗口无法加载页面，需安装 WebView2 Evergreen Runtime（具体版本与企业分发策略需真机确认）。
+- 前端静态资源（`static/`，含 `terminal.html`、`cond_orders_ui.js`、`trade_feedback_ui.js` 与 vendored 图表库）通过 `rust-embed` 编译进二进制，无需单独拷贝。
+
 ## 1. 命令行单 exe（set-cli）
 
 在 Windows（或交叉编译环境）上：
@@ -39,9 +46,15 @@ set-cli.exe serve --port 9000 --no-open
 # Windows 10/11 一般预装 WebView2 运行时）
 cargo install --locked tauri-cli --version "^2"
 
+# 本地开发运行（调试用，产出未优化二进制；窗口内嵌本地 axum 服务）
+cargo run -p set-desktop --features desktop
+
 # 构建 NSIS 安装包与 MSI
 cargo tauri build
 ```
+
+- 桌面壳启动时在本地 `127.0.0.1` 拉起 axum 服务，实际端口由服务分配，启动 URL 打印到标准错误输出。
+- `cargo check --features desktop -p set-desktop` 可先做编译校验，不必完整打包。
 
 产物通常在：
 
@@ -75,7 +88,16 @@ pyinstaller --onefile --add-data "web;web" -n SET web\server.py
 Nuitka 同理（`python -m nuitka --standalone --include-data-dir=web=web web/server.py`）。
 但该路径不包含 Rust 重写的引擎、交易所与图表终端，**不建议作为发布版本**。
 
-## 5. 发布前检查
+## 5. 常见问题排查（本地构建 / 运行）
+
+- **端口被占用**：`set-cli serve` 可用 `--port` 指定端口（如 `set-cli.exe serve --port 9000 --no-open`）；桌面壳端口由本地服务分配，若启动失败先结束残留 SET 进程后重试。桌面壳如何固定端口当前未配置，需真机确认。
+- **数据 / 配置目录**：解析顺序为 `SET_DATA_DIR` 环境变量 > Windows `%APPDATA%\SET` > `~/.set`。凭据 `credentials.json`、`master.key`、持仓 / 成交 / 风控 / 设置与幂等记录均在此目录；**不要**把该目录、`.env`、日志或 token 提交进仓库。
+- **日志位置**：当前没有文件 logger，运行日志只输出到进程标准错误（stderr）；托盘后台运行时 stderr 的捕获方式受限，具体可见性需真机确认。
+- **杀软误报 / SmartScreen**：安装包与 exe 当前未做代码签名，首次运行可能出现「未知发布者」提示或被杀软拦截；正式分发前需代码签名（见 §3）。
+- **离线 registry 缺插件**：`tauri-plugin-notification` 在离线 registry 无缓存、未引入；原生 OS 通知暂走前端页面 Notification / toast 链路（见 `BACKGROUND_TRAY.md`），需联网补依赖后再接入。
+- **交易所 / 订单类型不支持**：后端返回降级或不支持原因（如条件单仅 Binance、部分成交订单不支持在线改量），前端按后端提示展示并禁用对应操作，不会伪造请求成功。
+
+## 6. 发布前检查
 
 - `cargo test --workspace` 全绿；`python3 scripts/smoke.py` 通过；
 - `cargo build --release` 无错误；

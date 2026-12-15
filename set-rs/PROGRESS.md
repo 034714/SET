@@ -1201,6 +1201,19 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   - 条件单在线改单、成交明细 fee / realized_pnl 聚合展示、超时自动撤单 / 补单、真实联网与交易所联调不在本轮范围；状态数值以交易所回报对账为准。
 - 测试（离线）：`node --test crates/set-web/tests/*.test.js` 7 pass / 0 fail；Rust 测试总数保持 **252 通过、0 失败**（本轮未改 Rust 文件）；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace --all-targets` 历史 warning 计数与基线持平，本轮无新增。
 
+### 改单 / 下单预览纯函数与响应反馈映射（2026-12-15，分支 feat/rust-full-rewrite）
+
+- 范围：继续保持纯前端映射 + 保守门控，不新增真实下单 / 改单请求；本轮未修改任何 Rust 文件。
+- 改动文件：
+  - `crates/set-web/static/trade_feedback_ui.js`（新建，UMD 纯函数，无 DOM / 网络依赖）：`orderPreview`（名义价值、手续费、可选杠杆保证金；非法数量 / 价格返回无效且名义为 0）、`exceedsLimit`（单笔名义与风控上限对比；限额未知或输入非法不判超限）、`valuesUnchanged`（拖拽前后数值逐项相等判定，未变化不触发改单）、`classifyResponse`（成功 / 幂等冲突 / 对账恢复 / 降级 saga / saga 未完成 / 平台不支持 / 普通失败 → 级别、是否确认成功、是否受支持、中文标题与明细）。浏览器挂 `window.TradeFeedbackUI`，Node 走 `module.exports`。
+  - `crates/set-web/tests/trade_feedback_ui.test.js`（新建，6 个 `node:test` 断言）：预览名义 / 手续费 / 保证金、缺杠杆保证金为 null、0 / 负 / NaN 无效、限额判定边界、拖拽未变化判定、saga 未完成必须 `confirmed=false`、降级 saga 为警告而非绿色成功、幂等 / 恢复 / 不支持 / 失败 / 成功分类。
+  - `crates/set-web/static/terminal.html`：引入 `trade_feedback_ui.js`；改单弹窗预览改用 `orderPreview` 并提示是否超单笔风控限额；拖拽止损 / 止盈前后数值未变化时记录日志且不提交改单；`submitAmend` / `submitTrigger` 的响应提示统一走 `classifyResponse`：saga 未完成（502）显示「需人工核对委托」且不刷新列表，降级（撤旧 + 下新）以警告级别提示存在成交空档，平台不支持展示后端原因；仅 `confirmed=true` 后刷新合约 / 条件单列表。
+  - `docs/PACKAGING_WINDOWS.md`：补前置依赖（Rust 工具链与离线 registry 缓存、Node 仅用于检查 / 测试而非构建链、WebView2 运行时）、`cargo run -p set-desktop --features desktop` 本地运行命令，以及端口占用、数据目录 `SET_DATA_DIR` / `%APPDATA%\SET`、无文件 logger、杀软 / SmartScreen、离线缺通知插件、交易所 / 订单类型不支持的排查说明；未真机验证项已标注「需真机确认」。
+- 口径与未建模项：
+  - 保证金预览依赖显式杠杆；本地模拟表单无杠杆字段时保证金返回 null，不臆造杠杆。风控单笔上限从 `/api/risk` 读取后存入前端状态，仅用于预览提示，不替代后端风控拦截。
+  - 真实交易所联网回报、部分成交订单在线改量、条件单在线改单、原生 OS 通知插件接入仍不在本轮范围。
+- 测试（离线）：`node --test crates/set-web/tests/*.test.js` 13 pass / 0 fail（上一轮 7 + 本轮 6）；Rust 测试 **252 通过、0 失败**；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace --all-targets` 计数 80，与基线持平，本轮零新增 warning。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

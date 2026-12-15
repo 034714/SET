@@ -6,6 +6,7 @@
 <title>SET 交易终端</title>
 <script src="/static/vendor/lightweight-charts.js"></script>
 <script src="/static/cond_orders_ui.js"></script>
+<script src="/static/trade_feedback_ui.js"></script>
 <style>
 :root{
   --bg:#0b0f14; --panel:#111821; --panel2:#16202b; --line:#23303c;
@@ -520,6 +521,7 @@ const S={
   drawings:[], selectedDraw:null, drawTool:null, draft:null,
   side:'long', lines:[], live:null, trades:[],
   feeRate:0.001, minNotional:10, oneClick:false,
+  riskMaxNotional:null,
   submitting:false, pendingCid:null,
   // 当前选中、正在拖拽改止损/止盈的未平仓订单；null 表示表单是"新单草稿"。
   activeOrderId:null,
@@ -812,6 +814,10 @@ function commitDragAmend(l){
   const price=roundTick(l.price);
   const rec0=S.trades.find(x=>x.order_id===S.activeOrderId);
   const revert=()=>{ if(rec0){ syncFormFromRecord(rec0); buildLines(); } };
+  // 拖拽后数值未变化：不发起改单请求，直接还原表单 / 线条。
+  const orig=rec0?{price:rec0.entry,qty:rec0.qty,sl:rec0.sl,tp1:rec0.tp1,tp2:rec0.tp2}:null;
+  const current={price:parseFloat($('price').value),qty:parseFloat($('qty').value),sl:parseFloat($('sl').value),tp1:parseFloat($('tp1').value),tp2:parseFloat($('tp2').value)};
+  if(orig&&TradeFeedbackUI.valuesUnchanged(orig,current)){ log('拖拽后价格 / 数量未变化，未提交改单。','warn'); revert(); return; }
   const run=async()=>{
     try{
       const d=await api(`/api/trades/${S.activeOrderId}/amend`,{method:'POST',body:JSON.stringify({[field]:price})});
@@ -1309,9 +1315,10 @@ function openAmendOrder(symbol, orderId, price, qty, side){
     submitAmend(symbol, orderId, np, nq);
   }});
   const preview=()=>{
-    const p=Number($('amendPrice').value)||price;
-    const q=Number($('amendQty').value)||qty;
-    $('amendPreview').textContent=`改后名义约 ${fmtNum(p*q,2)}（计价币，仅供风控口径预览）`;
+    const next=TradeFeedbackUI.orderPreview({qty:Number($('amendQty').value)||qty, price:Number($('amendPrice').value)||price, feeRate:S.feeRate});
+    if(!next.valid){ $('amendPreview').textContent=next.reason; return; }
+    const over=TradeFeedbackUI.exceedsLimit(next.notional,S.riskMaxNotional);
+    $('amendPreview').textContent=`改后名义约 ${fmtNum(next.notional,2)}（计价币，仅供风控口径预览）${over?'；已超单笔风控限额，请先调整数量或价格':''}`;
   };
   $('amendPrice').oninput=preview;
   $('amendQty').oninput=preview;
@@ -1333,22 +1340,10 @@ async function submitAmend(symbol, orderId, newPrice, newQty){
       }),
     });
     const d=await r.json().catch(()=>({}));
-    if(!r.ok){
-      if(d.saga_incomplete){
-        notify('改单未完成（需人工核对）', `旧单 ${d.old_order_id||'—'}；新单 ${d.new_client_order_id||'—'}：${d.error||''}`, 'err');
-      } else {
-        notify('改单失败', d.error||('HTTP '+r.status), 'err');
-      }
-      S.futPendingCid=null;
-      return;
-    }
-    if(d.degraded){
-      notify('已撤旧单并重新下单', `旧单 ${d.old_order_id||'—'} → 新单 ${d.new_order_id||'—'}`, 'ok');
-    } else {
-      notify('挂单已修改', `订单 ${d.new_order_id||orderId}`, 'ok');
-    }
+    const fb=TradeFeedbackUI.classifyResponse(r.status,d);
+    notify(fb.title, fb.detail||d.error||('HTTP '+r.status), fb.level);
     S.futPendingCid=null;
-    queryFutures();
+    if(fb.confirmed) queryFutures();
   }catch(e){
     S.futPendingCid=null;
     notify('改单失败', e.message, 'err');
@@ -1412,15 +1407,10 @@ async function submitTrigger(symbol, closeSide, positionSide, qty, triggerPrice,
       }),
     });
     const d=await r.json().catch(()=>({}));
-    if(!r.ok){
-      notify('条件单未提交', d.error||('HTTP '+r.status), 'err');
-      S.futPendingCid=null;
-      return;
-    }
-    notify('条件单已提交', `${symbol} ${d.kind||kind} 触发价 ${fmtPrice(triggerPrice)}`, 'ok');
+    const fb=TradeFeedbackUI.classifyResponse(r.status,d);
+    notify(fb.title, fb.detail||d.error||('HTTP '+r.status), fb.level);
     S.futPendingCid=null;
-    queryFutures();
-    queryTriggers(false);
+    if(fb.confirmed){ queryFutures(); queryTriggers(false); }
   }catch(e){
     S.futPendingCid=null;
     notify('条件单失败', e.message, 'err');
@@ -1804,6 +1794,7 @@ async function api(path,opts){ const r=await fetch(path,Object.assign({headers:{
 async function loadRisk(){
   try{
     const d=await api('/api/risk'); const l=d.limits||{};
+    S.riskMaxNotional = TradeFeedbackUI.finiteNumber(l.max_order_notional);
     const btn=$('killBtn');
     if(d.kill_switch){
       $('riskStatus').innerHTML='<b style="color:#ff8a8a">已熔断：禁止新开仓</b>';
