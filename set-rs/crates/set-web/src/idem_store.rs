@@ -387,4 +387,60 @@ mod tests {
         assert_eq!(decide(Some(&failed), now), IdemDecision::Allow);
         assert_eq!(decide(None, now), IdemDecision::Allow);
     }
+
+    #[test]
+    fn saga_incomplete_keeps_inflight_and_persists_ids() {
+        let dir = temp_dir("saga");
+        let path = dir.join("futures_idem.json");
+        let now = 1_700_000_000i64;
+        {
+            let mut store = IdemStore::new(path.clone());
+            let rec = IdemRecord::new(
+                "binance", "BTCUSDT", "cid-s", "BUY", 0.1, 100.0, "BOTH", false, now,
+            );
+            store.upsert(rec);
+            store.set_saga(
+                "binance",
+                "cid-s",
+                Some("old-1".into()),
+                Some("new-cid-1".into()),
+                true,
+                now,
+            );
+            store.set_status("binance", "cid-s", IdemStatus::InFlight, now);
+            store.save().unwrap();
+        }
+        let loaded = IdemStore::load(path);
+        let r = loaded.get("binance", "cid-s").unwrap();
+        assert_eq!(r.status, IdemStatus::InFlight);
+        assert_eq!(r.old_order_id, Some("old-1".into()));
+        assert_eq!(r.new_order_id, Some("new-cid-1".into()));
+        assert!(r.degraded);
+        assert_eq!(loaded.len(), 1);
+        // Saga 未完成：窗口内重放走对账，保守阻止重复撤旧 / 下新。
+        assert_eq!(decide(Some(r), now), IdemDecision::Reconcile);
+    }
+
+    #[test]
+    fn successful_replay_keeps_receipt_without_second_record() {
+        let dir = temp_dir("replay");
+        let path = dir.join("futures_idem.json");
+        let now = 1_700_000_000i64;
+        let mut store = IdemStore::new(path);
+        store.upsert(IdemRecord::new(
+            "binance", "BTCUSDT", "cid-r", "BUY", 0.1, 100.0, "BOTH", false, now,
+        ));
+        let receipt = serde_json::json!({"order_id": "o-1", "status": "FILLED"});
+        store.set_success("binance", "cid-r", receipt, now);
+
+        // 同单号重放命中缓存：不产生第二条记录，回执保留，决策为 Cached。
+        assert_eq!(store.len(), 1);
+        let r = store.get("binance", "cid-r").unwrap();
+        assert_eq!(r.status, IdemStatus::Success);
+        assert_eq!(
+            r.receipt.as_ref().unwrap()["order_id"],
+            serde_json::json!("o-1")
+        );
+        assert_eq!(decide(Some(r), now), IdemDecision::Cached);
+    }
 }

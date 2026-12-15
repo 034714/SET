@@ -731,4 +731,98 @@ mod tests {
         filled.reconcile_from_order(&p, 3);
         assert_eq!(filled.status, CondStatus::Filled);
     }
+
+    #[test]
+    fn lifecycle_fill_progression_updates_qty_avg_and_remaining() {
+        let now = 1_700_000_000i64;
+        let mut r = sample(CondStatus::Pending, now);
+        r.status = transition(r.status, CondEvent::SubmitOk).unwrap();
+        r.status = transition(r.status, CondEvent::Triggered).unwrap();
+        assert_eq!(r.status, CondStatus::Triggered);
+        // 触发事件本身不产生成交数量。
+        assert_eq!(r.filled_qty, 0.0);
+
+        r.apply_fill(0.4, 100.0, 0.01, -0.5, now + 1);
+        r.status = transition(r.status, CondEvent::PartialFill).unwrap();
+        assert_eq!(r.status, CondStatus::PartiallyFilled);
+        assert!((r.filled_qty - 0.4).abs() < 1e-9);
+        assert!((r.qty - r.filled_qty - 0.6).abs() < 1e-9);
+        assert!((r.avg_fill_price.unwrap() - 100.0).abs() < 1e-9);
+
+        r.apply_fill(0.6, 110.0, 0.015, 1.0, now + 2);
+        r.status = transition(r.status, CondEvent::Filled).unwrap();
+        assert_eq!(r.status, CondStatus::Filled);
+        assert!((r.filled_qty - 1.0).abs() < 1e-9);
+        assert!((r.qty - r.filled_qty).abs() < 1e-9);
+        assert!((r.avg_fill_price.unwrap() - 106.0).abs() < 1e-9);
+        assert!((r.fee.unwrap() - 0.025).abs() < 1e-12);
+        assert!((r.realized_pnl.unwrap() - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn terminal_states_reject_lifecycle_events() {
+        for st in [
+            CondStatus::Filled,
+            CondStatus::Canceled,
+            CondStatus::Rejected,
+        ] {
+            for ev in [
+                CondEvent::Triggered,
+                CondEvent::PartialFill,
+                CondEvent::Filled,
+                CondEvent::CancelOk,
+            ] {
+                assert!(transition(st, ev).is_err(), "{:?} + {:?}", st, ev);
+            }
+        }
+        // Unknown 不接受任何生命周期事件直接推进。
+        for ev in [
+            CondEvent::Triggered,
+            CondEvent::PartialFill,
+            CondEvent::Filled,
+            CondEvent::CancelRequested,
+            CondEvent::CancelOk,
+        ] {
+            assert!(transition(CondStatus::Unknown, ev).is_err());
+        }
+    }
+
+    #[test]
+    fn persistence_preserves_status_fill_fee_pnl() {
+        let dir = temp_dir("fill-persist");
+        let path = dir.join("conditional_orders.json");
+        let now = 1_700_000_000i64;
+        {
+            let mut store = TriggerStore::new(path.clone());
+            let mut r = sample(CondStatus::PartiallyFilled, now);
+            r.apply_fill(0.5, 100.0, 0.02, -1.0, now + 1);
+            store.upsert(r);
+            store.save().unwrap();
+        }
+        let loaded = TriggerStore::load(path);
+        let r = loaded.get("binance", "cid-1").unwrap();
+        assert_eq!(r.status, CondStatus::PartiallyFilled);
+        assert!((r.filled_qty - 0.5).abs() < 1e-9);
+        assert!((r.avg_fill_price.unwrap() - 100.0).abs() < 1e-9);
+        assert!((r.fee.unwrap() - 0.02).abs() < 1e-12);
+        assert!((r.realized_pnl.unwrap() - (-1.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reconcile_keeps_unknown_without_fill_evidence() {
+        let mut r = sample(CondStatus::Unknown, 1);
+        let o = order("NEW", 0.0, 0.0, "oid-x");
+        let changed = r.reconcile_from_order(&o, 2);
+        assert!(changed);
+        assert_eq!(r.status, CondStatus::Unknown);
+        assert_eq!(r.filled_qty, 0.0);
+        assert_eq!(r.exchange_order_id.as_deref(), Some("oid-x"));
+
+        // 已有成交数量、回报缺均价时，不用空均价覆盖本地汇总。
+        let mut p = sample(CondStatus::PartiallyFilled, 1);
+        p.apply_fill(0.4, 100.0, 0.01, -0.5, 2);
+        let weak = order("PARTIALLY_FILLED", 0.1, 0.0, "oid-y");
+        p.reconcile_from_order(&weak, 3);
+        assert!((p.filled_qty - 0.4).abs() < 1e-9);
+    }
 }

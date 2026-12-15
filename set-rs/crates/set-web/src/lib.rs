@@ -3946,6 +3946,12 @@ mod futures_order_req_tests {
     }
 
     #[test]
+    fn amendable_order_blocks_rejected_expired_orders() {
+        assert!(amendable_order(&sample_order("REJECTED", 0.0)).is_err());
+        assert!(amendable_order(&sample_order("EXPIRED", 0.0)).is_err());
+    }
+
+    #[test]
     fn amend_plan_keeps_old_side_and_unmodified_fields() {
         let old = sample_order("NEW", 0.0);
         let plan = amend_plan(&old, Some(60200.0), None).unwrap();

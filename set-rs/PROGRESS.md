@@ -1214,6 +1214,18 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   - 真实交易所联网回报、部分成交订单在线改量、条件单在线改单、原生 OS 通知插件接入仍不在本轮范围。
 - 测试（离线）：`node --test crates/set-web/tests/*.test.js` 13 pass / 0 fail（上一轮 7 + 本轮 6）；Rust 测试 **252 通过、0 失败**；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace --all-targets` 计数 80，与基线持平，本轮零新增 warning。
 
+### 后端边界补测：条件单状态机 / 改单 saga / 幂等重放 / 对账（2026-12-15，分支 feat/rust-full-rewrite）
+
+- 范围：以新增离线单元测试为主，未改动生产代码、未引入依赖、未联网、未触发真实下单；本轮未发现需要修复的真实 bug。
+- 改动文件（均为 `#[cfg(test)]` 测试模块内新增用例）：
+  - `crates/set-web/src/trigger_store.rs`（4 个用例）：Pending→Triggered→PartiallyFilled→Filled 的成交数量 / 加权均价 / 剩余量递进；触发事件不产生成交；终态（Filled / Canceled / Rejected）与 Unknown 拒绝生命周期事件推进；成交数量 / 均价 / 手续费 / 已实现盈亏持久化重载一致；无成交证据时 Unknown 保留、不臆造成交，已有成交汇总不被缺均价回报覆盖。
+  - `crates/set-web/src/idem_store.rs`（2 个用例）：saga 未完成记录保持 InFlight，旧 / 新订单号与 degraded 标记持久化重载后保留，窗口内重放走 Reconcile；成功回执重放不产生第二条记录、回执保留、决策为 Cached。
+  - `crates/set-web/src/lib.rs`（1 个用例）：被拒绝 / 已失效（REJECTED / EXPIRED）订单拒绝在线改单。
+- 口径与离线未覆盖项：
+  - 改单 saga 的「撤旧成功但下新失败 → 502 / InFlight / 人工补单」「撤旧失败不继续下新」分支位于 axum 路由内，当前 `FutClient` 由凭据构建、无 trait mock 注入；本轮通过幂等存储状态与 `amendable_order` 前置校验覆盖可离线部分，路由级编排与真实 HTTP 超时 / 重试时序需联网或补 mock client 后验证。
+  - 成交明细 fee / realized_pnl 聚合沿用 `apply_fill` 既有加权口径；对账委托回报仅带 executed_qty / avg_price，不含逐笔成交明细，未硬造聚合字段。
+- 测试（离线）：Rust 工作区 **259 通过、0 失败**（broker 49、core 11、data 5、decision 20、engine 13、exchange 115、web 46；web 较上轮 39 +7）；前端 `node --test` 13 pass / 0 fail；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace --all-targets` 计数 80，与基线持平，新增测试代码零 warning。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。
