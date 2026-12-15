@@ -84,6 +84,16 @@ node --test crates/set-web/tests/*.test.js
 - `.github/workflows/release.yml`：仅 `v*` tag 推送时创建 GitHub Release 并附带 CLI 与桌面安装包；手动 `workflow_dispatch` 只产出 artifact，不创建 Release。
 - **Artifact 与 Release 的区别**：artifact 是工作流临时产物，供下载调试；Release 是 tag 对应的正式版本页面。
 
+## 下载与安装
+
+正式版本在 [GitHub Releases](https://github.com/034714/SET/releases) 发布：
+
+- Windows 桌面安装包：`SET_<版本>_x64-setup.exe`（NSIS，当前用户安装）与 `SET_<版本>_x64_en-US.msi`；首次运行需 WebView2（安装器可自动引导下载）。
+- Windows 免安装 CLI：`SET-windows-x86_64.zip`（解压后运行 `SET.exe`）。
+- Linux CLI：`SET-linux-x86_64.tar.gz`。
+
+未发布 tag 时，可在 [Actions](https://github.com/034714/SET/actions) 对应工作流的 artifact 中下载构建产物（非正式 Release）。桌面端首次启动会在数据目录生成配置；凭据加密存储，请勿提交。
+
 ## 免责声明
 
 本项目仅用于编程学习、策略研究与模拟交易，不提供任何收益承诺，不构成投资建议、经纪服务或交易指令。加密货币及衍生品交易风险极高，可能导致本金全部损失；真实交易的盈亏与后果由使用者自行承担。默认 `allow_trading = false`（只读），开启真实交易前请确认合规性与自身风险承受能力。许可证见 [LICENSE](LICENSE)。

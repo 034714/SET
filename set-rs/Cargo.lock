@@ -3111,7 +3111,7 @@ dependencies = [
 
 [[package]]
 name = "set-broker"
-version = "0.1.0"
+version = "2026.12.15"
 dependencies = [
  "serde",
  "set-core",
@@ -3119,7 +3119,7 @@ dependencies = [
 
 [[package]]
 name = "set-cli"
-version = "0.1.0"
+version = "2026.12.15"
 dependencies = [
  "set-broker",
  "set-core",
@@ -3132,14 +3132,14 @@ dependencies = [
 
 [[package]]
 name = "set-core"
-version = "0.1.0"
+version = "2026.12.15"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "set-data"
-version = "0.1.0"
+version = "2026.12.15"
 dependencies = [
  "csv",
  "set-core",
@@ -3148,7 +3148,7 @@ dependencies = [
 
 [[package]]
 name = "set-decision"
-version = "0.1.0"
+version = "2026.12.15"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -3161,7 +3161,7 @@ dependencies = [
 
 [[package]]
 name = "set-desktop"
-version = "0.1.0"
+version = "2026.12.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -3175,7 +3175,7 @@ dependencies = [
 
 [[package]]
 name = "set-engine"
-version = "0.1.0"
+version = "2026.12.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -3186,7 +3186,7 @@ dependencies = [
 
 [[package]]
 name = "set-exchange"
-version = "0.1.0"
+version = "2026.12.15"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -3199,7 +3199,7 @@ dependencies = [
 
 [[package]]
 name = "set-web"
-version = "0.1.0"
+version = "2026.12.15"
 dependencies = [
  "axum",
  "ring",
