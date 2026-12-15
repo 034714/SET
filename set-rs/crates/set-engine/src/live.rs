@@ -550,7 +550,7 @@ impl LiveEngine {
     pub fn feed(&mut self, bars: &[Bar]) {
         let n = bars.len();
         for (idx, bar) in bars.iter().enumerate() {
-            self.process_bar(bar.clone());
+            self.process_bar(*bar);
             if idx + 1 < n {
                 self.generate_signal();
             }
@@ -600,7 +600,7 @@ mod tests {
             Box::new(EmaStrategy::new(9, 21, 14)),
         );
         for (i, b) in bars.iter().enumerate() {
-            live.process_bar(b.clone());
+            live.process_bar(*b);
             if i + 1 < bars.len() {
                 live.generate_signal();
             }
@@ -665,7 +665,7 @@ mod tests {
         );
         let mut total_exits = 0;
         for (i, b) in bars.iter().enumerate() {
-            let exits = live.process_bar(b.clone());
+            let exits = live.process_bar(*b);
             total_exits += exits.len();
             if i + 1 < bars.len() {
                 live.generate_signal();

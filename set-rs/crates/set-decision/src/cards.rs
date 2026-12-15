@@ -138,7 +138,7 @@ impl CardStore {
                 }
             }
         }
-        cards.sort_by(|a, b| b.created_time.cmp(&a.created_time));
+        cards.sort_by_key(|c| std::cmp::Reverse(c.created_time));
         cards
     }
 

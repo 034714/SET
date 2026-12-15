@@ -77,11 +77,7 @@ impl BarSource for CsvBarSource {
             .has_headers(true)
             .from_path(&self.path)?;
 
-        let headers: Vec<String> = reader
-            .headers()?
-            .iter()
-            .map(|h| normalize_header(h))
-            .collect();
+        let headers: Vec<String> = reader.headers()?.iter().map(normalize_header).collect();
 
         let idx = |names: &[&str]| -> Result<usize, DataError> {
             names

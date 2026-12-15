@@ -1812,7 +1812,7 @@ impl FutClient {
 }
 
 /// 凭据闸门：未配置 → 409。
-fn require_cred<'a>(st: &AppState, ex: &str) -> Result<StoredCred, (StatusCode, Json<Value>)> {
+fn require_cred(st: &AppState, ex: &str) -> Result<StoredCred, (StatusCode, Json<Value>)> {
     let cred = { st.credentials.lock().unwrap().get(ex) };
     match cred {
         Some(cred) => Ok(cred),
@@ -2468,7 +2468,7 @@ async fn account_futures_order(
                     spec.order_size_min,
                     spec.order_size_max,
                 )
-                .map_err(|msg| bad(msg))?,
+                .map_err(bad)?,
             );
         }
     } else if ex == "okx" {
@@ -3652,7 +3652,7 @@ pub async fn serve(data_dir: PathBuf, addr: &str) -> std::io::Result<()> {
     eprintln!("SET 控制台已启动: http://{addr}");
     axum::serve(listener, app)
         .await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+        .map_err(std::io::Error::other)
 }
 
 /// 在随机本地端口启动控制台（供 Tauri 桌面壳使用），返回实际端口。

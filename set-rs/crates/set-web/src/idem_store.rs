@@ -246,7 +246,7 @@ impl IdemStore {
     /// 原子写：序列化到临时文件，删除目标后 rename；写入失败由调用方降级处理。
     pub fn save(&self) -> io::Result<()> {
         let mut list: Vec<&IdemRecord> = self.records.values().collect();
-        list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        list.sort_by_key(|r| r.created_at);
         let text = serde_json::to_string_pretty(&list)?;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;

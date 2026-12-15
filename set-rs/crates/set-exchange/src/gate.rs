@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use set_core::model::Bar;
 
 use crate::crypto::{hex_lower, hmac_sha512, sha512};
-use crate::http::{build_client, get_json, ms_to_sec};
+use crate::http::{build_client, get_json};
 use crate::market::MarketData;
 use crate::private::{Balance, OrderReceipt, PrivateConfig, PrivateTrading};
 use crate::types::{ExchangeError, Symbol};

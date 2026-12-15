@@ -16,7 +16,7 @@
 //! 2. 在 `tauri.conf.json` 的 `plugins.updater` 填入公钥与更新清单地址
 //!    （可参考 `tauri.conf.updater.example.json`）；
 //! 3. 引入 `tauri-plugin-updater` 并在 setup 中注册，发布时用私钥签名安装包。
-//! 未配置签名密钥与更新源时，更新功能不会生效，也不影响启动。
+//!    未配置签名密钥与更新源时，更新功能不会生效，也不影响启动。
 
 #[cfg(feature = "desktop")]
 use std::sync::Arc;

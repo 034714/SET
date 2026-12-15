@@ -49,17 +49,12 @@ impl TradingMode {
 /// - [`LiveConfirm::None`]：不弹二次确认（仍需手动切换模式；熔断与密钥安全保留）；
 /// - [`LiveConfirm::Single`]：一次明确确认（默认）；
 /// - [`LiveConfirm::Double`]：两次确认（最保守）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LiveConfirm {
     None,
+    #[default]
     Single,
     Double,
-}
-
-impl Default for LiveConfirm {
-    fn default() -> Self {
-        LiveConfirm::Single
-    }
 }
 
 impl LiveConfirm {

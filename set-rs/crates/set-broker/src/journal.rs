@@ -341,11 +341,9 @@ impl TradeJournal {
             if !r.is_closed() {
                 position_notional += r.qty * r.entry.abs();
             } else if let Some(ct) = r.closed_time {
-                if ct >= day_start {
-                    if r.sl > 0.0 {
-                        let risk_per_unit = (r.entry - r.sl).abs();
-                        realized_pnl_today += r.net_r.unwrap_or(0.0) * r.qty * risk_per_unit;
-                    }
+                if ct >= day_start && r.sl > 0.0 {
+                    let risk_per_unit = (r.entry - r.sl).abs();
+                    realized_pnl_today += r.net_r.unwrap_or(0.0) * r.qty * risk_per_unit;
                 }
             }
         }
@@ -474,13 +472,13 @@ mod tests {
     fn performance_drawdown_and_profit_factor() {
         let mut j = TradeJournal::new();
         // 平仓序列（按时间）：+2, -1, +3。权益 2,1,4；峰值 2→1 回撤 1。
-        let mut r1 = rec(1);
+        let r1 = rec(1);
         j.open(r1);
         j.close(1, 105., 1000, "止盈", 2.0);
-        let mut r2 = rec(2);
+        let r2 = rec(2);
         j.open(r2);
         j.close(2, 95., 2000, "止损", -1.0);
-        let mut r3 = rec(3);
+        let r3 = rec(3);
         j.open(r3);
         j.close(3, 110., 3000, "止盈", 3.0);
 
@@ -498,7 +496,7 @@ mod tests {
 
         // 无亏损时 profit_factor 为 None（不除零）。
         let mut j2 = TradeJournal::new();
-        let mut a = rec(1);
+        let a = rec(1);
         j2.open(a);
         j2.close(1, 105., 1000, "止盈", 1.0);
         assert!(j2.performance().profit_factor.is_none());

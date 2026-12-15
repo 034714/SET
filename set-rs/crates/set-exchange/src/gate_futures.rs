@@ -192,7 +192,7 @@ pub fn gate_size_from_qty(qty: f64, multiplier: f64, min: f64, max: f64) -> Resu
     }
     let raw = qty / multiplier;
     let size = raw.round();
-    if (raw - size as f64).abs() > 1e-6 {
+    if (raw - size).abs() > 1e-6 {
         return Err("数量不是合约最小步长的整数倍（每张=quanto_multiplier 个币）".into());
     }
     let size = size as i64;

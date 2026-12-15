@@ -393,7 +393,7 @@ async fn run_loop(
                 .max()
                 .unwrap_or(0)
                 + 1;
-            for mut rec in fresh.to_vec() {
+            for mut rec in fresh.iter().cloned() {
                 rec.order_id = next_id;
                 next_id += 1;
                 journal.open(rec);
