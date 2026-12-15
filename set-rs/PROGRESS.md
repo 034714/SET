@@ -3,7 +3,7 @@
 > 分支：`feat/rust-full-rewrite`。目标：把 Python 版 Self-Evolving Trader 迁移为
 > 多交易所、可模拟/实盘、带美观 GUI、可打包为 Windows 单 exe 的 Rust 实现。
 >
-> 本文档随迭代更新；最后更新：2026-12-14。
+> 本文档随迭代更新；最后更新：2026-12-15。
 
 ## 1. 当前状态（可编译、可测试、CI 绿）
 
@@ -1347,6 +1347,20 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
 - `terminal.html` 薄接线：pointerdown 进入 preview 态，pointermove 经 `buildPreview` 更新提示（数量 / 名义 / 手续费 / 风险金额 / 盈亏比 / 校验原因），pointerup 走既有 `commitDragAmend` 改单路径或既有 `confirmOrder` 下单确认与风控闸门；未复制既有 `validateOrder` / 提交状态 / 反馈模块逻辑。
 - 测试（node:test，4 例）：换算边界（零 / 负数量、非法价格、tick 吸附、像素价格互逆）；风险金额与盈亏比（多 / 空对称、缺止损为空）；超限 / 线序错误 / 精度未取整；状态迁移与失败不丢单号、retry 回 draft。
 - **需真机 / 浏览器人工验证**：无头环境无法验证真实鼠标拖拽命中与 lightweight-charts 坐标换算；指针事件绑定保持简单，真实拖拽体验、tip 定位、改单二次确认交互需在浏览器回归。请求失败的线上表现仍沿用既有反馈模块与表单还原逻辑。
+
+### 条件单部分成交展示纯函数（2026-12-15，分支 feat/rust-full-rewrite）
+
+- 接入点 / 前端变化：`cond_orders_ui.js` 新增纯函数 `fillInfo({qty, filledQty, avgPrice, status})`，复用既有 `fillProgress / fillPercent / normalizeStatus / statusMeta`；输出 `valid, executed, remaining, avgPrice, percent, progress, state(filled/partial/open/invalid), text, reason`。`terminal.html` 的 `renderTriggers` 用其结果渲染剩余量标签与状态 tooltip；未新增撤单 / 补单按钮，未引入网络请求。
+- 边界：数量非正 → `invalid`，executed / remaining 归零；负成交截断为 0；超量成交剩余截断为 0、进度 100%；均价缺失或非正 → `null`；状态文案沿用状态元数据，未知状态不臆造成交。
+- 测试：node:test 新增 5 例（全部成交、部分成交剩余与均价、尚未成交、数量非法防御、均价缺失 / 负成交 / 超量截断）；前端套件 45 pass / 0 fail。
+- 门禁实测：Rust 284 pass / 0 fail（本轮无 Rust 改动，基线持平）；clippy 51 告警（基线持平，新增零告警）；fmt 干净；HTML 内联脚本 `node --check` 通过。
+- 未接入：不做自动撤单 / 补单；部分成交均价与剩余量以交易所回报字段为准，离线不覆盖真实成交口径；浏览器真机展示未验证。
+
+### 文档精简与 Release 工作流补强（2026-12-15，分支 feat/rust-full-rewrite）
+
+- 旧 Python README 整体归档至 `docs/legacy-python/README.md`；根 README 重写为 Rust workspace + axum + rust-embed + Tauri 2 现状（能力、架构、命令、数据目录与密钥安全、交易所支持状态、测试打包与免责声明）；新增 issue / PR 模板；`docs/` 旧 Python 设计文档顶部加现状提示横幅，指向根 README，未大改内部描述。
+- `release.yml` 新增 Tauri Windows 构建作业（NSIS `.exe` + MSI `.msi` artifact，`if-no-files-found: error`）；Release 创建步骤仅在 `refs/tags/v*` 执行，手动 `workflow_dispatch` 只产出 artifact、不建 Release；仅使用内置 `GITHUB_TOKEN`，未引入额外密钥步骤。
+- 未实机验证：Windows Tauri 编译与打包在 Linux 环境无法运行；YAML 经 `python3 -c yaml.safe_load` 解析通过（本机无 actionlint）。
 
 ## 6. 提交与 CI
 

@@ -63,3 +63,66 @@ test('撤单 title 优先级：状态不可撤 > 无单号 > 只读 > 可撤', (
   assert.match(UI.cancelTitle('pending', true, false), /只读/);
   assert.match(UI.cancelTitle('pending', true, true), /撤销该条件单/);
 });
+
+test('fillInfo：全部成交，剩余为 0，均价保留', () => {
+  const info = UI.fillInfo({ qty: 2, filledQty: 2, avgPrice: 101.5, status: 'filled' });
+  assert.equal(info.valid, true);
+  assert.equal(info.state, 'filled');
+  assert.equal(info.executed, 2);
+  assert.equal(info.remaining, 0);
+  assert.equal(info.avgPrice, 101.5);
+  assert.equal(info.percent, 100);
+  assert.equal(info.progress, 1);
+  assert.match(info.reason, /全部成交/);
+});
+
+test('fillInfo：部分成交，剩余量与均价进入原因文案', () => {
+  const info = UI.fillInfo({ qty: 4, filledQty: 1.5, avgPrice: 98.2, status: 'partially_filled' });
+  assert.equal(info.state, 'partial');
+  assert.equal(info.executed, 1.5);
+  assert.equal(info.remaining, 2.5);
+  assert.equal(info.avgPrice, 98.2);
+  assert.equal(info.percent, 38);
+  assert.match(info.reason, /部分成交，剩余 2\.5/);
+  assert.match(info.reason, /均价 98\.2/);
+});
+
+test('fillInfo：尚未成交时剩余等于总量，状态文案沿用状态元数据', () => {
+  const info = UI.fillInfo({ qty: 3, filledQty: 0, avgPrice: null, status: 'pending' });
+  assert.equal(info.state, 'open');
+  assert.equal(info.executed, 0);
+  assert.equal(info.remaining, 3);
+  assert.equal(info.avgPrice, null);
+  assert.equal(info.percent, 0);
+  assert.equal(info.text, '待触发');
+  assert.match(info.reason, /尚未成交/);
+});
+
+test('fillInfo：数量为 0、缺失或非法时返回 invalid 且不抛错', () => {
+  for (const bad of [0, -1, '', 'abc', null, undefined]) {
+    const info = UI.fillInfo({ qty: bad, filledQty: 1, avgPrice: 100, status: 'pending' });
+    assert.equal(info.valid, false, String(bad));
+    assert.equal(info.state, 'invalid');
+    assert.equal(info.executed, 0);
+    assert.equal(info.remaining, 0);
+    assert.equal(info.avgPrice, null);
+    assert.equal(info.percent, 0);
+    assert.match(info.reason, /数量/);
+  }
+});
+
+test('fillInfo：均价缺失返回 null；负成交截断为 0；超量成交剩余截断为 0', () => {
+  const noAvg = UI.fillInfo({ qty: 2, filledQty: 1, avgPrice: 0, status: 'partially_filled' });
+  assert.equal(noAvg.avgPrice, null);
+  assert.match(noAvg.reason, /均价缺失/);
+
+  const negFilled = UI.fillInfo({ qty: 2, filledQty: -1, status: 'pending' });
+  assert.equal(negFilled.executed, 0);
+  assert.equal(negFilled.remaining, 2);
+  assert.equal(negFilled.state, 'open');
+
+  const overFilled = UI.fillInfo({ qty: 2, filledQty: 5, avgPrice: 50, status: 'filled' });
+  assert.equal(overFilled.remaining, 0);
+  assert.equal(overFilled.state, 'filled');
+  assert.equal(overFilled.percent, 100);
+});

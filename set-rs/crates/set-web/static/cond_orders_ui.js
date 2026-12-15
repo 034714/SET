@@ -68,6 +68,82 @@
     return Math.round(fillProgress(qty, filledQty) * 100);
   }
 
+  function finiteNumber(value) {
+    var n = Number(value);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  /**
+   * 部分成交概况（纯计算，无 DOM / 无网络）。
+   *
+   * @param {Object} opts
+   * @param {number|string} opts.qty         委托总量
+   * @param {number|string} opts.filledQty   已成交量
+   * @param {number|string} [opts.avgPrice] 成交均价（缺失 / 非正数返回 null）
+   * @param {string} [opts.status]           后端 CondStatus 字符串
+   * @returns {{valid:boolean, executed:number, remaining:number, avgPrice:number|null,
+   *   percent:number, progress:number, state:string, text:string, reason:string}}
+   *
+   * state: `filled` 全部成交 / `partial` 部分成交 / `open` 尚未成交 / `invalid` 数量无效。
+   */
+  function fillInfo(opts) {
+    opts = opts || {};
+    var q = finiteNumber(opts.qty);
+    var f = finiteNumber(opts.filledQty);
+    var avgRaw = Number(opts.avgPrice);
+    var avgPrice = Number.isFinite(avgRaw) && avgRaw > 0 ? avgRaw : null;
+    var status = normalizeStatus(opts.status);
+    var meta = statusMeta(status);
+
+    if (!(q > 0)) {
+      return {
+        valid: false,
+        executed: 0,
+        remaining: 0,
+        avgPrice: null,
+        percent: 0,
+        progress: 0,
+        state: 'invalid',
+        text: '数量无效',
+        reason: '委托数量缺失或非正数，无法计算成交进度',
+      };
+    }
+
+    var executed = Math.max(0, f);
+    var remaining = Math.max(0, q - executed);
+    var progress = fillProgress(q, executed);
+    var percent = fillPercent(q, executed);
+
+    var state;
+    var text;
+    var reason;
+    if (executed >= q) {
+      state = 'filled';
+      text = '已成交';
+      reason = avgPrice != null ? '全部成交，均价 ' + avgPrice : '全部成交';
+    } else if (executed > 0) {
+      state = 'partial';
+      text = meta.label === '部分成交' ? '部分成交' : meta.label;
+      reason = '部分成交，剩余 ' + remaining + (avgPrice != null ? '，均价 ' + avgPrice : '，均价缺失');
+    } else {
+      state = 'open';
+      text = meta.label;
+      reason = '尚未成交';
+    }
+
+    return {
+      valid: true,
+      executed: executed,
+      remaining: remaining,
+      avgPrice: avgPrice,
+      percent: percent,
+      progress: progress,
+      state: state,
+      text: text,
+      reason: reason,
+    };
+  }
+
   /** 当前状态是否允许发起撤单（仅状态门控；单号与交易开关由调用方再校验）。 */
   function cancellable(status) {
     return CANCELLABLE.indexOf(normalizeStatus(status)) !== -1;
@@ -99,6 +175,7 @@
     statusMeta: statusMeta,
     fillProgress: fillProgress,
     fillPercent: fillPercent,
+    fillInfo: fillInfo,
     cancellable: cancellable,
     amendable: amendable,
     cancelTitle: cancelTitle,

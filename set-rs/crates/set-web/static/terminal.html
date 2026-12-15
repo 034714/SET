@@ -1441,16 +1441,18 @@ function renderTriggers(){
     const canCancel=ui.cancellable(st)&&!!oid&&canTrade;
     const reason=r.failure_reason||r.last_error||'';
     const sideTag=r.side==='SELL'?'<span class="tag short">卖</span>':'<span class="tag long">买</span>';
-    const pct=ui.fillPercent(r.qty, r.filled_qty);
-    const showBar=(st==='partially_filled'||st==='filled');
+    const info=ui.fillInfo({qty:r.qty, filledQty:r.filled_qty, avgPrice:r.avg_fill_price, status:st});
+    const pct=info.percent;
+    const showBar=(info.state==='partial'||info.state==='filled');
+    const remainingTag=info.state==='partial'?`（剩 ${fmtNum(info.remaining,4)}）`:'';
     const fillCell=showBar
       ? `<div style="display:flex;align-items:center;gap:6px;min-width:96px">
           <div style="flex:1;height:5px;background:var(--line);border-radius:3px;overflow:hidden">
             <div style="width:${pct}%;height:100%;background:${meta.color}"></div>
           </div><span class="mini">${pct}%</span>
-        </div><div class="mini">${fmtNum(r.filled_qty,4)} / ${fmtNum(r.qty,4)}</div>`
+        </div><div class="mini">${fmtNum(info.executed,4)} / ${fmtNum(r.qty,4)}${remainingTag}</div>`
       : fmtNum(r.filled_qty,4);
-    const statusCell=`<span style="color:${meta.color}">${meta.label}</span>${meta.hint?`<div class="mini" style="color:${meta.color}">${esc(meta.hint)}</div>`:''}`;
+    const statusCell=`<span style="color:${meta.color}" title="${esc(info.reason)}">${meta.label}</span>${meta.hint?`<div class="mini" style="color:${meta.color}">${esc(meta.hint)}</div>`:''}`;
     return `<tr data-cid="${reconAttr(r.client_order_id||'')}" data-tid="${reconAttr(r.id)}" title="客户端单号 ${esc(r.client_order_id||'—')}">
       <td>${esc(r.symbol)}</td>
       <td>${sideTag}</td>
