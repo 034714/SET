@@ -51,3 +51,8 @@ sim/report.py
 sim/labels_report.py
 sim/cards_stat.py
 sim/backtest_exit.py
+
+# 本地回测训练与经验卡重建
+/sim/runner.py
+/sim/targeted.py
+/sim/rebuild_cards.py

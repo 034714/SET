@@ -33,7 +33,7 @@
 - 每次决策发盈利卡最多 30 + 亏损卡最多 30（`CARDS_PER_SIDE`），排除与当前局前后各 3 天重叠的卡。
 - 某周期某侧攒到 45 张（`COMPRESS_TRIGGER`）→ 压缩一次，AI 选 30 张留下，被压掉的归档到 `knowledge/cards/compressed_out/`（不删），日志 `_compress_log.jsonl`。
 - 卡按周期分文件存。某周期某侧攒够阈值会触发压缩。具体张数等统计不随仓库公开。
-- 回测和实盘的卡**都写进同一个卡库** `knowledge/cards/`，AI 发卡时一起发；实盘新卡带 `symbol` 字段。
+- 实盘生成的经验卡写入卡库 `knowledge/cards/`，AI 发卡时一起发；实盘新卡带 `symbol` 字段。
 - 三重障碍标签（`sim/labels.py`）：每局自动打 `tb_label / mfe_R / mae_R / mfe_bar / hold_to_time_R`，留作训练模型的客观标签。
 
 ## 提示词结构（顺序重要）
@@ -55,7 +55,7 @@ sim/            回测引擎（实盘共用）
   prompt.py       提示词拼装（build_plan_prompt / build_decide_prompt）
   llm.py          模型调用、chat_stream、extract_json、base/model/key 覆盖
   cards.py        经验卡抽取 / 发卡 / AI 压缩 / 归档
-  labels.py       三重障碍标签；runner.py 批量并行；targeted.py 按周期定向跑
+  labels.py       三重障碍标签
   data.py         读 parquet、ATR/EMA20（无未来函数）、H1_PROVIDER 钩子
   config.py       全部默认参数（改规则先看这里）
   dummy_decider.py 假 AI 回测基准；backtest_exit.py 出场法回测；report.py / labels_report.py / cards_stat.py 汇总
@@ -97,9 +97,6 @@ python -m web.server          # http://127.0.0.1:8777/
 # 改了 .py 必须重启；只改 static 前端不用重启，但把 index.html 里 ?v= 加 1
 
 # 回测
-python -m sim.runner 6 1000 --parallel      # 并行跑 6 局，种子从 1000 起
-python -m sim.runner 3 2000                 # 串行跑 3 局
-python -m sim.targeted smart 6 2            # 按缺口最大的周期定向跑（每批 6 局，共 2 批）
 python -m sim.dummy_decider                 # 假 AI 回测基准
 python viz\serve.py                         # 回放器（先停掉实战服务，端口相同）
 ```

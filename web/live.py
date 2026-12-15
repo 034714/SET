@@ -25,7 +25,7 @@ from sim import llm as LLM
 from web import orderflow as OF
 from sim.engine import EpisodeRunner
 from sim.ai_decider import AIDecider
-from sim.runner import _chart_data
+from sim.chart_data import _chart_data
 from . import binance_feed as F
 from . import binance_spot as SPOT
 from . import heat as HEAT
