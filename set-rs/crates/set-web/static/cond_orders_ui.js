@@ -169,6 +169,60 @@
     return '条件单在线改单后端未开放；如需调整请撤旧单后重新提交';
   }
 
+  /** 按状态分组归类：`open` 进行中、`partial` 部分成交、`closed` 终态。 */
+  var STATUS_GROUPS = {
+    open: ['pending', 'triggered', 'cancel_pending'],
+    partial: ['partially_filled'],
+    closed: ['filled', 'canceled', 'cancel_failed', 'rejected'],
+  };
+
+  /**
+   * 条件单列表纯筛选。
+   *
+   * @param {Array<Object>} orders 订单对象数组（每项含 `status`）。
+   * @param {string} filter `all` / `open` / `partial` / `closed`，或精确状态字符串。
+   * @returns {Array<Object>} 保持原顺序的浅拷贝；非法输入返回空数组。
+   */
+  function filterOrders(orders, filter) {
+    if (!Array.isArray(orders)) return [];
+    var group = String(filter || 'all').trim().toLowerCase();
+    if (group === '' || group === 'all') return orders.slice();
+
+    var list;
+    if (Object.prototype.hasOwnProperty.call(STATUS_GROUPS, group)) {
+      list = STATUS_GROUPS[group];
+    } else {
+      list = [group];
+    }
+    return orders.filter(function (order) {
+      var status = normalizeStatus(order && order.status);
+      return list.indexOf(status) !== -1;
+    });
+  }
+
+  /** 交易所是否在已支持集合内（大小写不敏感；集合可为数组或 Set）。 */
+  function exchangeSupported(exchange, supported) {
+    var ex = String(exchange || '').trim().toLowerCase();
+    if (ex === '') return false;
+    var list = Array.isArray(supported)
+      ? supported
+      : supported instanceof Set
+        ? Array.from(supported)
+        : [];
+    return list.some(function (item) {
+      return String(item || '').trim().toLowerCase() === ex;
+    });
+  }
+
+  /**
+   * 不支持交易所的降级提示；已支持返回 `null`。
+   * 仅用于前端文案门控，不阻断行情只读展示。
+   */
+  function exchangeHint(exchange, supported) {
+    if (exchangeSupported(exchange, supported)) return null;
+    return '当前交易所暂未接入条件单交易，仅展示行情 / 只读；如需下单请切换到已支持交易所';
+  }
+
   return {
     STATUS_META: STATUS_META,
     normalizeStatus: normalizeStatus,
@@ -180,5 +234,8 @@
     amendable: amendable,
     cancelTitle: cancelTitle,
     amendTitle: amendTitle,
+    filterOrders: filterOrders,
+    exchangeSupported: exchangeSupported,
+    exchangeHint: exchangeHint,
   };
 });

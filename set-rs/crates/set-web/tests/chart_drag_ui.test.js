@@ -137,3 +137,23 @@ test('状态机：draft→preview→confirmed/cancelled；失败保留单号与�
   assert.deepEqual(back.params, params);
   assert.equal(back.lastError, null);
 });
+
+test('clampPrice：越界钳制到上下边界，精度取整；非法价格返回 null', () => {
+  assert.equal(
+    UI.clampPrice(30001.6, { minPrice: 30000, maxPrice: 30100, priceTick: 1 }),
+    30002
+  );
+  assert.equal(UI.clampPrice(29000, { minPrice: 30000, maxPrice: 30100 }), 30000);
+  assert.equal(UI.clampPrice(30200, { minPrice: 30000, maxPrice: 30100 }), 30100);
+  assert.equal(UI.clampPrice(-1, { minPrice: 1 }), null);
+});
+
+test('clampQty：下限 / 上限钳制与精度取整；非法数量返回 null', () => {
+  assert.equal(
+    UI.clampQty(0.05, { minQty: 0.1, maxQty: 5, qtyTick: 0.1 }),
+    0.1
+  );
+  assert.equal(UI.clampQty(10, { minQty: 0.1, maxQty: 5, qtyTick: 0.1 }), 5);
+  assert.ok(Math.abs(UI.clampQty(1.234, { qtyTick: 0.1 }) - 1.2) < 1e-9);
+  assert.equal(UI.clampQty(0, { minQty: 0.1 }), null);
+});

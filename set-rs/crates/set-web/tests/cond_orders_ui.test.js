@@ -126,3 +126,43 @@ test('fillInfo：均价缺失返回 null；负成交截断为 0；超量成交�
   assert.equal(overFilled.state, 'filled');
   assert.equal(overFilled.percent, 100);
 });
+
+test('filterOrders：all/open/partial/closed 分组与精确状态筛选', () => {
+  const orders = [
+    { status: 'pending' },
+    { status: 'triggered' },
+    { status: 'cancel_pending' },
+    { status: 'partially_filled' },
+    { status: 'filled' },
+    { status: 'canceled' },
+    { status: 'rejected' },
+    { status: 'unknown' },
+  ];
+  assert.equal(UI.filterOrders(orders, 'all').length, 8);
+  assert.deepEqual(
+    UI.filterOrders(orders, 'open').map((o) => o.status),
+    ['pending', 'triggered', 'cancel_pending']
+  );
+  assert.deepEqual(
+    UI.filterOrders(orders, 'partial').map((o) => o.status),
+    ['partially_filled']
+  );
+  assert.deepEqual(
+    UI.filterOrders(orders, 'closed').map((o) => o.status),
+    ['filled', 'canceled', 'rejected']
+  );
+  assert.deepEqual(
+    UI.filterOrders(orders, 'pending').map((o) => o.status),
+    ['pending']
+  );
+  assert.deepEqual(UI.filterOrders(null, 'all'), []);
+});
+
+test('交易所支持判定与降级提示：已支持返回 null，未支持返回中文提示且大小写不敏感', () => {
+  const supported = ['binance', 'gate'];
+  assert.equal(UI.exchangeSupported('BINANCE', supported), true);
+  assert.equal(UI.exchangeSupported('okx', supported), false);
+  assert.equal(UI.exchangeHint('binance', supported), null);
+  assert.match(UI.exchangeHint('okx', supported), /暂未接入条件单/);
+  assert.deepEqual(UI.filterOrders(undefined, 'open'), []);
+});

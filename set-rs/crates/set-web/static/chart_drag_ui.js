@@ -99,6 +99,36 @@
   /* ---------- 拖拽预览：新价格 / 数量 / 风险金额 / 盈亏比 / 校验 ---------- */
 
   /**
+   * 价格边界钳制：先按精度取整，再限制在 `[minPrice, maxPrice]`；
+   * 越界返回边界值，基础输入非法返回 null。缺省边界表示不限制。
+   */
+  function clampPrice(price, opts) {
+    var o = opts && typeof opts === 'object' ? opts : {};
+    var p = roundPrice(price, o.priceTick, o.priceDecimals);
+    if (p == null) return null;
+    var lo = finite(o.minPrice);
+    var hi = finite(o.maxPrice);
+    if (!Number.isNaN(lo) && p < lo) return lo;
+    if (!Number.isNaN(hi) && p > hi) return hi;
+    return p;
+  }
+
+  /**
+   * 数量边界钳制：先按精度取整，再限制在 `[minQty, maxQty]`；
+   * 越界返回边界值，基础输入非法返回 null。缺省边界表示不限制。
+   */
+  function clampQty(qty, opts) {
+    var o = opts && typeof opts === 'object' ? opts : {};
+    var q = roundQty(qty, o.qtyTick, o.qtyDecimals);
+    if (q == null) return null;
+    var lo = finite(o.minQty);
+    var hi = finite(o.maxQty);
+    if (!Number.isNaN(lo) && q < lo) return lo;
+    if (!Number.isNaN(hi) && q > hi) return hi;
+    return q;
+  }
+
+  /**
    * 构建拖拽预览。返回：
    * `{ valid, reason, price, qty, notional, fee, margin, riskAmount, rewardRiskRatio,
    *    withinLimits, precisionOk, lineOrder, clientOrderId }`。
@@ -299,6 +329,8 @@
     roundPrice: roundPrice,
     qtyFromNotional: qtyFromNotional,
     notionalFromQty: notionalFromQty,
+    clampPrice: clampPrice,
+    clampQty: clampQty,
     buildPreview: buildPreview,
     createDragState: createDragState,
     transitionDrag: transitionDrag,
