@@ -386,16 +386,15 @@ async fn run_loop(
         if all_records.len() > persisted_records {
             let fresh = &all_records[persisted_records..];
             let mut journal = state.journal.lock().unwrap();
-            let mut next_id = journal
+            let base_id = journal
                 .records()
                 .iter()
                 .map(|r| r.order_id)
                 .max()
                 .unwrap_or(0)
                 + 1;
-            for mut rec in fresh.iter().cloned() {
-                rec.order_id = next_id;
-                next_id += 1;
+            for (idx, mut rec) in fresh.iter().cloned().enumerate() {
+                rec.order_id = base_id + idx as u64;
                 journal.open(rec);
             }
             drop(journal);

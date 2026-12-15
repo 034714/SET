@@ -410,7 +410,7 @@ impl PrivateTrading for HuobiPrivate {
         })
     }
 
-    async fn cancel_order(&self, symbol: &str, order_id: u64) -> Result<(), ExchangeError> {
+    async fn cancel_order(&self, _symbol: &str, order_id: u64) -> Result<(), ExchangeError> {
         if !self.cfg.allow_trading {
             return Err(ExchangeError::Invalid(
                 "真实撤单未启用：需显式 allow_trading 并通过风控/二次确认".into(),

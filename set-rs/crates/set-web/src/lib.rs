@@ -924,16 +924,15 @@ async fn run_backtest(State(st): State<AppState>, Json(req): Json<BacktestReq>) 
 
     // 并入持久化交易日志（重新分配订单号，避免与既有记录冲突）。
     let mut journal = st.journal.lock().unwrap();
-    let mut next_id = journal
+    let base_id = journal
         .records()
         .iter()
         .map(|r| r.order_id)
         .max()
         .unwrap_or(0)
         + 1;
-    for mut rec in result.records.clone() {
-        rec.order_id = next_id;
-        next_id += 1;
+    for (idx, mut rec) in result.records.clone().into_iter().enumerate() {
+        rec.order_id = base_id + idx as u64;
         journal.open(rec);
     }
     drop(journal);
