@@ -7,7 +7,8 @@
 > + 实时模拟盘轮询会话（AI 逐根决策、EMA 回退、限频、持仓/挂单跨重启快照）已完成，111 个单测通过；
 > + 私有接口：币安（HMAC-SHA256）、Gate（HMAC-SHA512）、火币/HTX（HMAC-SHA256+Base64）
 >   余额/限价下单/撤单，默认只读、显式开启交易；
-> Tauri 2 桌面壳已接入单实例与系统托盘（关闭最小化到托盘、菜单退出），
+> Tauri 2 桌面壳已接入单实例、系统托盘（关闭最小化到托盘、菜单退出）与通知事件转发
+> （后端 `NotifySink` → Tauri 事件 → 浏览器 Notification / 页面 toast；托盘可切换通知开关），
 > 自动更新提供签名/更新源配置模板（`tauri.conf.updater.example.json`，需密钥后启用）；
 > Windows CI 打包 NSIS/MSI；Bybit/OKX 私有签名仍在完善中；MT5 需本地终端桥接（见 `docs/MT5_BRIDGE.md`）。
 
@@ -34,12 +35,31 @@ SET.exe data inspect sample.csv
 也可点「AI 分析当前数据」调用 OpenAI 兼容模型，返回完整价位，
 确认后可一键填入手动下单表单（仅模拟记录，不自动下单）。
 
+回测成本与成交模型：点差 / 滑点 / 佣金 bps 折算手续费与 R；成交价滑点可选固定 bps 或
+成交量冲击（基础 bps + 系数 × 单笔数量/当根成交量，封顶 bps），买入方向成交价上移、卖出
+方向下移；参与率限制单笔最多吃掉当根成交量的比例（0 = 不限制），不足时部分成交、剩余
+数量后续 K 线续填。以上参数缺省为 0 / 关闭，与零成本旧口径一致。
+
+资金费按固定周期（缺省 8 小时）与持仓名义（数量 × 加权均价）计提，计入计价币成本、不并入净 R；
+杠杆 ≤ 0 时关闭保证金 / 强平模型。强平为逐仓（isolated）一阶近似：初始保证金率 = 1/杠杆，
+多头强平价 = 入场 × (1 − 初始保证金率 + 维持保证金率)，空头反向；全仓、阶梯维持保证金、ADL、
+手续费 / 资金费对保证金的实时影响、穿仓负余额与真实结算时点均未建模，不代表交易所真实强平价。
+
+合约挂单改价 / 改量：OKX 走原生 `amend-order`；Binance / Gate 无原生改单，由后端编排「撤旧单 + 下新单」，
+仅支持未成交限价单，部分成交订单不在线改量；撤旧成功而新单失败时标记为需人工核对补单，不返回成功。
+合约条件触发单（止损 / 止盈市价单）：仅 Binance USD-M 请求构造与下单骨架落地（离线环境未联网验证字段与成交行为）；
+Gate / OKX 触发单字段需联网核对，trait 显式返回 `Unsupported`，Web 返回 501、前端禁用按钮并提示改用限价 / 市价手动平仓，不产生下单请求。
+触发单默认 reduce-only（平仓用途）；限价触发类型（StopLimit / TakeProfitLimit）仅枚举预留、前端表单未开放。
+条件单本地状态机 + `conditional_orders.json` 持久化：待触发 / 已触发 / 部分成交 / 已成交 / 撤单中 / 已撤 / 撤单失败 / 已拒绝 / 状态未知，触发不等于成交；列表接口支持按交易所 / 交易对 / 状态过滤与分页，`reconcile` 只读反查交易所委托做 best-effort 对账，查不到或网络失败保持原状态、不臆造成交。
+条件单在线改单、成交明细手续费 / 盈亏聚合、实时成交回报推送、超时自动撤单 / 补单、OKX/Gate 触发单字段适配、全仓组合保证金未建模。
+
 图表终端右侧「AI」页可保存模型 Base URL / 模型名 / API Key（写入本机 `ai_config.json`，
 密钥脱敏回显、不入库），并查看每次 AI 决策历史（`ai_decisions.jsonl`，最近 500 条）；
 配置保存后图表分析、CSV 分析与实时 AI 决策都会复用，详见 [`docs/AI_CONFIG.md`](docs/AI_CONFIG.md)。
 
 数据默认存于 `%APPDATA%\SET`（`cards/` 经验卡、`trades.jsonl` 交易日志、
-`settings.json` 模式与确认级别、`ai_config.json` / `ai_decisions.jsonl` AI 配置与记录）；
+`settings.json` 模式 / 确认级别 / 通知开关、`conditional_orders.json` 条件单记录、
+`ai_config.json` / `ai_decisions.jsonl` AI 配置与记录）；
 也可用 `--data-dir` 或环境变量 `SET_DATA_DIR` 指定。前端资源已内嵌进单个 exe，
 无需 Node/Python 或额外配置文件。
 控制台提供：交易总览（胜率/累计 R/逐笔平仓）、经验卡增删改备注/归档/清空、
@@ -64,8 +84,8 @@ TradingView lightweight-charts，提供 K 线/成交量、MA/EMA/BOLL 与 MACD/R
 多周期与十字光标、画线工具（水平线/趋势线/矩形/斐波那契/文字，本地持久化）、
 入场/止损/止盈订单线拖拽改价与实时风险估算、下单确认弹窗（一键下单默认关闭）。
 行情优先走公共接口 `GET /api/market/klines`，失败时回退明确标注的本地模拟数据；
-持仓/委托/成交读实时会话状态；断线指数退避重连、成交/平仓/断线 toast 与系统通知；
-手动下单带前端提交锁与 `client_order_id` 幂等去重。截图见 `docs/screenshots/terminal-*.png`。
+持仓/委托/成交读实时会话状态；断线指数退避重连；风控拦截、撤单成败、条件单成交/撤单失败/状态未知等
+后端事件经通知出口推送 toast，授权后再发浏览器系统通知；手动下单带前端提交锁与 `client_order_id` 幂等去重。截图见 `docs/screenshots/terminal-*.png`。
 信号口径（仅收盘 K 线触发、下根开盘成交、同根双触保守按止损）见
 [`docs/SIGNAL_SEMANTICS.md`](docs/SIGNAL_SEMANTICS.md)；
 托盘后台/重连/告警与可靠性边界见 [`docs/BACKGROUND_TRAY.md`](docs/BACKGROUND_TRAY.md)；
@@ -84,6 +104,22 @@ cd set-rs
 cargo test --workspace
 cargo build --release
 ```
+
+### 桌面壳（Tauri 2，可选 feature）
+
+前端为 rust-embed 内嵌静态文件，**无需 npm / 前端构建链**；Windows 10/11 一般预装
+WebView2 运行时。
+
+```powershell
+cd set-rs
+cargo check --features desktop -p set-desktop
+cargo build --release -p set-desktop --features desktop
+# 安装包（NSIS / MSI）：target\release\bundle\nsis\*.exe、target\release\bundle\msi\*.msi
+```
+
+安装包当前**未做代码签名**，首次运行 Windows SmartScreen 会提示「未知发布者」，杀软也可能误报；
+正式分发需购买代码签名证书并在 CI 配置签名（见 `docs/PACKAGING_WINDOWS.md`）。托盘后台、
+通知与可靠性边界见 `docs/BACKGROUND_TRAY.md`。
 
 ## 工作区结构（规划）
 
