@@ -22,6 +22,7 @@ pub mod okx;
 pub mod okx_futures;
 pub mod private;
 pub mod source;
+pub mod trigger;
 pub mod types;
 
 pub use binance::BinanceSpot;
@@ -40,4 +41,5 @@ pub use okx::OkxSpot;
 pub use okx_futures::{okx_inst_id, okx_swap_inst_id, OkxContractSpec, OkxFutures};
 pub use private::{Balance, BinancePrivate, OrderReceipt, PrivateConfig, PrivateTrading};
 pub use source::MarketSource;
+pub use trigger::{validate_trigger_req, TriggerKind, TriggerOrderReq};
 pub use types::{ExchangeError, ExchangeId, Symbol};

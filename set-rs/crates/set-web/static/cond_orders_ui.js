@@ -1,0 +1,107 @@
+/*
+ * 条件单列表 UI 纯映射逻辑（无 DOM / 无网络依赖）。
+ *
+ * 浏览器中挂载为 `window.CondOrdersUI`；Node 测试环境通过 `module.exports` 导出。
+ * 状态字符串与后端 `set-web/src/trigger_store.rs` 的 `CondStatus` serde 值一一对应：
+ * pending / triggered / partially_filled / filled / cancel_pending / canceled /
+ * cancel_failed / rejected / unknown。
+ */
+(function (root, factory) {
+  const api = factory();
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  } else {
+    root.CondOrdersUI = api;
+  }
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  var STATUS_META = {
+    pending: { label: '待触发', color: 'var(--txt)', hint: '' },
+    triggered: { label: '已触发', color: 'var(--amber)', hint: '' },
+    partially_filled: { label: '部分成交', color: 'var(--amber)', hint: '' },
+    filled: { label: '已成交', color: 'var(--green)', hint: '' },
+    cancel_pending: { label: '撤单中', color: 'var(--amber)', hint: '' },
+    canceled: { label: '已撤单', color: 'var(--muted)', hint: '' },
+    cancel_failed: {
+      label: '撤单失败',
+      color: 'var(--red)',
+      hint: '撤单未成功，请在交易所核对委托状态',
+    },
+    rejected: {
+      label: '已拒绝',
+      color: 'var(--red)',
+      hint: '委托被交易所或本地校验拒绝，未进入成交',
+    },
+    unknown: {
+      label: '状态未知',
+      color: 'var(--red)',
+      hint: '回报延迟或超时，需人工到交易所核对；系统不自动推进、不臆造成交',
+    },
+  };
+
+  // 允许撤单的本地状态：尚未终态、且委托可被撤销。
+  // Unknown 不允许自动撤单操作；CancelPending 撤单请求已在途；终态不可撤。
+  var CANCELLABLE = ['pending', 'triggered', 'partially_filled'];
+
+  function normalizeStatus(status) {
+    return typeof status === 'string' && status.trim() !== ''
+      ? status.trim().toLowerCase()
+      : 'unknown';
+  }
+
+  function statusMeta(status) {
+    var key = normalizeStatus(status);
+    return STATUS_META[key] || STATUS_META.unknown;
+  }
+
+  /** 成交进度 0..1；数量非正数时返回 0，超出 1 截断。 */
+  function fillProgress(qty, filledQty) {
+    var q = Number(qty) || 0;
+    var f = Number(filledQty) || 0;
+    if (q <= 0) return 0;
+    return Math.min(1, Math.max(0, f / q));
+  }
+
+  /** 成交百分比（整数 0..100）。 */
+  function fillPercent(qty, filledQty) {
+    return Math.round(fillProgress(qty, filledQty) * 100);
+  }
+
+  /** 当前状态是否允许发起撤单（仅状态门控；单号与交易开关由调用方再校验）。 */
+  function cancellable(status) {
+    return CANCELLABLE.indexOf(normalizeStatus(status)) !== -1;
+  }
+
+  /** 条件单在线改单：后端未开放，恒为 false，前端保持禁用，不伪造成功。 */
+  function amendable() {
+    return false;
+  }
+
+  /** 撤单按钮 title；`hasOrderId` 为是否已有交易所单号，`canTrade` 为是否开启交易开关。 */
+  function cancelTitle(status, hasOrderId, canTrade) {
+    if (!cancellable(status)) {
+      return '当前状态不可撤单：' + statusMeta(status).label;
+    }
+    if (!hasOrderId) return '等待交易所回执单号';
+    if (!canTrade) return '只读：需开启交易开关';
+    return '撤销该条件单';
+  }
+
+  /** 改单按钮 title（后端未开放条件单改单）。 */
+  function amendTitle() {
+    return '条件单在线改单后端未开放；如需调整请撤旧单后重新提交';
+  }
+
+  return {
+    STATUS_META: STATUS_META,
+    normalizeStatus: normalizeStatus,
+    statusMeta: statusMeta,
+    fillProgress: fillProgress,
+    fillPercent: fillPercent,
+    cancellable: cancellable,
+    amendable: amendable,
+    cancelTitle: cancelTitle,
+    amendTitle: amendTitle,
+  };
+});

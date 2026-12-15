@@ -12,6 +12,8 @@ tauri = { version = "2", optional = true, features = ["tray-icon"] }
 tauri-plugin-single-instance = { version = "2", optional = true }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread", "net", "time"] }
 url = { version = "2", optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 [build-dependencies]
 tauri-build = { version = "2", optional = true }
@@ -25,6 +27,8 @@ desktop = [
     "dep:tauri-build",
     "dep:tokio",
     "dep:url",
+    "dep:serde",
+    "dep:serde_json",
 ]
 
 [profile.release]

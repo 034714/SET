@@ -25,9 +25,35 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: set-rs
+      - name: Check rust formatting
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: set-rs
+        run: cargo fmt --all -- --check
       - name: Run tests
         working-directory: set-rs
         run: cargo test --workspace --verbose
+      - name: Frontend inline script syntax check
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: set-rs
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import re, pathlib, subprocess, sys
+          failures = 0
+          for f in sorted(pathlib.Path("crates/set-web/static").glob("*.html")):
+              scripts = re.findall(r"<script>(.*?)</script>", f.read_text(encoding="utf-8"), re.S)
+              for i, s in enumerate(scripts):
+                  p = pathlib.Path("/tmp") / f"{f.name}.{i}.js"
+                  p.write_text(s, encoding="utf-8")
+                  failures += subprocess.run(["node", "--check", str(p)]).returncode
+          for f in sorted(pathlib.Path("crates/set-web/static").glob("*.js")):
+              failures += subprocess.run(["node", "--check", str(f)]).returncode
+          sys.exit(failures)
+          PY
+      - name: Run frontend unit tests
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: set-rs
+        run: node --test crates/set-web/tests/*.test.js
 
   clippy:
     name: Clippy (advisory)
