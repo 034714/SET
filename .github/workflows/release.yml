@@ -1,6 +1,7 @@
 name: Release binaries
 
-# 仅在推送 v* 标签时发布。使用 GitHub 内置 GITHUB_TOKEN，无需在仓库中配置任何密钥。
+# 仅在推送 v* 标签时创建 GitHub Release；手动 workflow_dispatch 只构建并上传 artifact，不建 Release。
+# 使用 GitHub 内置 GITHUB_TOKEN，无需在仓库中配置任何额外密钥。
 on:
   push:
     tags: ["v*"]
@@ -14,7 +15,7 @@ env:
 
 jobs:
   build-windows:
-    name: Windows exe
+    name: Windows CLI
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,7 +42,7 @@ jobs:
           if-no-files-found: error
 
   build-linux:
-    name: Linux binary
+    name: Linux CLI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -66,9 +67,36 @@ jobs:
           path: SET-linux-x86_64.tar.gz
           if-no-files-found: error
 
+  build-tauri-windows:
+    name: Tauri Windows installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: set-rs
+      - name: Compile desktop with Tauri feature
+        working-directory: set-rs
+        run: cargo check --features desktop -p set-desktop
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2.0" --locked
+      - name: Build Tauri installer (NSIS + MSI)
+        working-directory: set-rs/crates/set-desktop
+        run: cargo tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SET-tauri-windows
+          path: |
+            set-rs/target/release/bundle/nsis/*.exe
+            set-rs/target/release/bundle/msi/*.msi
+          if-no-files-found: error
+
   release:
     name: Create GitHub Release
-    needs: [build-windows, build-linux]
+    needs: [build-windows, build-linux, build-tauri-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -76,10 +104,13 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Create release
+      - name: Create release (v* tag only)
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
             artifacts/SET-windows-x86_64/SET-windows-x86_64.zip
             artifacts/SET-linux-x86_64/SET-linux-x86_64.tar.gz
+            artifacts/SET-tauri-windows/*.exe
+            artifacts/SET-tauri-windows/*.msi
