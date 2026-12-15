@@ -173,6 +173,11 @@ impl IdemStore {
         self.records.get(&record_key(exchange, client_order_id))
     }
 
+    /// 全部记录克隆（对账 / 报告生成使用；不复制回执之外的敏感字段）。
+    pub fn all_records(&self) -> Vec<IdemRecord> {
+        self.records.values().cloned().collect()
+    }
+
     pub fn upsert(&mut self, rec: IdemRecord) {
         let key = record_key(&rec.exchange, &rec.client_order_id);
         self.records.insert(key, rec);

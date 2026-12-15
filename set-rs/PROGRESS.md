@@ -1278,6 +1278,25 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   - 真实 API 的状态字符串、成交字段口径与持仓方向归一化需在联网环境回归核对。
 - 测试（离线）：Rust 工作区 **270 通过 / 0 失败**（基线 259 + 本轮 11；set-web 57 = 基线 46 + 11）；前端 `node --test` **26 pass / 0 fail**（本轮未改前端）；`node --check` 全部 `static/*.js` 通过；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace --all-targets` 无 `reconcile.rs` 诊断，新增代码零告警，存量告警与基线持平。
 
+### 对账报告 / 按需接口与前端展示（2026-12-15，分支 feat/rust-full-rewrite）
+
+- 接入点：
+  - 路由：`POST /api/account/reconcile?exchange=binance&apply=auto`（`apply` 缺省 `false`，只读生成报告，不写回本地存储）。
+  - 服务：`lib.rs::account_reconcile` 通过既有 `FutClient`（`allow_trading=false`）拉取 `open_orders` 与 `positions`；本地输入为 `IdemStore::all_records()` 与 `TriggerStore::active_records()`；调用 `reconcile.rs` 纯逻辑生成 `ReconcilePlan`，再由 `build_report` 汇总为 `ReconcileReport`。
+  - 持久化：`reconcile.rs::save_report` 原子写入数据目录 `reconcile_reports.json`（临时文件 rename，保留最近 20 份）；不保存密钥 / 回执之外的敏感字段。
+  - 前端：`static/reconcile_ui.js`（UMD：`window.ReconcileUI` / `module.exports`，无 DOM / 网络依赖）+ `tests/reconcile_ui.test.js`；`terminal.html` 合约面板新增「对账」按钮、汇总（一致 / 差异 / 待确认 / 错误）与明细表（类型、单号、数量 / 价格 / 状态对比、原因、建议动作、处理提示）。
+- 自动 vs 人工边界：
+  - **可本地自动修正（`auto_applicable`，需 `apply=auto` 且有交易所明确证据）**：确认成交 → 幂等记录写成功回执；确认拒绝 → 幂等记录置 `Failed`；条件单按既有 `reconcile_from_order` 更新状态与成交汇总；幂等冲突条目标记 `degraded`。
+  - **必须人工确认（`requires_manual`）**：撤单、改单、补单 / 重新下单、冲突复核、超时 / 未知 / 确认缺失条目；对账不调用下单 / 撤单 / 改单，前端不提供未经确认的一键补单。
+  - 持仓对账只计算数量 / 均价差异与建议；当前 Web 层无独立本地持仓表，持仓差异条目均为人工复核，不调整杠杆 / 保证金。
+  - 网络 / 鉴权 / 超时错误：拉取失败时本地订单与持仓状态保持不变，报告追加 `error` 明细与备注，不判定委托不存在。
+- 测试（离线）：Rust **274 通过 / 0 失败**（基线 270 + 本轮 4：报告分类与自动 / 人工标志、冲突人工复核、拉取错误保留未知、报告历史原子保留）；前端 `node --test` **31 pass / 0 fail**（基线 26 + 本轮 5：汇总计数、桶筛选、分类标志、错误隔离、动作 / 处理文案）。
+- 未接入与待后续：
+  - **定时对账未接入**：本轮为按需触发；未引入调度框架 / 后台任务。若后续要启动定时只读对账，需单独评估间隔配置与默认开关（分叉项：是否默认开启定时对账）。
+  - **HTTP handler 离线未覆盖**：`FutClient` 绑定真实交易所实现，本轮未改 trait 签名、未引入 mock 框架；路由层时序（真实断线重连顺序、超时触发、分页历史补齐）需联网 / 真机验证。服务层纯函数（计划生成、报告分类、自动 / 人工判定、报告持久化）已在 `reconcile.rs` 单测覆盖。
+  - `apply=auto` 后端路径已就绪，前端本轮只做只读面板；自动修正的二次确认 UI 与「查看详情 / 跳转撤单 / 改单 / 条件单操作」接线留待后续。
+  - 真实 API 状态字符串、成交字段口径、持仓方向归一化需联网回归核对。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

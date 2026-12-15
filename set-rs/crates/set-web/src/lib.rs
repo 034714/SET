@@ -50,6 +50,10 @@ use credentials::{CredMask, CredentialStore, StoredCred};
 use idem_store::{decide, IdemDecision, IdemRecord, IdemStatus, IdemStore};
 use live::{LiveManager, LiveStartReq};
 use notify::{NotifyLevel, NotifySink};
+use reconcile::{
+    build_report, reconcile as run_reconcile, save_report, LocalOrder, OrderActionKind,
+    ReconcilePlan,
+};
 use trigger_store::{
     transition, CondEvent, CondStatus, ConditionalOrder, TriggerFilter, TriggerStore,
 };
@@ -3557,6 +3561,160 @@ async fn account_futures_triggers(
     }))
 }
 
+/// 按需对账查询参数：`exchange` 选择交易所；`apply=auto` 才执行本地自动修正（默认只读）。
+#[derive(Deserialize, Default)]
+struct ReconcileQ {
+    exchange: Option<String>,
+    apply: Option<bool>,
+}
+
+/// 对账计划的本地自动修正：仅更新幂等记录与条件单本地状态；不发起任何交易所写请求。
+/// 返回被修正的本地记录条数。超时 / Unknown / 冲突条目不会被自动推进。
+fn apply_reconcile_plan(
+    st: &AppState,
+    exchange: &str,
+    plan: &ReconcilePlan,
+    exchange_orders: &[FuturesOrder],
+    now: i64,
+) -> usize {
+    let mut applied = 0;
+    let exch_by_id: std::collections::HashMap<&str, &FuturesOrder> = exchange_orders
+        .iter()
+        .filter(|o| !o.order_id.is_empty())
+        .map(|o| (o.order_id.as_str(), o))
+        .collect();
+
+    {
+        let mut idem = st.idem.lock().unwrap();
+        for o in &plan.orders {
+            match o.action {
+                OrderActionKind::MarkFilled => {
+                    let receipt = json!({
+                        "order_id": o.exchange_order_id,
+                        "executed_qty": o.executed_qty,
+                        "avg_price": o.avg_price,
+                    });
+                    idem.set_success(exchange, &o.client_order_id, receipt, now);
+                    applied += 1;
+                }
+                OrderActionKind::MarkRejected => {
+                    idem.set_status(exchange, &o.client_order_id, IdemStatus::Failed, now);
+                    applied += 1;
+                }
+                OrderActionKind::Conflict => {
+                    if let Some(rec) = idem.get(exchange, &o.client_order_id).cloned() {
+                        let mut rec = rec;
+                        rec.degraded = true;
+                        rec.updated_at = now;
+                        idem.upsert(rec);
+                        applied += 1;
+                    }
+                }
+                // 部分成交 / 已撤 / 待确认 / 未知：幂等记录保持 InFlight，等待后续对账证据。
+                _ => {}
+            }
+        }
+    }
+
+    {
+        let mut tstore = st.triggers.lock().unwrap();
+        for t in &plan.triggers {
+            let Some(order) = t
+                .exchange_order_id
+                .as_deref()
+                .and_then(|id| exch_by_id.get(id).copied())
+            else {
+                continue;
+            };
+            let Some(cid) = t.client_order_id.as_deref() else {
+                continue;
+            };
+            let Some(mut rec) = tstore.get(exchange, cid).cloned() else {
+                continue;
+            };
+            rec.reconcile_from_order(order, now);
+            rec.last_error = None;
+            rec.updated_at = now;
+            tstore.upsert(rec);
+            applied += 1;
+        }
+    }
+
+    applied
+}
+
+/// 按需对账：拉取交易所挂单 / 持仓，与本地幂等记录、条件单比对并生成报告。
+///
+/// 默认只读（不写回本地存储）；`apply=auto` 仅在有交易所明确证据时修正本地状态，
+/// 不调用下单 / 撤单 / 改单；冲突、超时、未知条目保持待人工确认。
+async fn account_reconcile(State(st): State<AppState>, Query(q): Query<ReconcileQ>) -> ApiResult {
+    let ex = q
+        .exchange
+        .clone()
+        .unwrap_or_else(|| "binance".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    let cred = require_cred(&st, &ex)?;
+    let client = FutClient::build(&ex, &cred, false)?;
+    let now = now_secs();
+
+    let orders_pull = client.open_orders().await;
+    let positions_pull = client.positions().await;
+    let (exchange_orders, exchange_positions, pull_error) = match (orders_pull, positions_pull) {
+        (Ok(orders), Ok(positions)) => (orders, positions, None),
+        (Err(e), _) | (_, Err(e)) => (Vec::new(), Vec::new(), Some(e.to_string())),
+    };
+    let reachable = pull_error.is_none();
+
+    let local_orders: Vec<LocalOrder> = {
+        let store = st.idem.lock().unwrap();
+        store
+            .all_records()
+            .iter()
+            .map(LocalOrder::from_idem)
+            .collect()
+    };
+    let local_triggers = { st.triggers.lock().unwrap().active_records() };
+
+    let plan = run_reconcile(
+        &local_orders,
+        &[],
+        &local_triggers,
+        &exchange_orders,
+        &exchange_positions,
+        reachable,
+    );
+    let plan_clone = plan.clone();
+    let mut report = build_report(
+        plan_clone,
+        &local_orders,
+        &local_triggers,
+        &exchange_orders,
+        &ex,
+        now,
+        pull_error.as_deref(),
+    );
+
+    if q.apply == Some(true) {
+        let applied = apply_reconcile_plan(&st, &ex, &plan, &exchange_orders, now);
+        report.notes.push(format!(
+            "本地自动修正应用记录数：{applied}（仅本地状态；未发起下单 / 撤单 / 改单）"
+        ));
+        st.save_idem();
+        st.save_triggers();
+    } else {
+        report.notes.push(
+            "本次为只读对账：未写回本地存储；如需应用本地自动修正，使用 apply=auto（仍不触发任何交易所写操作）"
+                .to_string(),
+        );
+    }
+
+    if let Err(e) = save_report(&st.data_dir, &report) {
+        eprintln!("对账报告写入失败（不阻断查询）: {e}");
+    }
+    ok(json!(report))
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
@@ -3626,6 +3784,7 @@ pub fn router(state: AppState) -> Router {
             "/api/account/futures/position-mode",
             post(account_futures_position_mode),
         )
+        .route("/api/account/reconcile", post(account_reconcile))
         .with_state(state)
 }
 

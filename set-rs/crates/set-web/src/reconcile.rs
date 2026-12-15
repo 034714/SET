@@ -11,6 +11,8 @@
 //! - 幂等冲突以交易所记录为准并标记，不重复下单、不重复记账。
 
 use std::collections::HashMap;
+use std::io;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use set_exchange::{FuturesOrder, PositionRisk};
@@ -159,6 +161,8 @@ pub struct TriggerReconcile {
     pub id: String,
     pub client_order_id: Option<String>,
     pub exchange_order_id: Option<String>,
+    /// 本地当前状态短码（对账前）。
+    pub local_status: String,
     /// 建议状态短码（[`CondStatus::as_str`]）；无成交证据时保持本地原状态。
     pub suggested_status: String,
     pub filled_qty: f64,
@@ -579,6 +583,7 @@ pub fn reconcile_triggers(
                 id: trigger.id.clone(),
                 client_order_id: trigger.client_order_id.clone(),
                 exchange_order_id: trigger.exchange_order_id.clone(),
+                local_status: trigger.status.as_str().to_string(),
                 suggested_status: trigger.status.as_str().to_string(),
                 filled_qty: trigger.filled_qty,
                 remaining_qty: (trigger.qty - trigger.filled_qty).max(0.0),
@@ -592,6 +597,7 @@ pub fn reconcile_triggers(
                 id: trigger.id.clone(),
                 client_order_id: trigger.client_order_id.clone(),
                 exchange_order_id: Some(order.order_id.clone()),
+                local_status: trigger.status.as_str().to_string(),
                 suggested_status: CondStatus::Filled.as_str().to_string(),
                 filled_qty: order.executed_qty,
                 remaining_qty: (order.orig_qty - order.executed_qty).max(0.0),
@@ -601,6 +607,7 @@ pub fn reconcile_triggers(
                 id: trigger.id.clone(),
                 client_order_id: trigger.client_order_id.clone(),
                 exchange_order_id: Some(order.order_id.clone()),
+                local_status: trigger.status.as_str().to_string(),
                 suggested_status: CondStatus::PartiallyFilled.as_str().to_string(),
                 filled_qty: order.executed_qty,
                 remaining_qty: (order.orig_qty - order.executed_qty).max(0.0),
@@ -610,6 +617,7 @@ pub fn reconcile_triggers(
                 id: trigger.id.clone(),
                 client_order_id: trigger.client_order_id.clone(),
                 exchange_order_id: Some(order.order_id.clone()),
+                local_status: trigger.status.as_str().to_string(),
                 suggested_status: CondStatus::Canceled.as_str().to_string(),
                 filled_qty: order.executed_qty,
                 remaining_qty: (order.orig_qty - order.executed_qty).max(0.0),
@@ -619,6 +627,7 @@ pub fn reconcile_triggers(
                 id: trigger.id.clone(),
                 client_order_id: trigger.client_order_id.clone(),
                 exchange_order_id: Some(order.order_id.clone()),
+                local_status: trigger.status.as_str().to_string(),
                 suggested_status: CondStatus::Rejected.as_str().to_string(),
                 filled_qty: order.executed_qty,
                 remaining_qty: (order.orig_qty - order.executed_qty).max(0.0),
@@ -628,6 +637,7 @@ pub fn reconcile_triggers(
                 id: trigger.id.clone(),
                 client_order_id: trigger.client_order_id.clone(),
                 exchange_order_id: Some(order.order_id.clone()),
+                local_status: trigger.status.as_str().to_string(),
                 suggested_status: trigger.status.as_str().to_string(),
                 filled_qty: trigger.filled_qty,
                 remaining_qty: (trigger.qty - trigger.filled_qty).max(0.0),
@@ -669,6 +679,344 @@ pub fn reconcile(
         conflicts,
         notes,
     }
+}
+
+/// 对账结果分类桶（与前端 `reconcile_ui` 口径一致）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bucket {
+    Consistent,
+    Diff,
+    Pending,
+    Error,
+}
+
+impl Bucket {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Consistent => "consistent",
+            Self::Diff => "diff",
+            Self::Pending => "pending",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// 明细类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    Order,
+    Fill,
+    Position,
+    Conditional,
+    Idempotent,
+}
+
+/// 严重级别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Info,
+    Warn,
+    Error,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// 对账明细：本地 / 交易所两侧口径、差异原因、建议动作与自动 / 人工边界。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReconcileEntry {
+    pub kind: EntryKind,
+    pub bucket: String,
+    pub client_order_id: Option<String>,
+    pub exchange_order_id: Option<String>,
+    pub symbol: String,
+    pub local_status: Option<String>,
+    pub exchange_status: Option<String>,
+    pub local_qty: Option<f64>,
+    pub exchange_qty: Option<f64>,
+    pub local_price: Option<f64>,
+    pub exchange_price: Option<f64>,
+    pub reason: String,
+    pub action: String,
+    /// 仅本地状态 / 快照 / 幂等记录可在有交易所明确证据时自动修正。
+    pub auto_applicable: bool,
+    /// 需要人工确认（撤单、改单、补单 / 重新下单、冲突复核等写操作）。
+    pub requires_manual: bool,
+    pub severity: String,
+}
+
+/// 汇总计数：一致 / 差异 / 待确认 / 错误。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReconcileSummary {
+    pub consistent: usize,
+    pub diff: usize,
+    pub pending: usize,
+    pub error: usize,
+}
+
+/// 一次对账的完整报告（只读计算结果；不携带任何待发送请求）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReconcileReport {
+    pub generated_at: i64,
+    pub exchange: String,
+    pub reachable: bool,
+    pub summary: ReconcileSummary,
+    pub entries: Vec<ReconcileEntry>,
+    pub notes: Vec<String>,
+}
+
+/// 委托动作稳定短码（前端展示与筛选复用）。
+pub fn order_action_key(action: OrderActionKind) -> &'static str {
+    match action {
+        OrderActionKind::MarkFilled => "mark_filled",
+        OrderActionKind::MarkPartiallyFilled => "mark_partially_filled",
+        OrderActionKind::MarkCanceled => "mark_canceled",
+        OrderActionKind::MarkRejected => "mark_rejected",
+        OrderActionKind::KeepPending => "keep_pending",
+        OrderActionKind::QueryAgain => "query_again",
+        OrderActionKind::ConfirmedAbsentManualCheck => "absent_manual_check",
+        OrderActionKind::Conflict => "conflict",
+    }
+}
+
+fn classify_order(action: OrderActionKind) -> (Bucket, bool, bool, Severity) {
+    match action {
+        OrderActionKind::MarkFilled => (Bucket::Diff, true, false, Severity::Info),
+        OrderActionKind::MarkPartiallyFilled => (Bucket::Diff, true, false, Severity::Warn),
+        OrderActionKind::MarkCanceled => (Bucket::Diff, true, false, Severity::Info),
+        OrderActionKind::MarkRejected => (Bucket::Diff, true, false, Severity::Warn),
+        OrderActionKind::KeepPending => (Bucket::Pending, false, false, Severity::Info),
+        OrderActionKind::QueryAgain => (Bucket::Pending, false, true, Severity::Warn),
+        OrderActionKind::ConfirmedAbsentManualCheck => {
+            (Bucket::Pending, false, true, Severity::Warn)
+        }
+        OrderActionKind::Conflict => (Bucket::Diff, false, true, Severity::Warn),
+    }
+}
+
+fn classify_position(kind: PositionDiffKind) -> (Bucket, bool, bool, Severity) {
+    match kind {
+        PositionDiffKind::Match => (Bucket::Consistent, false, false, Severity::Info),
+        PositionDiffKind::QuantityDiff
+        | PositionDiffKind::PriceDiff
+        | PositionDiffKind::MissingLocal
+        | PositionDiffKind::MissingExchange => (Bucket::Diff, false, true, Severity::Warn),
+        PositionDiffKind::Skip => (Bucket::Pending, false, false, Severity::Info),
+    }
+}
+
+/// 由对账计划生成报告；`pull_error` 为拉取阶段的网络 / 鉴权 / 超时错误（`None` 表示查询可达）。
+///
+/// 错误时本地状态不被覆盖：报告仅追加错误明细与备注，委托保持未知 / 待确认。
+#[allow(clippy::too_many_arguments)]
+pub fn build_report(
+    plan: ReconcilePlan,
+    local_orders: &[LocalOrder],
+    local_triggers: &[ConditionalOrder],
+    exchange_orders: &[FuturesOrder],
+    exchange: &str,
+    generated_at: i64,
+    pull_error: Option<&str>,
+) -> ReconcileReport {
+    let local_by_cid: HashMap<&str, &LocalOrder> = local_orders
+        .iter()
+        .map(|o| (o.client_order_id.as_str(), o))
+        .collect();
+    let exch_by_id: HashMap<&str, &FuturesOrder> = exchange_orders
+        .iter()
+        .filter(|o| !o.order_id.is_empty())
+        .map(|o| (o.order_id.as_str(), o))
+        .collect();
+
+    let mut entries = Vec::new();
+
+    for o in &plan.orders {
+        let local = local_by_cid.get(o.client_order_id.as_str()).copied();
+        let exch = o
+            .exchange_order_id
+            .as_deref()
+            .and_then(|id| exch_by_id.get(id).copied());
+        let (bucket, auto, manual, severity) = classify_order(o.action);
+        entries.push(ReconcileEntry {
+            kind: EntryKind::Order,
+            bucket: bucket.as_str().to_string(),
+            client_order_id: Some(o.client_order_id.clone()),
+            exchange_order_id: o.exchange_order_id.clone(),
+            symbol: o.symbol.clone(),
+            local_status: local.map(|l| l.local_status.clone()),
+            exchange_status: exch.map(|e| e.status.clone()),
+            local_qty: local.map(|l| l.qty),
+            exchange_qty: exch.map(|e| e.orig_qty),
+            local_price: local.map(|l| l.price),
+            exchange_price: exch.map(|e| e.price),
+            reason: o.detail.clone(),
+            action: order_action_key(o.action).to_string(),
+            auto_applicable: auto,
+            requires_manual: manual,
+            severity: severity.as_str().to_string(),
+        });
+    }
+
+    for p in &plan.positions {
+        let (bucket, auto, manual, severity) = classify_position(p.kind);
+        entries.push(ReconcileEntry {
+            kind: EntryKind::Position,
+            bucket: bucket.as_str().to_string(),
+            client_order_id: None,
+            exchange_order_id: None,
+            symbol: p.symbol.clone(),
+            local_status: None,
+            exchange_status: None,
+            local_qty: Some(p.local_qty),
+            exchange_qty: Some(p.exchange_qty),
+            local_price: Some(p.local_entry),
+            exchange_price: Some(p.exchange_entry),
+            reason: p.detail.clone(),
+            action: format!("{:?}", p.kind),
+            auto_applicable: auto,
+            requires_manual: manual,
+            severity: severity.as_str().to_string(),
+        });
+    }
+
+    for t in &plan.triggers {
+        let local = local_triggers.iter().find(|x| x.id == t.id);
+        let exch = t
+            .exchange_order_id
+            .as_deref()
+            .and_then(|id| exch_by_id.get(id).copied());
+        let changed = t.suggested_status != t.local_status;
+        let (bucket, auto, manual, severity) = if changed {
+            match t.suggested_status.as_str() {
+                "filled" | "partially_filled" | "canceled" | "rejected" => {
+                    (Bucket::Diff, true, false, Severity::Info)
+                }
+                _ => (Bucket::Pending, false, false, Severity::Info),
+            }
+        } else {
+            (Bucket::Pending, false, false, Severity::Info)
+        };
+        entries.push(ReconcileEntry {
+            kind: EntryKind::Conditional,
+            bucket: bucket.as_str().to_string(),
+            client_order_id: t.client_order_id.clone(),
+            exchange_order_id: t.exchange_order_id.clone(),
+            symbol: local.map(|l| l.symbol.clone()).unwrap_or_default(),
+            local_status: Some(t.local_status.clone()),
+            exchange_status: exch.map(|e| e.status.clone()),
+            local_qty: local.map(|l| l.qty),
+            exchange_qty: exch.map(|e| e.orig_qty),
+            local_price: local.and_then(|l| l.limit_price),
+            exchange_price: exch.map(|e| e.price),
+            reason: t.detail.clone(),
+            action: t.suggested_status.clone(),
+            auto_applicable: auto,
+            requires_manual: manual,
+            severity: severity.as_str().to_string(),
+        });
+    }
+
+    for c in &plan.conflicts {
+        entries.push(ReconcileEntry {
+            kind: EntryKind::Idempotent,
+            bucket: Bucket::Diff.as_str().to_string(),
+            client_order_id: Some(c.client_order_id.clone()),
+            exchange_order_id: None,
+            symbol: String::new(),
+            local_status: None,
+            exchange_status: None,
+            local_qty: None,
+            exchange_qty: None,
+            local_price: None,
+            exchange_price: None,
+            reason: format!(
+                "{}：{}（本地 {} / 交易所 {}）",
+                c.field, c.detail, c.local, c.exchange
+            ),
+            action: "conflict".to_string(),
+            auto_applicable: false,
+            requires_manual: true,
+            severity: Severity::Warn.as_str().to_string(),
+        });
+    }
+
+    if let Some(err) = pull_error {
+        entries.push(ReconcileEntry {
+            kind: EntryKind::Order,
+            bucket: Bucket::Error.as_str().to_string(),
+            client_order_id: None,
+            exchange_order_id: None,
+            symbol: String::new(),
+            local_status: None,
+            exchange_status: None,
+            local_qty: None,
+            exchange_qty: None,
+            local_price: None,
+            exchange_price: None,
+            reason: format!("对账拉取失败：{err}；本地状态保持不变，未判定委托不存在"),
+            action: "pull_error".to_string(),
+            auto_applicable: false,
+            requires_manual: true,
+            severity: Severity::Error.as_str().to_string(),
+        });
+    }
+
+    let mut summary = ReconcileSummary::default();
+    for e in &entries {
+        match e.bucket.as_str() {
+            "consistent" => summary.consistent += 1,
+            "diff" => summary.diff += 1,
+            "pending" => summary.pending += 1,
+            _ => summary.error += 1,
+        }
+    }
+
+    let mut notes = plan.notes.clone();
+    if pull_error.is_some() {
+        notes
+            .push("网络 / 鉴权 / 超时错误：仅生成错误报告，本地订单与持仓状态未被覆盖".to_string());
+    }
+
+    ReconcileReport {
+        generated_at,
+        exchange: exchange.to_string(),
+        reachable: pull_error.is_none(),
+        summary,
+        entries,
+        notes,
+    }
+}
+
+/// 报告历史保留份数。
+pub const REPORT_LIMIT: usize = 20;
+
+/// 原子写入对账报告历史（`reconcile_reports.json`，保留最近 [`REPORT_LIMIT`] 份）；
+/// 不保存密钥 / 回执之外的敏感字段。
+pub fn save_report(dir: &Path, report: &ReconcileReport) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("reconcile_reports.json");
+    let mut history: Vec<ReconcileReport> = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    history.push(report.clone());
+    if history.len() > REPORT_LIMIT {
+        history.drain(0..history.len() - REPORT_LIMIT);
+    }
+    let tmp = dir.join("reconcile_reports.json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&history)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -978,5 +1326,163 @@ mod tests {
         assert_eq!(plan.positions[0].kind, PositionDiffKind::MissingExchange);
         assert_eq!(plan.triggers[0].filled_qty, 0.4);
         assert!(!plan.notes.is_empty());
+    }
+
+    fn match_position() -> PositionRisk {
+        PositionRisk {
+            symbol: "BTCUSDT".to_string(),
+            position_amt: 1.0,
+            entry_price: 30_000.0,
+            mark_price: 30_200.0,
+            un_realized_profit: 200.0,
+            leverage: 10.0,
+            margin_type: "ISOLATED".to_string(),
+            position_side: "LONG".to_string(),
+            liquidation_price: 25_000.0,
+            notional: 30_200.0,
+            isolated_margin: 300.0,
+            isolated_wallet: Some(300.0),
+            update_time: Some(1_000),
+        }
+    }
+
+    #[test]
+    fn report_classifies_diff_pending_consistent_and_flags() {
+        let local_orders = vec![
+            local_order("cid-filled", "in_flight"),
+            local_order("cid-open", "in_flight"),
+        ];
+        let exchange_orders = vec![
+            make_order("cid-filled", "FILLED", 1.0, 1.0, 30_100.0),
+            make_order("cid-open", "NEW", 1.0, 0.0, 0.0),
+        ];
+        let local_positions = vec![LocalPosition {
+            symbol: "BTCUSDT".to_string(),
+            position_side: "LONG".to_string(),
+            qty: 1.0,
+            entry_price: 30_000.0,
+        }];
+        let plan = reconcile(
+            &local_orders,
+            &local_positions,
+            &[],
+            &exchange_orders,
+            &[match_position()],
+            true,
+        );
+        let report = build_report(
+            plan,
+            &local_orders,
+            &[],
+            &exchange_orders,
+            "binance",
+            1_000,
+            None,
+        );
+        assert_eq!(report.summary.consistent, 1);
+        assert_eq!(report.summary.diff, 1);
+        assert_eq!(report.summary.pending, 1);
+        assert_eq!(report.summary.error, 0);
+
+        let filled = report
+            .entries
+            .iter()
+            .find(|e| e.client_order_id == Some("cid-filled".to_string()))
+            .unwrap();
+        assert!(filled.auto_applicable);
+        assert!(!filled.requires_manual);
+        assert_eq!(filled.bucket, "diff");
+
+        let open = report
+            .entries
+            .iter()
+            .find(|e| e.client_order_id == Some("cid-open".to_string()))
+            .unwrap();
+        assert!(!open.auto_applicable);
+        assert!(!open.requires_manual);
+        assert_eq!(open.bucket, "pending");
+    }
+
+    #[test]
+    fn report_marks_conflict_manual_without_auto() {
+        let mut local = local_order("cid-conf", "in_flight");
+        local.qty = 1.0;
+        let mut exch = make_order("cid-conf", "NEW", 2.0, 0.0, 0.0);
+        exch.side = "SELL".to_string();
+        let plan = reconcile(&[local.clone()], &[], &[], &[exch.clone()], &[], true);
+        let report = build_report(plan, &[local], &[], &[exch], "binance", 1_000, None);
+
+        let conflict = report
+            .entries
+            .iter()
+            .find(|e| e.kind == EntryKind::Idempotent)
+            .unwrap();
+        assert_eq!(conflict.bucket, "diff");
+        assert!(!conflict.auto_applicable);
+        assert!(conflict.requires_manual);
+
+        let order = report
+            .entries
+            .iter()
+            .find(|e| e.kind == EntryKind::Order)
+            .unwrap();
+        assert_eq!(order.action, "conflict");
+        assert!(!order.auto_applicable);
+        assert!(order.requires_manual);
+    }
+
+    #[test]
+    fn pull_error_produces_error_entry_and_keeps_local_unknown() {
+        let local_orders = vec![local_order("cid-ghost", "in_flight")];
+        let plan = reconcile(&local_orders, &[], &[], &[], &[], false);
+        let report = build_report(
+            plan,
+            &local_orders,
+            &[],
+            &[],
+            "binance",
+            1_000,
+            Some("network timeout"),
+        );
+        assert!(!report.reachable);
+        assert_eq!(report.summary.error, 1);
+
+        let err = report.entries.iter().find(|e| e.bucket == "error").unwrap();
+        assert!(err.requires_manual);
+        assert!(!err.auto_applicable);
+
+        let ghost = report
+            .entries
+            .iter()
+            .find(|e| e.client_order_id == Some("cid-ghost".to_string()))
+            .unwrap();
+        assert_eq!(ghost.action, "query_again");
+    }
+
+    #[test]
+    fn save_report_keeps_recent_history_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "set-recon-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for i in 0..(REPORT_LIMIT + 3) {
+            let report = ReconcileReport {
+                generated_at: i as i64,
+                exchange: "binance".to_string(),
+                reachable: true,
+                summary: ReconcileSummary::default(),
+                entries: Vec::new(),
+                notes: Vec::new(),
+            };
+            save_report(&dir, &report).unwrap();
+        }
+        let text = std::fs::read_to_string(dir.join("reconcile_reports.json")).unwrap();
+        let history: Vec<ReconcileReport> = serde_json::from_str(&text).unwrap();
+        assert_eq!(history.len(), REPORT_LIMIT);
+        assert_eq!(history[0].generated_at, 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,6 +9,7 @@
 <script src="/static/trade_feedback_ui.js"></script>
 <script src="/static/chart_lines_ui.js"></script>
 <script src="/static/submit_state_ui.js"></script>
+<script src="/static/reconcile_ui.js"></script>
 <style>
 :root{
   --bg:#0b0f14; --panel:#111821; --panel2:#16202b; --line:#23303c;
@@ -372,6 +373,7 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
           <div style="margin:6px 0;display:flex;align-items:center;justify-content:space-between;gap:8px">
             <strong style="font-size:13px">USD-M 永续合约（只读）</strong>
             <button class="small" id="futQueryBtn">查询合约</button>
+            <button class="small" id="reconBtn">对账</button>
           </div>
           <div id="futStatus" class="mini"></div>
           <div id="futAccount" style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px;margin:8px 0"></div>
@@ -405,6 +407,12 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
           <div style="overflow-x:auto"><table>
             <thead><tr><th>交易对</th><th>方向</th><th>类型</th><th>触发价</th><th>限价</th><th>数量</th><th>已成交</th><th>均价</th><th>手续费</th><th>已实现盈亏</th><th>状态</th><th>失败原因</th><th>操作</th></tr></thead>
             <tbody id="futTrigBody"></tbody>
+          </table></div>
+          <div style="margin:10px 0 4px;font-size:12px;font-weight:600">对账报告（只读；本地状态自动修正需后端二次确认，前端不发起撤单 / 改单 / 补单）</div>
+          <div id="reconSummary" class="mini" style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:6px"></div>
+          <div style="overflow-x:auto"><table>
+            <thead><tr><th>类型</th><th>客户端单号</th><th>交易所单号</th><th>数量（本地/交易所）</th><th>价格（本地/交易所）</th><th>状态（本地/交易所）</th><th>原因</th><th>建议动作</th><th>处理</th></tr></thead>
+            <tbody id="futReconBody"></tbody>
           </table></div>
           <div id="futSettingsBox" style="margin:10px 0 4px;display:none">
             <div style="font-size:12px;font-weight:600;margin-bottom:6px">账户设置（杠杆 / 保证金 / 持仓模式，仅 Binance）</div>
@@ -537,6 +545,8 @@ const S={
   futSettings:{mode:null, busy:false},
   // 合约历史：orders 历史委托 / trades 历史成交；busy 防重复查询；cursor 分页锚点。
   history:{kind:'orders', busy:false, cursor:null, hasMore:false, rows:[]},
+  // 对账报告：只读拉取 + 纯前端汇总；busy 防重复查询。
+  reconcile:{busy:false, report:null},
 };
 const IV_SEC={'1m':60,'5m':300,'15m':900,'30m':1800,'1h':3600,'4h':14400,'1d':86400};
 const WATCH=['BTC/USDT','ETH/USDT','SOL/USDT','BNB/USDT','XRP/USDT','DOGE/USDT','ADA/USDT','LINK/USDT','LTC/USDT','TRX/USDT'];
@@ -1215,6 +1225,55 @@ async function cancelFuturesOrder(symbol, orderId){
   }catch(e){ notify('撤单失败', e.message, 'err'); }
 }
 
+/* ---------- 对账报告（只读汇总；纯展示逻辑走 reconcile_ui.js） ---------- */
+const RECON_KIND={order:'委托',fill:'成交',position:'持仓',conditional:'条件单',idempotent:'幂等'};
+function reconPair(a,b){
+  const x=(a===null||a===undefined)?'—':fmtNum(a);
+  const y=(b===null||b===undefined)?'—':fmtNum(b);
+  return `${x} / ${y}`;
+}
+function renderReconcile(report){
+  S.reconcile.report=report;
+  const entries=report.entries||[];
+  const summary=ReconcileUI.summarize(entries);
+  $('reconSummary').innerHTML=
+    `<span>一致 ${summary.consistent}</span>`+
+    `<span>差异 ${summary.diff}</span>`+
+    `<span>待确认 ${summary.pending}</span>`+
+    `<span>错误 ${summary.error}</span>`;
+  const body=$('futReconBody');
+  if(!entries.length){ body.innerHTML='<tr><td colspan="9" class="empty">暂无对账明细。</td></tr>'; return; }
+  body.innerHTML=entries.map(e=>{
+    const status=`${esc(e.local_status||'—')} / ${esc(e.exchange_status||'—')}`;
+    return `<tr>
+      <td>${esc(RECON_KIND[e.kind]||e.kind||'—')}</td>
+      <td>${esc(e.client_order_id||'—')}</td>
+      <td>${esc(e.exchange_order_id||'—')}</td>
+      <td>${reconPair(e.local_qty,e.exchange_qty)}</td>
+      <td>${reconPair(e.local_price,e.exchange_price)}</td>
+      <td>${status}</td>
+      <td>${esc(e.reason||'—')}</td>
+      <td>${esc(ReconcileUI.actionLabel(e.action))}</td>
+      <td>${esc(ReconcileUI.handlingHint(e))}</td>
+    </tr>`;
+  }).join('');
+}
+async function runReconcile(){
+  if(S.reconcile.busy) return;
+  const ex=$('acctExchange').value;
+  S.reconcile.busy=true;
+  $('reconSummary').textContent='对账中…';
+  try{
+    const d=await api(`/api/account/reconcile?exchange=${encodeURIComponent(ex)}`);
+    renderReconcile(d);
+    const s=ReconcileUI.summarize(d.entries||[]);
+    notify('对账完成', `一致 ${s.consistent} / 差异 ${s.diff} / 待确认 ${s.pending} / 错误 ${s.error}`, s.error?'err':'ok');
+  }catch(e){
+    $('reconSummary').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
+    notify('对账失败', e.message, 'err');
+  }finally{ S.reconcile.busy=false; }
+}
+
 /* ---------- 条件单本地列表 / 状态机 / 对账 ---------- */
 const TRIGGER_KIND_LABEL={stop_market:'止损市价单',take_profit_market:'止盈市价单',stop_limit:'止损限价单',take_profit_limit:'止盈限价单'};
 
@@ -1716,6 +1775,7 @@ $('fsMarginBtn').addEventListener('click',()=>{
 $('modeSpotBtn').addEventListener('click',()=>setAcctMode('spot'));
 $('modeFuturesBtn').addEventListener('click',()=>setAcctMode('futures'));
 $('futQueryBtn').addEventListener('click',queryFutures);
+$('reconBtn').addEventListener('click',runReconcile);
 $('trigRefreshBtn').addEventListener('click',()=>queryTriggers(true));
 $('trigStatusFilter').addEventListener('change',()=>queryTriggers(false));
 $('acctExchange').addEventListener('change',()=>{ if(S.acctMode==='futures') queryFutures(); });
