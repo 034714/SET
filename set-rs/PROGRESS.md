@@ -1323,6 +1323,31 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   - 分叉项（需用户拍板，本轮未擅自扩大）：定时对账是否默认开启（当前默认关闭）；前端是否保留 `apply=auto` 二次确认入口（本轮已实现本地修正按钮）；是否新增交易所；是否为测试改 `FuturesTrading` trait 签名（当前未改）。
   - 真实 API 状态字符串、成交字段口径、持仓方向归一化、后台退避在真实断网 / 鉴权失效下的表现需联网回归核对。
 
+### 对账本地安全修正默认策略与审计日志（2026-12-15，分支 feat/rust-full-rewrite）
+
+- 接入点 / API / 前端变化：
+  - 模式参数：`ReconcileQ.apply` 由布尔改为字符串；内部枚举 `ApplyMode { None, Local }`。`apply=none` 纯只读；`apply=local` 仅本地安全修正；`apply=auto` 作为 `local` 兼容别名；缺省跟随设置 `auto_apply_local`（缺省 true → Local）。后台定时对账固定 `ApplyMode::None`、来源标签 `scheduled`，**恒只读、不写本地状态**。
+  - 设置：`Settings.auto_apply_local: Option<bool>`，运行态 `ReconcileRuntime.auto_apply_local: bool`（缺省 true），经 `save_settings()` 持久化；`GET/POST /api/account/reconcile/settings` 往返该字段。
+  - 审计落盘：数据目录 `reconcile_audit.jsonl`（追加写、行级 JSON、损坏行跳过；属运行时数据，已被 `.gitignore` 的 `*.jsonl` 覆盖，不入库、不提交）。新增 `GET /api/account/reconcile/audit?limit=`（默认 100、上限 500，新的在前）。
+  - 服务编排：`run_reconciliation(..., mode: ApplyMode, source_tag: &str, now)`；仅 `Local` 分支调用 `apply_reconcile_plan`、写审计、保存幂等 / 条件单记录；`None` 分支只写只读备注。`apply_reconcile_plan` 返回 `(修正条数, Vec<ReconcileAuditEntry>)`。
+  - 前端：`reconcile_ui.js` 新增 `resolveApplyMode / sourceLabel / auditText`；`terminal.html` 新增 `auto_apply_local` 复选框（默认勾选，文案明确「仅更新本地记录，不会向交易所下单 / 撤单 / 改单」）与审计条目表；按需对账请求不再携带 apply（后端按设置解析）；单条本地修正按钮改传 `apply=local`；对账完成后刷新审计列表。
+- 自动 vs 人工边界（未新增任何交易所写动作，未改 `FuturesTrading` trait，未引新依赖）：
+  - 可自动应用（仅本地、无资金风险）：已确认成交的幂等回执写入、确认拒绝置 `Failed`、条件单成交状态推进、冲突条目标记 `degraded`；逐条写审计。
+  - 仍必须人工确认：交易所侧撤单 / 改单 / 补单 / 重新下单；前端不提供一键自动下单 / 撤单；部分成交、已撤、待确认、超时 / 未知条目保持 `InFlight`。持仓数量 / 均价差异只报告、不写本地记录、不记审计。
+- 审计字段（`ReconcileAuditEntry`）：`ts`、`exchange`、`source`（`on_demand` / `scheduled` / `manual`）、`report_id`（可空，关联报告 `generated_at`）、`client_order_id`（可空）、`symbol`、`record_kind`（`idem_order` / `trigger`）、`field`（`status` / `degraded`）、`before`、`after`、`reason`、`action`。不含凭据 / 密钥。
+- 测试（离线 mock，不联网）：Rust 服务层新增 4 例（Local 落审计且 before→after 字段正确；只读模式不写审计且记录不变；`resolve_apply` 参数与缺省规则；审计读取跳过坏行、新的在前、限量截断）；前端 node 新增 2 例（模式解析、来源标签与变更摘要）。
+- 未接入 / 待后续：HTTP handler 路由层仍离线未覆盖；真实 API 状态字符串与成交口径需联网回归；`manual` 来源标签已预留，当前前端人工确认走 `on_demand` 批次；定时对账默认关闭的分叉项、是否保留 `auto` 别名兼容之外的旧入口，维持现状未擅自扩大。
+
+### 图表拖拽改单预览与确认状态机（2026-12-15，分支 feat/rust-full-rewrite）
+
+- 纯模块 `static/chart_drag_ui.js`（UMD + `module.exports`，无 DOM / 网络依赖）：
+  - 换算：像素 ↔ 价格委托 `chart_lines_ui.js` 的 `yToPrice / priceToY`；数量 ↔ 名义价值按合约面值、数量 tick / 小数位取整；价格按 tick / 小数位取整。精度、最小变动、合约面值等参数均由调用方传入，不硬编码交易所规则。
+  - 预览 `buildPreview`：复用 `TradeFeedbackUI.orderPreview`（名义 / 手续费 / 保证金）与 `exceedsLimit`（风控限额）、`ChartLinesUI.validateLineOrder`（线序）；输出 `valid, reason, price, qty, notional, fee, margin, riskAmount, rewardRiskRatio, withinLimits, precisionOk, lineOrder, clientOrderId`。风险金额 `|entry-sl|×qty×contractSize`；盈亏比 `|tp1-entry|×qty×contractSize / riskAmount`。校验顺序：基础数量 / 价格 → 精度取整 → 线序 → 限额。
+  - 状态机 `draft → preview → confirmed / cancelled / failed`：`createDragState / transitionDrag / canConfirm / isTerminal`；非法迁移不抛异常、返回原状态；`fail` 保留原参数与 `client_order_id`（快照进 `retained`），`retry` 回 `draft` 并保留快照；状态机本身不自动重试下单。
+- `terminal.html` 薄接线：pointerdown 进入 preview 态，pointermove 经 `buildPreview` 更新提示（数量 / 名义 / 手续费 / 风险金额 / 盈亏比 / 校验原因），pointerup 走既有 `commitDragAmend` 改单路径或既有 `confirmOrder` 下单确认与风控闸门；未复制既有 `validateOrder` / 提交状态 / 反馈模块逻辑。
+- 测试（node:test，4 例）：换算边界（零 / 负数量、非法价格、tick 吸附、像素价格互逆）；风险金额与盈亏比（多 / 空对称、缺止损为空）；超限 / 线序错误 / 精度未取整；状态迁移与失败不丢单号、retry 回 draft。
+- **需真机 / 浏览器人工验证**：无头环境无法验证真实鼠标拖拽命中与 lightweight-charts 坐标换算；指针事件绑定保持简单，真实拖拽体验、tip 定位、改单二次确认交互需在浏览器回归。请求失败的线上表现仍沿用既有反馈模块与表单还原逻辑。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。

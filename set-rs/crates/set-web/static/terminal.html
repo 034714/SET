@@ -8,6 +8,7 @@
 <script src="/static/cond_orders_ui.js"></script>
 <script src="/static/trade_feedback_ui.js"></script>
 <script src="/static/chart_lines_ui.js"></script>
+<script src="/static/chart_drag_ui.js"></script>
 <script src="/static/submit_state_ui.js"></script>
 <script src="/static/reconcile_ui.js"></script>
 <style>
@@ -412,12 +413,18 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
           <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
             <label style="font-size:12px">定时对账间隔（秒，0=关闭）<input id="reconInterval" type="number" min="0" step="30" style="width:90px;margin-left:4px"></label>
             <button class="small" id="reconIntervalBtn">保存间隔</button>
+            <label style="font-size:12px"><input id="autoApplyLocal" type="checkbox" checked> 自动应用本地安全修正（仅更新本地记录，不会向交易所下单 / 撤单 / 改单）</label>
             <span id="reconLastRun" class="mini"></span>
           </div>
           <div id="reconSummary" class="mini" style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:6px"></div>
           <div style="overflow-x:auto"><table>
             <thead><tr><th>类型</th><th>客户端单号</th><th>交易所单号</th><th>数量（本地/交易所）</th><th>价格（本地/交易所）</th><th>状态（本地/交易所）</th><th>原因</th><th>建议动作</th><th>处理</th><th>操作</th></tr></thead>
             <tbody id="futReconBody"></tbody>
+          </table></div>
+          <div style="margin:10px 0 4px;font-size:12px;font-weight:600">本地修正审计（仅记录本地状态变更；不含凭据 / 密钥）</div>
+          <div style="overflow-x:auto"><table>
+            <thead><tr><th>时间</th><th>来源</th><th>交易所</th><th>客户端单号</th><th>交易对</th><th>字段</th><th>变更（前 → 后）</th><th>原因</th></tr></thead>
+            <tbody id="reconAuditBody"></tbody>
           </table></div>
           <div id="futSettingsBox" style="margin:10px 0 4px;display:none">
             <div style="font-size:12px;font-weight:600;margin-bottom:6px">账户设置（杠杆 / 保证金 / 持仓模式，仅 Binance）</div>
@@ -551,7 +558,7 @@ const S={
   // 合约历史：orders 历史委托 / trades 历史成交；busy 防重复查询；cursor 分页锚点。
   history:{kind:'orders', busy:false, cursor:null, hasMore:false, rows:[]},
   // 对账报告：只读拉取 + 纯前端汇总；busy 防重复查询；settings 为后台定时间隔与最近状态。
-  reconcile:{busy:false, report:null, settings:{interval_secs:0,last_at:null,last_status:'disabled',last_error:null,applied_count:0}},
+  reconcile:{busy:false, report:null, audits:[], settings:{interval_secs:0,auto_apply_local:true,last_at:null,last_status:'disabled',last_error:null,applied_count:0}},
 };
 const IV_SEC={'1m':60,'5m':300,'15m':900,'30m':1800,'1h':3600,'4h':14400,'1d':86400};
 const WATCH=['BTC/USDT','ETH/USDT','SOL/USDT','BNB/USDT','XRP/USDT','DOGE/USDT','ADA/USDT','LINK/USDT','LTC/USDT','TRX/USDT'];
@@ -795,12 +802,19 @@ function hitDrawing(x,y){
 
 /* ---------- 订单线拖拽 ---------- */
 let drag=null;
+// 拖拽预览状态机（draft→preview→confirmed/cancelled/failed）；仅前端状态，不发起请求。
+let dragState=ChartDragUI.createDragState(null);
 function hitOrderLine(y){ for(const l of S.lines){const yy=candle.priceToCoordinate(l.price); if(yy!=null&&Math.abs(yy-y)<8)return l;} return null; }
 $('chartStage').addEventListener('pointerdown',e=>{
   if(S.drawTool)return;
   const rect=$('chart').getBoundingClientRect(); const y=e.clientY-rect.top, x=e.clientX-rect.left;
   const l=hitOrderLine(y);
-  if(l){ drag={line:l,startY:y}; $('chartStage').setPointerCapture(e.pointerId); e.stopPropagation(); }
+  if(l){
+    drag={line:l,startY:y};
+    dragState=ChartDragUI.createDragState(S.activeOrderId);
+    dragState=ChartDragUI.transitionDrag(dragState,'preview',{kind:l.kind,price:l.price,qty:parseFloat($('qty').value)||0});
+    $('chartStage').setPointerCapture(e.pointerId); e.stopPropagation();
+  }
   else { const d=hitDrawing(x,y); S.selectedDraw=d?d.id:null; drawOverlay(); }
 });
 $('chartStage').addEventListener('pointermove',e=>{
@@ -810,6 +824,9 @@ $('chartStage').addEventListener('pointermove',e=>{
 });
 $('chartStage').addEventListener('pointerup',()=>{
   if(!drag)return; const l=drag.line; drag=null; hideDragTip();
+  const previewState=dragState;
+  dragState=ChartDragUI.transitionDrag(previewState,'confirm',previewState.params);
+  dragState=ChartDragUI.createDragState(null);
   updateEstimate();
   // 已选中持仓：拖止损/止盈线 = 真实改单（写后端）；入场线对已成交仓位不可改。
   if(S.activeOrderId!=null){
@@ -913,16 +930,28 @@ function closeOrder(id){
       })();
     }});
 }
+function dragPreview(){
+  const qty=parseFloat($('qty').value)||0;
+  const entry=parseFloat($('price').value)||0;
+  return ChartDragUI.buildPreview({
+    side:S.side, entry:entry, sl:parseFloat($('sl').value)||0, tp1:parseFloat($('tp1').value)||0,
+    qty:qty, price:drag?drag.line.price:entry, feeRate:S.feeRate, clientOrderId:S.activeOrderId
+  });
+}
 function showDragTip(cx,cy){ const tip=$('dragTip'); tip.style.display='block';
   const qty=parseFloat($('qty').value)||0; const price=drag.line.price; const fee=qty*price*S.feeRate;
   const entry=parseFloat($('price').value)||price; const sl=parseFloat($('sl').value);
   const risk=(qty&&sl)?Math.abs(qty*(entry-sl)):null;
+  const pv=dragPreview();
+  const rr=pv.rewardRiskRatio!=null?pv.rewardRiskRatio.toFixed(2):'—';
   tip.innerHTML=`<b>${drag.line.label} ${fmtPrice(price)}</b>
     <div class="r"><span>数量</span><b>${fmtNum(qty,4)}</b></div>
     <div class="r"><span>名义价值</span><b>${fmtNum(qty*price,2)}</b></div>
     <div class="r"><span>手续费</span><b>${fmtNum(fee,4)}</b></div>
     ${risk!=null?`<div class="r"><span>风险金额</span><b>${fmtNum(risk,2)}</b></div>`:''}
-    <div class="r"><span>预估盈亏</span><b>${fmtNum(qty*(price-entry)*(S.side==='long'?1:-1),2)}</b></div>`;
+    <div class="r"><span>盈亏比</span><b>${rr}</b></div>
+    <div class="r"><span>预估盈亏</span><b>${fmtNum(qty*(price-entry)*(S.side==='long'?1:-1),2)}</b></div>
+    ${pv.valid?'':`<div class="r" style="color:var(--red)"><span>校验</span><b>${esc(pv.reason)}</b></div>`}`;
   const r=$('chartStage').getBoundingClientRect();
   tip.style.left=Math.min(cx-r.left+14,r.width-190)+'px'; tip.style.top=Math.min(cy-r.top+14,r.height-150)+'px';
 }
@@ -1288,17 +1317,48 @@ async function loadReconcileSettings(){
     const d=await api('/api/account/reconcile/settings');
     S.reconcile.settings=Object.assign(S.reconcile.settings,d);
     $('reconInterval').value=d.interval_secs||0;
+    $('autoApplyLocal').checked=d.auto_apply_local!==false;
     renderReconLastRun();
+    loadReconcileAudit();
   }catch(e){ $('reconLastRun').textContent=e.message; }
 }
 async function saveReconcileSettings(){
   const secs=Math.max(0,Number($('reconInterval').value)||0);
+  const auto=$('autoApplyLocal').checked;
   try{
-    const d=await api('/api/account/reconcile/settings',{method:'POST',body:JSON.stringify({interval_secs:secs})});
+    const d=await api('/api/account/reconcile/settings',{method:'POST',body:JSON.stringify({interval_secs:secs,auto_apply_local:auto})});
     S.reconcile.settings=Object.assign(S.reconcile.settings,d);
     renderReconLastRun();
-    notify('对账间隔已保存', ReconcileUI.describeInterval(secs), 'ok');
-  }catch(e){ notify('对账间隔保存失败', e.message, 'err'); }
+    notify('对账设置已保存', `${ReconcileUI.describeInterval(secs)} · 本地安全修正${auto?'开启':'关闭'}`, 'ok');
+  }catch(e){ notify('对账设置保存失败', e.message, 'err'); }
+}
+async function loadReconcileAudit(){
+  try{
+    const rows=await api('/api/account/reconcile/audit?limit=50');
+    S.reconcile.audits=Array.isArray(rows)?rows:[];
+    renderReconcileAudit();
+  }catch(e){
+    const body=$('reconAuditBody');
+    if(body) body.innerHTML=`<tr><td colspan="8" class="empty">审计记录读取失败：${esc(e.message)}</td></tr>`;
+  }
+}
+function renderReconcileAudit(){
+  const body=$('reconAuditBody'); if(!body) return;
+  const rows=S.reconcile.audits||[];
+  if(!rows.length){ body.innerHTML='<tr><td colspan="8" class="empty">暂无本地修正审计记录。</td></tr>'; return; }
+  body.innerHTML=rows.map(a=>{
+    const when=a.ts?fmtTime(a.ts*1000):'—';
+    return `<tr>
+      <td>${when}</td>
+      <td>${esc(ReconcileUI.sourceLabel(a.source))}</td>
+      <td>${esc(a.exchange||'—')}</td>
+      <td>${esc(a.client_order_id||'—')}</td>
+      <td>${esc(a.symbol||'—')}</td>
+      <td>${esc(a.field||'status')}</td>
+      <td>${esc(a.before||'—')} → ${esc(a.after||'—')}</td>
+      <td>${esc(a.reason||'—')}</td>
+    </tr>`;
+  }).join('');
 }
 async function applyReconcileEntry(idx){
   const report=S.reconcile.report; if(!report||S.reconcile.busy) return;
@@ -1308,8 +1368,9 @@ async function applyReconcileEntry(idx){
     onOk:async()=>{
       S.reconcile.busy=true;
       try{
-        const d=await api(`/api/account/reconcile?exchange=${encodeURIComponent(ex)}&apply=auto`);
+        const d=await api(`/api/account/reconcile?exchange=${encodeURIComponent(ex)}&apply=local`);
         renderReconcile(d);
+        loadReconcileAudit();
         notify('本地修正已应用', `一致 ${d.summary.consistent} / 差异 ${d.summary.diff} / 待确认 ${d.summary.pending} / 错误 ${d.summary.error}`, d.summary.error?'err':'ok');
       }catch(e){
         notify('本地修正失败', `${e.message}；报告结论未改变`, 'err');
@@ -1348,6 +1409,7 @@ async function runReconcile(){
   try{
     const d=await api(`/api/account/reconcile?exchange=${encodeURIComponent(ex)}`);
     renderReconcile(d);
+    loadReconcileAudit();
     const s=ReconcileUI.summarize(d.entries||[]);
     notify('对账完成', `一致 ${s.consistent} / 差异 ${s.diff} / 待确认 ${s.pending} / 错误 ${s.error}`, s.error?'err':'ok');
   }catch(e){
