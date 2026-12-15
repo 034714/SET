@@ -16,6 +16,7 @@ pub mod paper;
 pub mod risk;
 pub mod rules;
 pub mod types;
+pub mod validation;
 
 pub use intent::{OrderIntent, OrderSource};
 pub use journal::{
@@ -31,3 +32,4 @@ pub use rules::{
     enforce_levels, min_distance_ok, EnforcedLevels, LevelError, RuleAdjustment, RulePolicy,
 };
 pub use types::{Account, Fill, Order, OrderKind, OrderStatus, Side};
+pub use validation::OrderInputError;
