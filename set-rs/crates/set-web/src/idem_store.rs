@@ -41,6 +41,15 @@ pub struct IdemRecord {
     pub receipt: Option<serde_json::Value>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// 改单 saga：被撤销的原始订单号。
+    #[serde(default)]
+    pub old_order_id: Option<String>,
+    /// 改单 saga：撤旧 + 下新后生成的新订单号（原生 amend 时为空）。
+    #[serde(default)]
+    pub new_order_id: Option<String>,
+    /// 是否走了「撤旧单 + 下新单」降级路径。
+    #[serde(default)]
+    pub degraded: bool,
 }
 
 impl IdemRecord {
@@ -70,6 +79,9 @@ impl IdemRecord {
             receipt: None,
             created_at: now,
             updated_at: now,
+            old_order_id: None,
+            new_order_id: None,
+            degraded: false,
         }
     }
 }
@@ -178,6 +190,25 @@ impl IdemStore {
         if let Some(rec) = self.records.get_mut(&key) {
             rec.status = IdemStatus::Success;
             rec.receipt = Some(receipt);
+            rec.updated_at = now;
+        }
+    }
+
+    /// 记录改单 saga 的旧 / 新订单号与是否降级（撤旧 + 下新）。
+    pub fn set_saga(
+        &mut self,
+        exchange: &str,
+        client_order_id: &str,
+        old_order_id: Option<String>,
+        new_order_id: Option<String>,
+        degraded: bool,
+        now: i64,
+    ) {
+        let key = record_key(exchange, client_order_id);
+        if let Some(rec) = self.records.get_mut(&key) {
+            rec.old_order_id = old_order_id;
+            rec.new_order_id = new_order_id;
+            rec.degraded = degraded;
             rec.updated_at = now;
         }
     }
