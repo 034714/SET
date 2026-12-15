@@ -68,3 +68,18 @@ htmlcov/
 set-rs/target/
 **/*.rs.bk
 set-rs/crates/set-desktop/gen/
+
+# Rust 运行期数据（凭据 / 密钥 / 配置 / 日志与审计记录，无论在哪个工作目录运行）
+set_data/
+credentials.json
+master.key
+settings.json
+ai_config.json
+ai_decisions.jsonl
+risk.json
+conditional_orders.json
+futures_idem.json
+reconcile_audit.jsonl
+reconcile_reports.json
+*.jsonl
+*.key

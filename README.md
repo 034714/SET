@@ -63,6 +63,7 @@ node --test crates/set-web/tests/*.test.js
 
 - 交易所凭据以 `credentials.json` 加密存储，主密钥为 `master.key`；接口只返回掩码，不明文回显。
 - `settings.json`、各类 `*.jsonl` 运行记录、`.env*`、`*.key` 均已被 `.gitignore` 忽略。
+- 运行日志、决策记录（`ai_decisions.jsonl`、`trades.jsonl`）与对账审计（`reconcile_audit.jsonl`）同样写入上述数据目录，不进入版本库。
 - **不要提交 API Key、密钥或本机运行日志**；凭据只授予「读取 + 交易」权限，关闭提币。
 
 ## 交易所支持状态
