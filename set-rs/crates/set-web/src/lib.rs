@@ -6,7 +6,9 @@
 //! 注意：当前手动下单仅写入本地模拟交易日志，**不会**向交易所发送真实订单；
 //! 私有交易接口（签名/下单/撤单/持仓）在后续版本接入。
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -52,7 +54,7 @@ use live::{LiveManager, LiveStartReq};
 use notify::{NotifyLevel, NotifySink};
 use reconcile::{
     build_report, reconcile as run_reconcile, save_report, LocalOrder, OrderActionKind,
-    ReconcilePlan,
+    ReconcilePlan, ReconcileReport,
 };
 use trigger_store::{
     transition, CondEvent, CondStatus, ConditionalOrder, TriggerFilter, TriggerStore,
@@ -87,6 +89,19 @@ pub struct AppState {
     pub notifier: Option<Arc<dyn NotifySink>>,
     /// 通知开关（持久化在 settings.json；默认开启）。
     pub notify_enabled: Arc<Mutex<bool>>,
+    /// 对账后台运行状态（间隔配置持久化在 settings.json；运行时间 / 状态为内存态）。
+    pub reconcile: Arc<Mutex<ReconcileRuntime>>,
+}
+
+/// 对账后台运行状态：`interval_secs=0` 表示关闭；其余字段记录最近一次只读对账结果。
+#[derive(Debug, Clone, Default)]
+pub struct ReconcileRuntime {
+    pub interval_secs: u64,
+    pub last_at: Option<i64>,
+    /// `disabled` / `idle` / `ok` / `error`。
+    pub last_status: String,
+    pub last_error: Option<String>,
+    pub applied_count: usize,
 }
 
 /// 持久化的 AI 模型配置。
@@ -227,6 +242,7 @@ impl AppState {
         let mut mode = TradingMode::Paper;
         let mut confirm = LiveConfirm::default();
         let mut notify_enabled = true;
+        let mut reconcile_interval: u64 = 0;
         let settings_path = data_dir.join("settings.json");
         if let Ok(text) = std::fs::read_to_string(&settings_path) {
             if let Ok(s) = serde_json::from_str::<Settings>(&text) {
@@ -238,6 +254,9 @@ impl AppState {
                 }
                 if let Some(n) = s.notifications {
                     notify_enabled = n;
+                }
+                if let Some(iv) = s.reconcile_interval_secs {
+                    reconcile_interval = iv;
                 }
             }
         }
@@ -287,6 +306,17 @@ impl AppState {
             triggers: Arc::new(Mutex::new(triggers)),
             notifier,
             notify_enabled: Arc::new(Mutex::new(notify_enabled)),
+            reconcile: Arc::new(Mutex::new(ReconcileRuntime {
+                interval_secs: reconcile_interval,
+                last_at: None,
+                last_status: if reconcile_interval == 0 {
+                    "disabled".to_string()
+                } else {
+                    "idle".to_string()
+                },
+                last_error: None,
+                applied_count: 0,
+            })),
         }
     }
 
@@ -377,6 +407,7 @@ impl AppState {
             mode: Some(self.mode.lock().unwrap().as_str().to_string()),
             confirm: Some(self.confirm.lock().unwrap().as_str().to_string()),
             notifications: Some(*self.notify_enabled.lock().unwrap()),
+            reconcile_interval_secs: Some(self.reconcile.lock().unwrap().interval_secs),
         };
         let _ = std::fs::create_dir_all(&self.data_dir);
         let _ = std::fs::write(
@@ -426,6 +457,8 @@ struct Settings {
     confirm: Option<String>,
     /// 桌面 / 页面通知开关；缺省视为开启。
     notifications: Option<bool>,
+    /// 定时对账间隔（秒）；`0` 表示关闭。后台任务只读拉取 + 本地自动修正关闭。
+    reconcile_interval_secs: Option<u64>,
 }
 
 /// 风控持久化配置。
@@ -1574,7 +1607,45 @@ enum FutClient {
     Okx(OkxFutures),
 }
 
+/// 只读挂单拉取闭包（接缝类型，避免字段类型过于复杂）。
+type PullOrdersFn = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<Vec<FuturesOrder>, ExchangeError>> + Send>>
+        + Send
+        + Sync,
+>;
+/// 只读持仓拉取闭包（接缝类型，避免字段类型过于复杂）。
+type PullPositionsFn = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<Vec<PositionRisk>, ExchangeError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// 只读拉取接缝：生产由 [`FutClient`] 提供；测试可注入预设置结果。
+///
+/// 不改动 `FuturesTrading` trait 签名，也不引入第三方 mock 框架；闭包返回的 future
+/// 仅承载挂单 / 持仓两类只读查询。
+pub struct ReconcileSource {
+    pub pull_orders: PullOrdersFn,
+    pub pull_positions: PullPositionsFn,
+}
+
 impl FutClient {
+    /// 由真实客户端构造只读对账接缝。
+    fn reconcile_source(client: Arc<Self>) -> ReconcileSource {
+        let c1 = client.clone();
+        let c2 = client;
+        ReconcileSource {
+            pull_orders: Arc::new(move || {
+                let c = c1.clone();
+                Box::pin(async move { c.open_orders().await })
+            }),
+            pull_positions: Arc::new(move || {
+                let c = c2.clone();
+                Box::pin(async move { c.positions().await })
+            }),
+        }
+    }
+
     fn build(
         ex: &str,
         cred: &StoredCred,
@@ -3643,23 +3714,19 @@ fn apply_reconcile_plan(
     applied
 }
 
-/// 按需对账：拉取交易所挂单 / 持仓，与本地幂等记录、条件单比对并生成报告。
+/// 对账编排服务：只读拉取 → 本地快照比对 → 报告；`apply=true` 仅修正本地状态。
 ///
-/// 默认只读（不写回本地存储）；`apply=auto` 仅在有交易所明确证据时修正本地状态，
-/// 不调用下单 / 撤单 / 改单；冲突、超时、未知条目保持待人工确认。
-async fn account_reconcile(State(st): State<AppState>, Query(q): Query<ReconcileQ>) -> ApiResult {
-    let ex = q
-        .exchange
-        .clone()
-        .unwrap_or_else(|| "binance".to_string())
-        .trim()
-        .to_ascii_lowercase();
-    let cred = require_cred(&st, &ex)?;
-    let client = FutClient::build(&ex, &cred, false)?;
-    let now = now_secs();
-
-    let orders_pull = client.open_orders().await;
-    let positions_pull = client.positions().await;
+/// 网络 / 鉴权 / 超时错误不覆盖本地状态；不调用下单 / 撤单 / 改单。
+/// 测试可通过 [`ReconcileSource`] 注入预设结果，生产入口为 [`FutClient`]。
+async fn run_reconciliation(
+    st: &AppState,
+    source: &ReconcileSource,
+    exchange: &str,
+    apply: bool,
+    now: i64,
+) -> ReconcileReport {
+    let orders_pull = (source.pull_orders)().await;
+    let positions_pull = (source.pull_positions)().await;
     let (exchange_orders, exchange_positions, pull_error) = match (orders_pull, positions_pull) {
         (Ok(orders), Ok(positions)) => (orders, positions, None),
         (Err(e), _) | (_, Err(e)) => (Vec::new(), Vec::new(), Some(e.to_string())),
@@ -3690,13 +3757,14 @@ async fn account_reconcile(State(st): State<AppState>, Query(q): Query<Reconcile
         &local_orders,
         &local_triggers,
         &exchange_orders,
-        &ex,
+        exchange,
         now,
         pull_error.as_deref(),
     );
 
-    if q.apply == Some(true) {
-        let applied = apply_reconcile_plan(&st, &ex, &plan, &exchange_orders, now);
+    let mut applied = 0;
+    if apply {
+        applied = apply_reconcile_plan(st, exchange, &plan, &exchange_orders, now);
         report.notes.push(format!(
             "本地自动修正应用记录数：{applied}（仅本地状态；未发起下单 / 撤单 / 改单）"
         ));
@@ -3712,7 +3780,154 @@ async fn account_reconcile(State(st): State<AppState>, Query(q): Query<Reconcile
     if let Err(e) = save_report(&st.data_dir, &report) {
         eprintln!("对账报告写入失败（不阻断查询）: {e}");
     }
+
+    {
+        let mut rt = st.reconcile.lock().unwrap();
+        rt.last_at = Some(now);
+        rt.applied_count = applied;
+        if reachable {
+            rt.last_status = "ok".to_string();
+            rt.last_error = None;
+        } else {
+            rt.last_status = "error".to_string();
+            rt.last_error = pull_error;
+        }
+    }
+
+    report
+}
+
+/// 按需对账：拉取交易所挂单 / 持仓，与本地幂等记录、条件单比对并生成报告。
+///
+/// 默认只读（不写回本地存储）；`apply=auto` 仅在有交易所明确证据时修正本地状态，
+/// 不调用下单 / 撤单 / 改单；冲突、超时、未知条目保持待人工确认。
+async fn account_reconcile(State(st): State<AppState>, Query(q): Query<ReconcileQ>) -> ApiResult {
+    let ex = q
+        .exchange
+        .clone()
+        .unwrap_or_else(|| "binance".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    let cred = require_cred(&st, &ex)?;
+    let client = Arc::new(FutClient::build(&ex, &cred, false)?);
+    let source = FutClient::reconcile_source(client);
+    let now = now_secs();
+    let report = run_reconciliation(&st, &source, &ex, q.apply == Some(true), now).await;
     ok(json!(report))
+}
+
+/// 定时对账间隔 / 最近一次运行状态查询。
+async fn get_reconcile_settings(State(st): State<AppState>) -> ApiResult {
+    let rt = st.reconcile.lock().unwrap();
+    ok(json!({
+        "interval_secs": rt.interval_secs,
+        "last_at": rt.last_at,
+        "last_status": rt.last_status,
+        "last_error": rt.last_error,
+        "applied_count": rt.applied_count,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct ReconcileSettingsReq {
+    interval_secs: Option<u64>,
+}
+
+/// 更新定时对账间隔；`0` 关闭后台任务。后台任务始终只读，不写本地状态。
+async fn set_reconcile_settings(
+    State(st): State<AppState>,
+    Json(req): Json<ReconcileSettingsReq>,
+) -> ApiResult {
+    if let Some(secs) = req.interval_secs {
+        {
+            let mut rt = st.reconcile.lock().unwrap();
+            rt.interval_secs = secs;
+            if secs == 0 {
+                rt.last_status = "disabled".to_string();
+            } else if rt.last_status == "disabled" {
+                rt.last_status = "idle".to_string();
+            }
+        }
+        st.save_settings();
+    }
+    let rt = st.reconcile.lock().unwrap();
+    ok(json!({
+        "interval_secs": rt.interval_secs,
+        "last_at": rt.last_at,
+        "last_status": rt.last_status,
+        "last_error": rt.last_error,
+        "applied_count": rt.applied_count,
+    }))
+}
+
+/// 后台只读对账循环：间隔为 0 时低频轮询配置；开启后只拉取挂单 / 持仓并生成报告，
+/// 不应用本地修正、不发起任何交易所写请求。连续失败按间隔指数退避，封顶 30 分钟。
+const RECON_BACKOFF_CAP_SECS: u64 = 1800;
+
+async fn reconcile_background(state: Arc<AppState>) {
+    let mut failures: u32 = 0;
+    loop {
+        let interval = { state.reconcile.lock().unwrap().interval_secs };
+        if interval == 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            failures = 0;
+            continue;
+        }
+
+        tokio::time::sleep(std::time::Duration::from_secs(interval.max(30))).await;
+
+        let exchange = {
+            state
+                .credentials
+                .lock()
+                .unwrap()
+                .list_masked()
+                .first()
+                .map(|c| c.exchange.clone())
+        };
+        let Some(exchange) = exchange else {
+            state.reconcile.lock().unwrap().last_status = "idle".to_string();
+            continue;
+        };
+
+        let source = match state.credentials.lock().unwrap().get(&exchange) {
+            Some(cred) => match FutClient::build(&exchange, &cred, false) {
+                Ok(client) => Some(FutClient::reconcile_source(Arc::new(client))),
+                Err((_, body)) => {
+                    let msg = body["error"]
+                        .as_str()
+                        .unwrap_or("客户端初始化失败")
+                        .to_string();
+                    let mut rt = state.reconcile.lock().unwrap();
+                    rt.last_status = "error".to_string();
+                    rt.last_error = Some(msg);
+                    None
+                }
+            },
+            None => None,
+        };
+
+        let Some(source) = source else {
+            failures += 1;
+            let backoff = interval
+                .saturating_mul(2u64.saturating_pow(failures.min(5)))
+                .min(RECON_BACKOFF_CAP_SECS);
+            tokio::time::sleep(std::time::Duration::from_secs(backoff.max(30))).await;
+            continue;
+        };
+
+        let now = now_secs();
+        let report = run_reconciliation(&state, &source, &exchange, false, now).await;
+        if report.reachable {
+            failures = 0;
+        } else {
+            failures += 1;
+            let backoff = interval
+                .saturating_mul(2u64.saturating_pow(failures.min(5)))
+                .min(RECON_BACKOFF_CAP_SECS);
+            tokio::time::sleep(std::time::Duration::from_secs(backoff.max(30))).await;
+        }
+    }
 }
 
 pub fn router(state: AppState) -> Router {
@@ -3785,6 +4000,10 @@ pub fn router(state: AppState) -> Router {
             post(account_futures_position_mode),
         )
         .route("/api/account/reconcile", post(account_reconcile))
+        .route(
+            "/api/account/reconcile/settings",
+            get(get_reconcile_settings).post(set_reconcile_settings),
+        )
         .with_state(state)
 }
 
@@ -3806,8 +4025,9 @@ pub fn default_data_dir() -> PathBuf {
 /// 启动 Web 控制台。
 pub async fn serve(data_dir: PathBuf, addr: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(&data_dir)?;
-    let state = AppState::load(data_dir);
-    let app = router(state);
+    let state = Arc::new(AppState::load(data_dir));
+    let app = router(state.as_ref().clone());
+    tokio::spawn(reconcile_background(state));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!("SET 控制台已启动: http://{addr}");
     axum::serve(listener, app)
@@ -3824,8 +4044,9 @@ pub async fn start_ephemeral(
     notifier: Option<Arc<dyn NotifySink>>,
 ) -> std::io::Result<u16> {
     std::fs::create_dir_all(&data_dir)?;
-    let state = AppState::load_with(data_dir, notifier);
-    let app = router(state);
+    let state = Arc::new(AppState::load_with(data_dir, notifier));
+    let app = router(state.as_ref().clone());
+    tokio::spawn(reconcile_background(state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     tokio::spawn(async move {
@@ -4290,5 +4511,291 @@ mod notify_tests {
     fn noop_sink_drops_notify() {
         let sink = NoopSink;
         sink.notify(NotifyLevel::Info, "x", "y");
+    }
+}
+
+#[cfg(test)]
+mod reconcile_service_tests {
+    use super::*;
+    use crate::reconcile::EntryKind;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("set_recon_svc_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[derive(Default)]
+    struct MockPull {
+        orders: Vec<FuturesOrder>,
+        positions: Vec<PositionRisk>,
+        /// 非空时挂单 / 持仓拉取返回鉴权类错误（模拟网络 / 鉴权失败，不判定委托缺失）。
+        orders_fail: Option<String>,
+        positions_fail: Option<String>,
+    }
+
+    struct MockSource {
+        inner: Mutex<MockPull>,
+    }
+
+    fn build_mock(pull: MockPull) -> ReconcileSource {
+        let m = Arc::new(MockSource {
+            inner: Mutex::new(pull),
+        });
+        let m1 = m.clone();
+        let m2 = m.clone();
+        ReconcileSource {
+            pull_orders: Arc::new(move || {
+                let m = m1.clone();
+                Box::pin(async move {
+                    let guard = m.inner.lock().unwrap();
+                    match &guard.orders_fail {
+                        Some(msg) => Err(ExchangeError::Auth(msg.clone())),
+                        None => Ok(guard.orders.clone()),
+                    }
+                })
+            }),
+            pull_positions: Arc::new(move || {
+                let m = m2.clone();
+                Box::pin(async move {
+                    let guard = m.inner.lock().unwrap();
+                    match &guard.positions_fail {
+                        Some(msg) => Err(ExchangeError::Auth(msg.clone())),
+                        None => Ok(guard.positions.clone()),
+                    }
+                })
+            }),
+        }
+    }
+
+    fn mock_order(
+        cid: &str,
+        status: &str,
+        orig_qty: f64,
+        executed_qty: f64,
+        avg_price: f64,
+        side: &str,
+    ) -> FuturesOrder {
+        FuturesOrder {
+            order_id: format!("ex-{cid}"),
+            symbol: "BTCUSDT".to_string(),
+            side: side.to_string(),
+            position_side: "LONG".to_string(),
+            price: 30_000.0,
+            orig_qty,
+            executed_qty,
+            status: status.to_string(),
+            order_type: "LIMIT".to_string(),
+            reduce_only: false,
+            time: 1_000,
+            client_order_id: cid.to_string(),
+            avg_price,
+            stop_price: 0.0,
+            close_position: false,
+            update_time: 1_000,
+        }
+    }
+
+    fn mock_position(amt: f64, entry: f64) -> PositionRisk {
+        PositionRisk {
+            symbol: "BTCUSDT".to_string(),
+            position_amt: amt,
+            entry_price: entry,
+            mark_price: 30_200.0,
+            un_realized_profit: 200.0,
+            leverage: 10.0,
+            margin_type: "ISOLATED".to_string(),
+            position_side: "LONG".to_string(),
+            liquidation_price: 25_000.0,
+            notional: 30_200.0,
+            isolated_margin: 300.0,
+            isolated_wallet: Some(300.0),
+            update_time: Some(1_000),
+        }
+    }
+
+    fn seed_in_flight(st: &AppState, cid: &str, qty: f64, side: &str) {
+        let rec = IdemRecord::new(
+            "binance", "BTCUSDT", cid, side, qty, 30_000.0, "LONG", false, 1_000,
+        );
+        st.idem.lock().unwrap().upsert(rec);
+    }
+
+    #[tokio::test]
+    async fn partial_fill_keeps_idem_in_flight_without_local_write() {
+        let dir = temp_dir("partial");
+        let st = AppState::load(dir.clone());
+        seed_in_flight(&st, "cid-partial", 1.0, "BUY");
+
+        let source = build_mock(MockPull {
+            orders: vec![mock_order(
+                "cid-partial",
+                "PARTIALLY_FILLED",
+                1.0,
+                0.4,
+                30_050.0,
+                "BUY",
+            )],
+            ..Default::default()
+        });
+        let report = run_reconciliation(&st, &source, "binance", false, 2_000).await;
+
+        let entry = report
+            .entries
+            .iter()
+            .find(|e| e.client_order_id == Some("cid-partial".to_string()))
+            .unwrap();
+        assert!(entry.auto_applicable);
+        assert!(!entry.requires_manual);
+
+        // 部分成交证据不足以把幂等记录推进为成功；只读运行后记录仍是 InFlight。
+        {
+            let guard = st.idem.lock().unwrap();
+            let rec = guard.get("binance", "cid-partial").unwrap();
+            assert_eq!(rec.status, IdemStatus::InFlight);
+        }
+
+        // apply=auto 同样不推进部分成交记录（等待剩余成交回报）。
+        let source2 = build_mock(MockPull {
+            orders: vec![mock_order(
+                "cid-partial",
+                "PARTIALLY_FILLED",
+                1.0,
+                0.4,
+                30_050.0,
+                "BUY",
+            )],
+            ..Default::default()
+        });
+        let _ = run_reconciliation(&st, &source2, "binance", true, 2_000).await;
+        let guard = st.idem.lock().unwrap();
+        let rec = guard.get("binance", "cid-partial").unwrap();
+        assert_eq!(rec.status, IdemStatus::InFlight);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn absent_order_is_manual_when_reachable_query_again_when_unreachable() {
+        let dir = temp_dir("absent");
+        let st = AppState::load(dir.clone());
+        seed_in_flight(&st, "cid-ghost", 1.0, "BUY");
+
+        let source = build_mock(MockPull::default());
+        let report = run_reconciliation(&st, &source, "binance", false, 2_000).await;
+        let entry = report
+            .entries
+            .iter()
+            .find(|e| e.client_order_id == Some("cid-ghost".to_string()))
+            .unwrap();
+        assert_eq!(entry.action, "absent_manual_check");
+        assert!(entry.requires_manual);
+        assert!(!entry.auto_applicable);
+
+        let fail_source = build_mock(MockPull {
+            orders_fail: Some("network timeout".to_string()),
+            ..Default::default()
+        });
+        let report = run_reconciliation(&st, &fail_source, "binance", false, 2_001).await;
+        let entry = report
+            .entries
+            .iter()
+            .find(|e| e.client_order_id == Some("cid-ghost".to_string()))
+            .unwrap();
+        assert_eq!(entry.action, "query_again");
+        assert!(report.summary.error >= 1);
+        let guard = st.idem.lock().unwrap();
+        let rec = guard.get("binance", "cid-ghost").unwrap();
+        assert_eq!(rec.status, IdemStatus::InFlight);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn conflict_entry_is_manual_and_marks_degraded_on_apply() {
+        let dir = temp_dir("conflict");
+        let st = AppState::load(dir.clone());
+        seed_in_flight(&st, "cid-conf", 1.0, "BUY");
+
+        let exch = mock_order("cid-conf", "NEW", 2.0, 0.0, 0.0, "SELL");
+        let source = build_mock(MockPull {
+            orders: vec![exch.clone()],
+            ..Default::default()
+        });
+        let report = run_reconciliation(&st, &source, "binance", false, 2_000).await;
+        let conflict = report
+            .entries
+            .iter()
+            .find(|e| e.kind == EntryKind::Idempotent)
+            .unwrap();
+        assert!(conflict.requires_manual);
+        assert!(!conflict.auto_applicable);
+
+        let source2 = build_mock(MockPull {
+            orders: vec![exch],
+            ..Default::default()
+        });
+        let report = run_reconciliation(&st, &source2, "binance", true, 2_001).await;
+        assert!(report.notes.iter().any(|n| n.contains("本地自动修正")));
+        let guard = st.idem.lock().unwrap();
+        let rec = guard.get("binance", "cid-conf").unwrap();
+        assert!(rec.degraded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn position_mismatch_is_reported_manual_without_touching_margin() {
+        let dir = temp_dir("position");
+        let st = AppState::load(dir.clone());
+        let source = build_mock(MockPull {
+            positions: vec![mock_position(2.0, 30_000.0)],
+            ..Default::default()
+        });
+        let report = run_reconciliation(&st, &source, "binance", false, 2_000).await;
+        let pos = report
+            .entries
+            .iter()
+            .find(|e| e.kind == EntryKind::Position)
+            .unwrap();
+        assert!(pos.requires_manual);
+        assert!(!pos.auto_applicable);
+        assert_eq!(pos.bucket, "diff");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auth_error_preserves_local_state_and_sets_error_status() {
+        let dir = temp_dir("auth");
+        let st = AppState::load(dir.clone());
+        seed_in_flight(&st, "cid-auth", 1.0, "BUY");
+        let source = build_mock(MockPull {
+            orders_fail: Some("invalid api key".to_string()),
+            positions_fail: Some("invalid api key".to_string()),
+            ..Default::default()
+        });
+        let report = run_reconciliation(&st, &source, "binance", false, 2_000).await;
+        assert!(!report.reachable);
+        assert_eq!(report.summary.error, 1);
+        assert_eq!(st.reconcile.lock().unwrap().last_status, "error");
+        assert!(st.reconcile.lock().unwrap().last_error.is_some());
+        let guard = st.idem.lock().unwrap();
+        let rec = guard.get("binance", "cid-auth").unwrap();
+        assert_eq!(rec.status, IdemStatus::InFlight);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn empty_exchange_lists_do_not_panic_or_mark_missing() {
+        let dir = temp_dir("empty");
+        let st = AppState::load(dir.clone());
+        seed_in_flight(&st, "cid-empty", 1.0, "BUY");
+        let source = build_mock(MockPull::default());
+        let report = run_reconciliation(&st, &source, "binance", false, 2_000).await;
+        assert!(report.reachable);
+        assert_eq!(report.summary.error, 0);
+        assert!(report
+            .entries
+            .iter()
+            .any(|e| e.client_order_id == Some("cid-empty".to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

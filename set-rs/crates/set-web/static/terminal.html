@@ -409,9 +409,14 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
             <tbody id="futTrigBody"></tbody>
           </table></div>
           <div style="margin:10px 0 4px;font-size:12px;font-weight:600">对账报告（只读；本地状态自动修正需后端二次确认，前端不发起撤单 / 改单 / 补单）</div>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+            <label style="font-size:12px">定时对账间隔（秒，0=关闭）<input id="reconInterval" type="number" min="0" step="30" style="width:90px;margin-left:4px"></label>
+            <button class="small" id="reconIntervalBtn">保存间隔</button>
+            <span id="reconLastRun" class="mini"></span>
+          </div>
           <div id="reconSummary" class="mini" style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:6px"></div>
           <div style="overflow-x:auto"><table>
-            <thead><tr><th>类型</th><th>客户端单号</th><th>交易所单号</th><th>数量（本地/交易所）</th><th>价格（本地/交易所）</th><th>状态（本地/交易所）</th><th>原因</th><th>建议动作</th><th>处理</th></tr></thead>
+            <thead><tr><th>类型</th><th>客户端单号</th><th>交易所单号</th><th>数量（本地/交易所）</th><th>价格（本地/交易所）</th><th>状态（本地/交易所）</th><th>原因</th><th>建议动作</th><th>处理</th><th>操作</th></tr></thead>
             <tbody id="futReconBody"></tbody>
           </table></div>
           <div id="futSettingsBox" style="margin:10px 0 4px;display:none">
@@ -545,8 +550,8 @@ const S={
   futSettings:{mode:null, busy:false},
   // 合约历史：orders 历史委托 / trades 历史成交；busy 防重复查询；cursor 分页锚点。
   history:{kind:'orders', busy:false, cursor:null, hasMore:false, rows:[]},
-  // 对账报告：只读拉取 + 纯前端汇总；busy 防重复查询。
-  reconcile:{busy:false, report:null},
+  // 对账报告：只读拉取 + 纯前端汇总；busy 防重复查询；settings 为后台定时间隔与最近状态。
+  reconcile:{busy:false, report:null, settings:{interval_secs:0,last_at:null,last_status:'disabled',last_error:null,applied_count:0}},
 };
 const IV_SEC={'1m':60,'5m':300,'15m':900,'30m':1800,'1h':3600,'4h':14400,'1d':86400};
 const WATCH=['BTC/USDT','ETH/USDT','SOL/USDT','BNB/USDT','XRP/USDT','DOGE/USDT','ADA/USDT','LINK/USDT','LTC/USDT','TRX/USDT'];
@@ -1094,7 +1099,7 @@ function setAcctMode(mode){
   $('spotPanel').style.display = mode==='spot'?'':'none';
   $('futPanel').style.display = mode==='futures'?'':'none';
   document.querySelectorAll('#modeSpotBtn,#modeFuturesBtn').forEach(b=>b.classList.toggle('active',b.dataset.mode===mode));
-  if(mode==='futures') queryFutures();
+  if(mode==='futures'){ queryFutures(); loadReconcileSettings(); }
 }
 function pnlSpan(v){
   if(v==null||v===''||isNaN(Number(v))) return '—';
@@ -1173,7 +1178,7 @@ function renderFutures(d){
     const untouched=Math.abs(Number(o.executed_qty)||0)<=1e-12;
     const amendable=untouched && String(o.order_type||'').toUpperCase().includes('LIMIT');
     return `
-    <tr title="${tip}">
+    <tr data-cid="${reconAttr(o.client_order_id||'')}" data-oid="${reconAttr(o.order_id)}" title="${tip}">
       <td>${esc(o.symbol)}</td>
       <td>${o.side==='SELL'?'<span class="tag short">卖</span>':'<span class="tag long">买</span>'}</td>
       <td>${esc(o.position_side)}</td>
@@ -1232,6 +1237,7 @@ function reconPair(a,b){
   const y=(b===null||b===undefined)?'—':fmtNum(b);
   return `${x} / ${y}`;
 }
+function reconAttr(v){ return String(v||'').replace(/["\\]/g,'\\$&'); }
 function renderReconcile(report){
   S.reconcile.report=report;
   const entries=report.entries||[];
@@ -1242,9 +1248,14 @@ function renderReconcile(report){
     `<span>待确认 ${summary.pending}</span>`+
     `<span>错误 ${summary.error}</span>`;
   const body=$('futReconBody');
-  if(!entries.length){ body.innerHTML='<tr><td colspan="9" class="empty">暂无对账明细。</td></tr>'; return; }
-  body.innerHTML=entries.map(e=>{
+  if(!entries.length){ body.innerHTML='<tr><td colspan="10" class="empty">暂无对账明细。</td></tr>'; return; }
+  body.innerHTML=entries.map((e,i)=>{
     const status=`${esc(e.local_status||'—')} / ${esc(e.exchange_status||'—')}`;
+    const disp=ReconcileUI.disposition(e);
+    let actionBtn;
+    if(disp==='auto') actionBtn=`<button class="small" data-recon-idx="${i}" data-recon-act="auto">本地修正</button>`;
+    else if(disp==='manual') actionBtn=`<button class="small" data-recon-idx="${i}" data-recon-act="manual">人工处理</button>`;
+    else actionBtn='<span class="mini">等待对账</span>';
     return `<tr>
       <td>${esc(RECON_KIND[e.kind]||e.kind||'—')}</td>
       <td>${esc(e.client_order_id||'—')}</td>
@@ -1255,8 +1266,79 @@ function renderReconcile(report){
       <td>${esc(e.reason||'—')}</td>
       <td>${esc(ReconcileUI.actionLabel(e.action))}</td>
       <td>${esc(ReconcileUI.handlingHint(e))}</td>
+      <td style="white-space:nowrap">${actionBtn}</td>
     </tr>`;
   }).join('');
+  body.querySelectorAll('[data-recon-idx]').forEach(btn=>{
+    btn.onclick=()=>{
+      const idx=Number(btn.dataset.reconIdx);
+      if(btn.dataset.reconAct==='auto') applyReconcileEntry(idx); else locateReconcileEntry(idx);
+    };
+  });
+}
+function renderReconLastRun(){
+  const s=S.reconcile.settings;
+  const iv=ReconcileUI.describeInterval(s.interval_secs);
+  const status=ReconcileUI.statusText(s.last_status);
+  const when=s.last_at?fmtTime(s.last_at*1000):'—';
+  $('reconLastRun').textContent=`${iv} · ${status} · 上次 ${when}${s.last_error?' · '+s.last_error:''}`;
+}
+async function loadReconcileSettings(){
+  try{
+    const d=await api('/api/account/reconcile/settings');
+    S.reconcile.settings=Object.assign(S.reconcile.settings,d);
+    $('reconInterval').value=d.interval_secs||0;
+    renderReconLastRun();
+  }catch(e){ $('reconLastRun').textContent=e.message; }
+}
+async function saveReconcileSettings(){
+  const secs=Math.max(0,Number($('reconInterval').value)||0);
+  try{
+    const d=await api('/api/account/reconcile/settings',{method:'POST',body:JSON.stringify({interval_secs:secs})});
+    S.reconcile.settings=Object.assign(S.reconcile.settings,d);
+    renderReconLastRun();
+    notify('对账间隔已保存', ReconcileUI.describeInterval(secs), 'ok');
+  }catch(e){ notify('对账间隔保存失败', e.message, 'err'); }
+}
+async function applyReconcileEntry(idx){
+  const report=S.reconcile.report; if(!report||S.reconcile.busy) return;
+  const entry=report.entries[idx]; if(!entry) return;
+  const ex=$('acctExchange').value;
+  modal({title:'应用本地自动修正', body:ReconcileUI.applyConfirmText(entry), okText:'仅更新本地状态',
+    onOk:async()=>{
+      S.reconcile.busy=true;
+      try{
+        const d=await api(`/api/account/reconcile?exchange=${encodeURIComponent(ex)}&apply=auto`);
+        renderReconcile(d);
+        notify('本地修正已应用', `一致 ${d.summary.consistent} / 差异 ${d.summary.diff} / 待确认 ${d.summary.pending} / 错误 ${d.summary.error}`, d.summary.error?'err':'ok');
+      }catch(e){
+        notify('本地修正失败', `${e.message}；报告结论未改变`, 'err');
+      }finally{ S.reconcile.busy=false; }
+    }});
+}
+function locateReconcileEntry(idx){
+  const report=S.reconcile.report; if(!report) return;
+  const entry=report.entries[idx]; if(!entry) return;
+  const target=ReconcileUI.manualTarget(entry);
+  let row=null;
+  if(target==='triggers'){
+    row=document.querySelector(`#futTrigBody tr[data-cid="${reconAttr(entry.client_order_id)}"]`);
+  }else if(target==='orders'){
+    row=document.querySelector(`#futOrdBody tr[data-oid="${reconAttr(entry.exchange_order_id)}"]`)
+      || document.querySelector(`#futOrdBody tr[data-cid="${reconAttr(entry.client_order_id)}"]`);
+  }
+  if(row){
+    row.scrollIntoView({block:'center'});
+    row.style.outline='2px solid #4a90e2';
+    setTimeout(()=>{ row.style.outline=''; },2500);
+    return;
+  }
+  modal({title:'人工处理指引',
+    body:`<div class="mini">${esc(entry.reason||'—')}</div>
+      <div class="mini" style="margin-top:8px">建议动作：${esc(ReconcileUI.actionLabel(entry.action))}</div>
+      <div class="mini" style="margin-top:8px">${esc(ReconcileUI.handlingHint(entry))}</div>
+      <div class="mini" style="margin-top:8px;color:var(--red)">对账不提供一键撤单 / 补单；如需撤单或改单，请在挂单表格对应行手动操作并二次确认。</div>`,
+    okText:'知道了'});
 }
 async function runReconcile(){
   if(S.reconcile.busy) return;
@@ -1307,7 +1389,7 @@ function renderTriggers(){
         </div><div class="mini">${fmtNum(r.filled_qty,4)} / ${fmtNum(r.qty,4)}</div>`
       : fmtNum(r.filled_qty,4);
     const statusCell=`<span style="color:${meta.color}">${meta.label}</span>${meta.hint?`<div class="mini" style="color:${meta.color}">${esc(meta.hint)}</div>`:''}`;
-    return `<tr title="客户端单号 ${esc(r.client_order_id||'—')}">
+    return `<tr data-cid="${reconAttr(r.client_order_id||'')}" data-tid="${reconAttr(r.id)}" title="客户端单号 ${esc(r.client_order_id||'—')}">
       <td>${esc(r.symbol)}</td>
       <td>${sideTag}</td>
       <td>${TRIGGER_KIND_LABEL[r.kind]||esc(r.kind)}</td>
@@ -1776,6 +1858,7 @@ $('modeSpotBtn').addEventListener('click',()=>setAcctMode('spot'));
 $('modeFuturesBtn').addEventListener('click',()=>setAcctMode('futures'));
 $('futQueryBtn').addEventListener('click',queryFutures);
 $('reconBtn').addEventListener('click',runReconcile);
+$('reconIntervalBtn').addEventListener('click',saveReconcileSettings);
 $('trigRefreshBtn').addEventListener('click',()=>queryTriggers(true));
 $('trigStatusFilter').addEventListener('change',()=>queryTriggers(false));
 $('acctExchange').addEventListener('change',()=>{ if(S.acctMode==='futures') queryFutures(); });

@@ -111,6 +111,67 @@
     return '等待后续对账回报';
   }
 
+  /** 条目处置分类：`auto`（本地自动修正）/ `manual`（人工确认）/ `wait`（等待对账）。 */
+  function disposition(entry) {
+    var c = classify(entry);
+    if (c.autoApplicable) return 'auto';
+    if (c.requiresManual) return 'manual';
+    return 'wait';
+  }
+
+  /** 人工处理应定位到的现有面板：挂单 / 条件单 / 持仓；无法定位时返回 none。 */
+  function manualTarget(entry) {
+    if (!entry || typeof entry !== 'object') return 'none';
+    switch (entry.kind) {
+      case 'conditional':
+        return 'triggers';
+      case 'position':
+        return 'positions';
+      case 'order':
+      case 'fill':
+      case 'idempotent':
+        return 'orders';
+      default:
+        return 'none';
+    }
+  }
+
+  /** 自动修正二次确认文案：明确只更新本地状态，不向交易所发起写请求。 */
+  function applyConfirmText(entry) {
+    var cid = (entry && entry.client_order_id) ? `（单号 ${entry.client_order_id}）` : '';
+    return `确认仅更新本地幂等记录 / 条件单状态与成交汇总${cid}？\n注意：不会向交易所下单、撤单或改单；交易所侧操作仍需在挂单 / 条件单表格手动确认。`;
+  }
+
+  /** 定时对账是否开启（间隔 > 0 秒）。 */
+  function intervalEnabled(secs) {
+    return Number(secs) > 0;
+  }
+
+  /** 间隔中文描述；0 表示关闭。 */
+  function describeInterval(secs) {
+    var n = Number(secs) || 0;
+    if (n <= 0) return '关闭';
+    if (n < 60) return `每 ${n} 秒`;
+    if (n < 3600) return `每 ${Math.round(n / 60)} 分钟`;
+    return `每 ${(n / 3600).toFixed(1).replace(/\.0$/, '')} 小时`;
+  }
+
+  /** 最近一次对账状态中文标签。 */
+  function statusText(status) {
+    switch (status) {
+      case 'ok':
+        return '最近对账成功';
+      case 'error':
+        return '最近对账失败（本地状态未覆盖）';
+      case 'idle':
+        return '等待下次对账';
+      case 'disabled':
+        return '定时对账已关闭';
+      default:
+        return '尚未对账';
+    }
+  }
+
   return {
     BUCKETS: BUCKETS,
     bucketOf: bucketOf,
@@ -121,6 +182,12 @@
     actionLabel: actionLabel,
     severityLabel: severityLabel,
     errorMessage: errorMessage,
-    handlingHint: handlingHint
+    handlingHint: handlingHint,
+    disposition: disposition,
+    manualTarget: manualTarget,
+    applyConfirmText: applyConfirmText,
+    intervalEnabled: intervalEnabled,
+    describeInterval: describeInterval,
+    statusText: statusText
   };
 });

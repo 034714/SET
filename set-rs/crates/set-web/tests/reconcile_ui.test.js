@@ -90,3 +90,40 @@ test('动作标签与处理建议文案覆盖自动 / 人工 / 等待分支', ()
   assert.match(UI.handlingHint(manual), /人工确认/);
   assert.match(UI.handlingHint(waiting), /等待/);
 });
+
+test('disposition 区分自动修正 / 人工确认 / 等待；manualTarget 路由到对应面板', () => {
+  const auto = entry({ auto_applicable: true, requires_manual: false });
+  const manualOrder = entry({ requires_manual: true, kind: 'order' });
+  const manualTrigger = entry({ requires_manual: true, kind: 'conditional' });
+  const manualPos = entry({ requires_manual: true, kind: 'position' });
+  const waiting = entry({});
+
+  assert.equal(UI.disposition(auto), 'auto');
+  assert.equal(UI.disposition(manualOrder), 'manual');
+  assert.equal(UI.disposition(waiting), 'wait');
+
+  assert.equal(UI.manualTarget(manualOrder), 'orders');
+  assert.equal(UI.manualTarget(manualTrigger), 'triggers');
+  assert.equal(UI.manualTarget(manualPos), 'positions');
+  assert.equal(UI.manualTarget({ kind: 'unknown' }), 'none');
+});
+
+test('自动修正确认文案明确不向交易所发写请求；单号可选携带', () => {
+  const text = UI.applyConfirmText(entry({ client_order_id: 'cid-9' }));
+  assert.match(text, /本地幂等记录/);
+  assert.match(text, /不会向交易所下单、撤单或改单/);
+  assert.match(text, /cid-9/);
+  assert.doesNotMatch(UI.applyConfirmText(entry({ client_order_id: null })), /单号/);
+});
+
+test('间隔开关与描述、状态标签覆盖关闭 / 开启 / 成功 / 失败分支', () => {
+  assert.equal(UI.intervalEnabled(0), false);
+  assert.equal(UI.intervalEnabled(300), true);
+  assert.equal(UI.describeInterval(0), '关闭');
+  assert.equal(UI.describeInterval(120), '每 2 分钟');
+  assert.equal(UI.describeInterval(3600), '每 1 小时');
+
+  assert.match(UI.statusText('ok'), /成功/);
+  assert.match(UI.statusText('error'), /失败/);
+  assert.match(UI.statusText('disabled'), /关闭/);
+});

@@ -1297,6 +1297,32 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   - `apply=auto` 后端路径已就绪，前端本轮只做只读面板；自动修正的二次确认 UI 与「查看详情 / 跳转撤单 / 改单 / 条件单操作」接线留待后续。
   - 真实 API 状态字符串、成交字段口径、持仓方向归一化需联网回归核对。
 
+### 定时只读对账、人工确认入口与服务层集成测试（2026-12-15，分支 feat/rust-full-rewrite）
+
+- 接入点与设置项：
+  - 设置：`Settings.reconcile_interval_secs: Option<u64>`（持久化到 `settings.json`）；`AppState.reconcile: Arc<Mutex<ReconcileRuntime>>` 记录 `interval_secs / last_at / last_status / last_error / applied_count`。**默认 `0` = 关闭**（保守，未默认开启定时）；仅在已配置凭据且间隔 > 0 时后台运行。
+  - 路由：`GET /api/account/reconcile/settings` 查询间隔与最近运行状态；`POST /api/account/reconcile/settings` 提交 `{ interval_secs }`（`0` 关闭）。按需接口仍为 `POST /api/account/reconcile?exchange=...&apply=auto`。
+  - 后台任务：`lib.rs::reconcile_background` 挂在既有 tokio runtime（`serve()` 与 `start_ephemeral()` 各 `tokio::spawn`，未引入调度框架 / 新依赖）；间隔为 0 时每 30 秒复查配置；开启后按间隔轮询。后台运行 **`apply` 恒为 `false`**，只做只读拉取 + 生成报告，不撤单 / 不改单 / 不补单，也不写本地状态；连续失败指数退避，封顶 `RECON_BACKOFF_CAP_SECS = 1800` 秒；网络 / 鉴权失败保留原状态并写入 error 状态，不刷屏。
+  - 只读接缝：`ReconcileSource`（两个 `Arc<dyn Fn() -> Pin<Box<dyn Future<...>> + Send>>` 闭包：拉挂单、拉持仓）；生产构造在 `FutClient::reconcile_source`，复用既有 `open_orders` / `positions` 读取方法；**未改 `FuturesTrading` trait 签名**，无第三方 mock 框架；mock 仅存在于 `#[cfg(test)]` 模块。
+  - 编排服务：`run_reconciliation(st, source, exchange, apply, now)` 集中「拉取 → 本地快照 → `run_reconcile` → `build_report` → 可选 `apply_reconcile_plan` + 持久化幂等 / 条件单记录 → `save_report` → 更新 runtime 状态」；`account_reconcile` handler 变薄为凭据校验 → 构造只读 client → 调服务。
+- 前端变化（`reconcile_ui.js` 纯函数 + `terminal.html` 接线；DOM / 网络只在 HTML 层）：
+  - 纯函数：`disposition`（auto / manual / wait）、`manualTarget`（orders / triggers / positions / none）、`applyConfirmText`（二次确认文案，明确仅更新本地状态 / 快照 / 幂等记录，不向交易所下单 / 撤单 / 改单）、`intervalEnabled`、`describeInterval`、`statusText`。
+  - `auto_applicable` 条目：「本地修正」按钮 → 二次确认弹窗 → 调 `?apply=auto`；失败 / 超时保留旧报告与本地结论，错误态提示。
+  - `requires_manual` 条目：「人工处理」入口；能复用既有挂单 / 条件单行的，按 `data-cid / data-oid / data-tid` 定位并滚动高亮；无法自动执行的（补单 / 冲突复核 / 超时未知）弹出原因与操作指引；**不提供一键撤单 / 一键补单**。
+  - 面板新增间隔输入、保存按钮、最近运行时间 / 状态 / 错误展示；汇总与明细筛选、状态文案、确认流程均由 `reconcile_ui.js` 纯函数承载。
+- 自动 vs 人工边界（与上轮一致，本轮补 UI 接线）：
+  - 本地自动修正仅限：确认成交 → 幂等记录写成功回执；确认拒绝 → 置 `Failed`；条件单按既有 `reconcile_from_order` 更新；冲突条目标记 `degraded`。部分成交、已撤、待确认、超时 / 未知条目保持 `InFlight`，等待后续对账证据。
+  - 人工处理覆盖：撤单 / 改单、补单 / 重新下单、冲突复核、超时 / 未知 / 确认缺失、持仓数量 / 均价差异；对账链路不发起任何交易所写操作。
+- 测试（离线，不联网；mock 只进测试二进制）：
+  - 服务层 `mod reconcile_service_tests`（6 个 `#[tokio::test]`）：部分成交（只读与 `apply=auto` 均不推进幂等记录）、可达但委托缺失（人工核对）/ 不可达（`query_again`，记录不变）、幂等冲突（人工，apply 后 `degraded=true`）、持仓差异（人工、不动保证金）、鉴权 / 网络错误（`reachable=false`、error 计数、runtime `last_status=="error"`、记录仍 `InFlight`）、空响应（可达、error=0、不 panic）。
+  - 前端 `node --test`：3 个新用例（`disposition` / `manualTarget`、`applyConfirmText`、间隔与状态文案）。
+- 门禁实测：Rust 工作区 **280 通过 / 0 失败**（基线 274 + 本轮 6 服务层用例；set-web 67）；前端 **34 pass / 0 fail**（基线 31 + 本轮 3）；`node --check` 全部 `static/*.js` 通过；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace --all-targets` 新增代码零告警，存量告警与基线持平。
+- 未接入与待后续：
+  - **HTTP handler 路由层离线未覆盖**：接缝覆盖到服务函数层；`FutClient` 仍绑定真实交易所实现，axum 路由 / 状态码 / 查询参数解析未写离线测试（原因：未引入 trait mock 与测试 AppState 装配；后续若补，需先评估最小 handler 测试装配）。
+  - 定时为「按需 + 后台只读」；后台任务只取凭据列表第一个交易所；未提供前端「立即触发」按钮（内部服务函数可直接调用，HTTP 触发仍走按需接口）。
+  - 分叉项（需用户拍板，本轮未擅自扩大）：定时对账是否默认开启（当前默认关闭）；前端是否保留 `apply=auto` 二次确认入口（本轮已实现本地修正按钮）；是否新增交易所；是否为测试改 `FuturesTrading` trait 签名（当前未改）。
+  - 真实 API 状态字符串、成交字段口径、持仓方向归一化、后台退避在真实断网 / 鉴权失效下的表现需联网回归核对。
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。
