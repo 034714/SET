@@ -1226,6 +1226,18 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   - 成交明细 fee / realized_pnl 聚合沿用 `apply_fill` 既有加权口径；对账委托回报仅带 executed_qty / avg_price，不含逐笔成交明细，未硬造聚合字段。
 - 测试（离线）：Rust 工作区 **259 通过、0 失败**（broker 49、core 11、data 5、decision 20、engine 13、exchange 115、web 46；web 较上轮 39 +7）；前端 `node --test` 13 pass / 0 fail；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace --all-targets` 计数 80，与基线持平，新增测试代码零 warning。
 
+### 图表价格线几何与校验纯函数（2026-12-15，分支 feat/rust-full-rewrite）
+
+- 范围：新增无 DOM / 网络依赖的 UMD 纯函数模块与 `node:test`；K 线坐标换算仍由 lightweight-charts 的 `priceToCoordinate` / `coordinateToPrice` 负责，未替换图表库缩放口径；未新增网络请求、未改下单 / 风控默认开关、未引入依赖。
+- 改动文件：
+  - `crates/set-web/static/chart_lines_ui.js`（新建，UMD：浏览器挂 `window.ChartLinesUI`，Node 走 `module.exports`）：`priceToY` / `yToPrice` 线性价格 ↔ 像素 y 换算（越界 clamp、NaN / 负高度 / 零或反向区间返回 null，二者互逆）；`hitLine` 按输入数组顺序返回首条命中线（优先级沿用现有 `hitOrderLine` 遍历顺序）；`decimalsForPrice` / `roundToDecimals` / `snapPrice`（tickSize 为正时吸附到 tick 整数倍，否则按价格量级小数位取整，口径沿用终端 `tickDec` / `roundTick`）；`validateLineOrder` 返回 `{ valid, reason }`（多头 SL<入场<TP1、空头 SL>入场>TP1，缺止损或 TP1 不约束）；`linesUnchanged` 逐项有限数相等判定（口径与 `TradeFeedbackUI.valuesUnchanged` 一致）。
+  - `crates/set-web/tests/chart_lines_ui.test.js`（新建，6 个 `node:test` 断言）：换算中点 / 上下边界与互逆、越界 clamp 与边距、非法输入返回 null、命中优先级与半径外 / 非法输入、tick 吸附与量级小数位、多空线序校验与缺字段 / 非法入场价、未变化判定与快照缺失。
+  - `crates/set-web/static/terminal.html`：引入 `chart_lines_ui.js`；`validateOrder` 的 SL / TP1 / 入场顺序校验委托给 `validateLineOrder`（提示文案与原内联实现逐字一致）。命中判定、坐标换算与 tick 取整热路径保持图表库调用与原内联实现，避免无头环境无法验证的渲染行为漂移。
+- 未接入与待真机验证：
+  - 模块内线性 `priceToY` / `yToPrice` 仅作可离线单测的独立辅助，未替换图表库坐标方法；拖拽手柄命中半径在不同 DPI / 缩放下的手感、线性映射与库实际 scale 的一致性、极小价格标的的 tick 精度、边界价相等时的提示，需真机或截图验证。
+- 测试（离线）：Rust 工作区 **259 通过、0 失败**（本轮未改动 Rust）；前端 `node --test` **19 pass / 0 fail**（基线 13 + 本轮 6）；`node --check` 全部 `static/*.js` 通过；`cargo fmt --all -- --check` 干净；`cargo clippy --offline --workspace --all-targets` 计数 **80**，与基线持平，新增前端代码不参与 Rust lint。
+
+
 ## 6. 提交与 CI
 
 - 当前工作分支：`feature/chart-advanced-ui`（HEAD `4036c30`）。
