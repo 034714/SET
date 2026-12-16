@@ -1,11 +1,14 @@
+import json
+import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pandas as pd
 
 from sim import engine as E, prompt as P
-from web import live
+from web import live, markets
 
 
 def replay(actions, bars, costs=None):
@@ -268,6 +271,77 @@ class ReverseExitTests(unittest.TestCase):
             self.assertIn('反向平仓', sent[-1][1])
             self.assertIn('平仓：98.0', sent[-1][1])
             self.assertIn('-0.40R', sent[-1][1])
+
+
+class HeatAiAutoOffTests(unittest.TestCase):
+    def test_single_market_leaving_binance_turns_off_heat_ai(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / '.live_settings.json'
+            eng = live.LiveEngine(symbol='XAUTUSDT', interval='15m', settings_path=cfg_path,
+                                  heat_cache=None, source='binance_spot')
+            self.assertTrue(eng.heat_ai_on)
+
+            # 币安现货 -> 币安合约：仍属币安，保持开启
+            with patch.object(live.F, 'price', return_value=100.0):
+                res = eng.set_config({'source': 'binance'})
+            self.assertTrue(res['ok'])
+            self.assertTrue(eng.heat_ai_on)
+            self.assertTrue(res['config']['heat_ai'])
+
+            # 币安 -> TradingView：离开币安，自动关闭并存盘
+            res2 = eng.set_config({'source': 'tradingview'})
+            self.assertTrue(res2['ok'])
+            self.assertFalse(eng.heat_ai_on)
+            self.assertFalse(res2['config']['heat_ai'])
+            saved = json.loads(cfg_path.read_text(encoding='utf-8'))
+            self.assertFalse(saved['heat_ai'])
+
+            # TradingView -> 币安现货：切回币安，自动重新打开并存盘
+            res3 = eng.set_config({'source': 'binance_spot'})
+            self.assertTrue(res3['ok'])
+            self.assertTrue(eng.heat_ai_on)
+            self.assertTrue(res3['config']['heat_ai'])
+            saved = json.loads(cfg_path.read_text(encoding='utf-8'))
+            self.assertTrue(saved['heat_ai'])
+
+    def test_multi_market_leaving_binance_turns_off_heat_ai_and_rolls_back_on_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            single = root / '.live_settings.json'
+            multi = root / '.multi_settings.json'
+            single.write_text(json.dumps({'source': 'binance_spot', 'symbol': 'XAUTUSDT',
+                                          'interval': '15m', 'heat_ai': True}), encoding='utf-8')
+            with patch.object(live, 'LIVE_EP_DIR', root / 'episodes'), \
+                 patch.object(live, 'LIVE_CARDS_DIR', root / 'cards'), \
+                 patch.object(live.LiveEngine, 'start', Mock()), \
+                 patch.object(live.LiveEngine, 'stop', Mock()):
+                mgr = markets.MarketManager(multi, single_settings_path=single)
+                self.assertTrue(mgr.engines['m1'].heat_ai_on)
+
+                # 存盘失败时回滚，不误关 heat_ai
+                with patch.object(mgr, '_save', side_effect=OSError('disk full')):
+                    fail = mgr.set_config({'source': 'tradingview'})
+                self.assertFalse(fail['ok'])
+                self.assertTrue(mgr.engines['m1'].heat_ai_on)
+                self.assertTrue(mgr.shared['heat_ai'])
+
+                # 正常切到 MT5 -> 自动关闭并持久化
+                ok = mgr.set_config({'source': 'mt5'})
+                self.assertTrue(ok['ok'])
+                self.assertFalse(mgr.engines['m1'].heat_ai_on)
+                self.assertFalse(mgr.shared['heat_ai'])
+                self.assertFalse(ok['config']['heat_ai'])
+                saved = json.loads(multi.read_text(encoding='utf-8'))
+                self.assertFalse(saved['heat_ai'])
+
+                # 从 MT5 切回币安现货 -> 自动重新打开并持久化
+                ok2 = mgr.set_config({'source': 'binance_spot'})
+                self.assertTrue(ok2['ok'])
+                self.assertTrue(mgr.engines['m1'].heat_ai_on)
+                self.assertTrue(mgr.shared['heat_ai'])
+                self.assertTrue(ok2['config']['heat_ai'])
+                saved = json.loads(multi.read_text(encoding='utf-8'))
+                self.assertTrue(saved['heat_ai'])
 
 
 if __name__ == '__main__':

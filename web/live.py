@@ -885,6 +885,7 @@ class LiveEngine:
         url = body.get("feishu_webhook_url", "")
         if not isinstance(url, str) or (url.strip() and not _FEISHU_URL.fullmatch(url.strip())):
             return {"ok": False, "error": "请填写飞书自定义机器人的 HTTPS Webhook URL"}
+        previous_heat_ai = self.heat_ai_on
         try:
             if "atr_mult" in body:
                 C.ATR_MULT = max(0.1, min(3.0, float(body["atr_mult"]))); changed.append("区间ATR")
@@ -907,9 +908,12 @@ class LiveEngine:
         if any(k in body for k in ("symbol", "interval", "source")):
             analyze_now = body.get("analyze_now") is True
             r = self.request_switch(body.get("symbol"), body.get("interval"), body.get("source"),
-                                    analyze_now=analyze_now)
+                                    analyze_now=analyze_now, save_on_change=False)
             if not r.get("ok"):
+                self.heat_ai_on = previous_heat_ai
                 return r
+            if self.heat_ai_on != previous_heat_ai and "热力图/成交量辅助" not in changed:
+                changed.append("热力图/成交量辅助")
             changed.append("行情设置（已请求模拟决策，暂停、跳过或本根已处理时不重复执行）" if analyze_now else "行情设置")
         with self.lock:
             previous_url = self.feishu_webhook_url
@@ -918,11 +922,12 @@ class LiveEngine:
                 changed.append("飞书通知")
             if changed and not self._save_settings():
                 self.feishu_webhook_url = previous_url
+                self.heat_ai_on = previous_heat_ai
                 return {"ok": False, "error": "设置未能存盘"}
         return {"ok": True, "changed": changed, "config": self.get_config()}
 
     def request_switch(self, symbol: str | None, interval: str | None, source: str | None = None,
-                       *, analyze_now: bool = False) -> dict:
+                       *, analyze_now: bool = False, save_on_change: bool = True) -> dict:
         with self.lock:
             current = self.switch_req or {"source": self.source, "symbol": self.symbol, "interval": self.interval}
         target = current["source"] if source is None else source
@@ -955,8 +960,18 @@ class LiveEngine:
                 # 合约网络不通仍允许切换，交给行情线程报告连通性故障。
             except Exception:
                 return {"ok": False, "error": f"{_SOURCE_NAMES[target]}行情不可用或未找到品种：{sym}"}
+        left_binance = current["source"] in _BINANCE_SOURCES and target not in _BINANCE_SOURCES
+        entered_binance = current["source"] not in _BINANCE_SOURCES and target in _BINANCE_SOURCES
         with self.lock:
             self.switch_req = {"source": target, "symbol": sym, "interval": iv, "analyze_now": analyze_now}
+            if left_binance:
+                self.heat_ai_on = False
+                if save_on_change:
+                    self._save_settings()
+            elif entered_binance:
+                self.heat_ai_on = True
+                if save_on_change:
+                    self._save_settings()
             self._poll_wakeup.set()
         return {"ok": True, "pending": True}
 

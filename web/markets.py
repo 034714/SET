@@ -326,6 +326,10 @@ class MarketManager:
                         key = (target, live.MT5.cached_symbol(key[1]), iv)
                     if key in self._occupied(exclude=self.active):
                         raise ValueError('该数据源、品种和周期已在监控中')
+                    if src in live._BINANCE_SOURCES and target not in live._BINANCE_SOURCES:
+                        shared['heat_ai'] = False
+                    elif src not in live._BINANCE_SOURCES and target in live._BINANCE_SOURCES:
+                        shared['heat_ai'] = True
                     body = {**body, **dict(zip(_FIELDS, key))}
             except ValueError as exc:
                 return {'ok': False, 'error': str(exc)}
