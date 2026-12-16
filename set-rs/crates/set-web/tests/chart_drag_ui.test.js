@@ -34,6 +34,16 @@ test('像素 ↔ 价格换算互逆；数量 / 名义价值按合约面值与精
   assert.equal(UI.roundPrice(-1, 1, 0), null);
 });
 
+test('roundQty：tick 吸附 / 小数位取整；零、负、非法数量返回 null', () => {
+  assert.ok(Math.abs(UI.roundQty(1.234, 0.1) - 1.2) < 1e-9);
+  assert.equal(UI.roundQty(5.6, 1), 6);
+  assert.equal(UI.roundQty(1.2346, 0, 3), 1.235);
+  assert.equal(UI.roundQty(1.2, 0, 2), 1.2);
+  for (const bad of [0, -1, NaN, 'abc', null]) {
+    assert.equal(UI.roundQty(bad, 0.1, 3), null, String(bad));
+  }
+});
+
 test('风险金额与盈亏比：多空方向对称；缺少止损时风险为空', () => {
   const long = UI.buildPreview({
     side: 'long', entry: 30000, sl: 29500, tp1: 30500,
