@@ -202,50 +202,95 @@ def _entry_bar_exit(pos: Position, order: Order, bar, bar_time: int, *, use_tick
     return _exit_hit(pos, bar, bar_time, use_ticks=False)
 
 
-def _exit_hit(pos: Position, bar, bar_time: int, *, use_ticks: bool = True):
-    """处理持仓在这根 K 线的出场推进，支持半仓 tp1 + tp2。
+def _reverse_exit_price(exit_order: Order, bar) -> float:
+    """反向平仓单的实际触发价：突破单若开盘已越过触发价，按开盘价成交，避免虚优成交。"""
+    px = float(exit_order.entry)
+    if exit_order.kind == "stop" and "open" in bar:
+        bar_open = float(bar["open"])
+        if _entry_triggers_up(exit_order):
+            return max(px, bar_open)
+        return min(px, bar_open)
+    return px
+
+
+def _exit_hit(pos: Position, bar, bar_time: int, *, use_ticks: bool = True,
+              exit_order: Order | None = None):
+    """处理持仓在这根 K 线的出场推进，支持半仓 tp1 + tp2 及持仓反向平仓挂单。
     返回 (done, exit_price_for_log, outcome)：
       done=True 表示整单已出场；done=False 表示还有半仓在场（已平 tp1）。
     """
     lo, hi = bar["low"], bar["high"]
+    buy = pos.side == "buy"
 
-    def touched(price):
-        return lo <= price <= hi
+    # 若存在反向平仓挂单，按触发方向并入对应一侧（仅平仓，不反手开新仓）：
+    # - 反向突破单（stop）与止损同侧：更靠近现价的那一个先触发；
+    # - 反向限价单（limit）与止盈同侧：更靠近现价的那一个先触发。
+    sl_px, sl_outcome = pos.sl, "止损"
+    rev_target_px = None
+    if exit_order is not None and exit_order.side != pos.side:
+        rev_px = _reverse_exit_price(exit_order, bar)
+        if exit_order.kind == "stop":
+            if (buy and rev_px > pos.sl) or (not buy and rev_px < pos.sl):
+                sl_px, sl_outcome = rev_px, "反向平仓"
+        else:
+            rev_target_px = rev_px
 
-    # 未平半仓前：可能本根同时碰 sl 和 tp1
+    # 未平半仓前：可能本根同时碰保护侧（止损/反向突破平仓）和目标侧（TP1/反向限价平仓）
     if not pos.half_closed:
-        hit_sl = (lo <= pos.sl) if pos.side == "buy" else (hi >= pos.sl)
-        hit_tp1 = (hi >= pos.tp1) if pos.side == "buy" else (lo <= pos.tp1)
+        hit_sl = (lo <= sl_px) if buy else (hi >= sl_px)
+        rev_before_tp1 = (
+            rev_target_px is not None
+            and ((rev_target_px <= pos.tp1) if buy else (rev_target_px >= pos.tp1))
+        )
+        if rev_before_tp1:
+            hit_rev = (hi >= rev_target_px) if buy else (lo <= rev_target_px)
+            if hit_sl and hit_rev:
+                first = _which_first(pos, bar_time, sl_px, rev_target_px) if use_ticks else "sl"
+                if first == "sl":
+                    return True, sl_px, sl_outcome
+                return True, rev_target_px, "反向平仓"
+            if hit_sl:
+                return True, sl_px, sl_outcome
+            if hit_rev:
+                return True, rev_target_px, "反向平仓"
+            return False, None, ""
+
+        hit_tp1 = (hi >= pos.tp1) if buy else (lo <= pos.tp1)
         if hit_sl and hit_tp1:
-            first = _which_first(pos, bar_time, pos.sl, pos.tp1) if use_ticks else "sl"
+            first = _which_first(pos, bar_time, sl_px, pos.tp1) if use_ticks else "sl"
             if first == "sl":
-                return True, pos.sl, "止损"
+                return True, sl_px, sl_outcome
             # tp1 先到：平半仓，继续看剩半仓
             _do_half_tp1(pos)
         elif hit_sl:
-            return True, pos.sl, "止损"
+            return True, sl_px, sl_outcome
         elif hit_tp1:
             _do_half_tp1(pos)
         else:
             return False, None, ""
 
-    # 已平半仓（或本根刚平）：剩半仓不移保本,用原始止损扛到 tp2
+    # 已平半仓（或本根刚平）：剩半仓不移保本,用保护侧（原止损/反向突破平仓）扛到目标侧（tp2/反向限价平仓）
     # (回测: "扛原止损到tp2" 平均R最高 0.193 vs 现状保本 0.156)
-    sl = pos.sl
-    hit_sl = (lo <= sl) if pos.side == "buy" else (hi >= sl)
-    hit_tp2 = (hi >= pos.tp2) if pos.side == "buy" else (lo <= pos.tp2)
+    hit_sl = (lo <= sl_px) if buy else (hi >= sl_px)
     if pos.tp2 == pos.tp1:
         # tp2 等于 tp1：剩半仓也在 tp1 出，本根若已到 tp1 直接全平
         return True, pos.tp2, "止盈"
-    if hit_sl and hit_tp2:
-        first = _which_first(pos, bar_time, sl, pos.tp2) if use_ticks else "sl"
+
+    tp_px, tp_outcome = pos.tp2, "止盈"
+    if rev_target_px is not None:
+        if (buy and rev_target_px < pos.tp2) or (not buy and rev_target_px > pos.tp2):
+            tp_px, tp_outcome = rev_target_px, "反向平仓"
+
+    hit_tp = (hi >= tp_px) if buy else (lo <= tp_px)
+    if hit_sl and hit_tp:
+        first = _which_first(pos, bar_time, sl_px, tp_px) if use_ticks else "sl"
         if first == "sl":
-            return True, sl, "止损"
-        return True, pos.tp2, "止盈"
-    if hit_tp2:
-        return True, pos.tp2, "止盈"
+            return True, sl_px, sl_outcome
+        return True, tp_px, tp_outcome
+    if hit_tp:
+        return True, tp_px, tp_outcome
     if hit_sl:
-        return True, sl, "止损"
+        return True, sl_px, sl_outcome
     return False, None, ""
 
 
@@ -438,9 +483,11 @@ class EpisodeRunner:
                 st.risk = abs(order.entry - order.sl)
                 pos = Position(order.side, order.entry, order.sl, order.tp1, order.tp2,
                                initial_risk=st.risk)
-                result = _entry_bar_exit(pos, order, bar, t, use_ticks=self.use_ticks)
+                entry_order, order = order, None
+                result = _entry_bar_exit(pos, entry_order, bar, t, use_ticks=self.use_ticks)
             else:
-                result = _exit_hit(pos, bar, t, use_ticks=self.use_ticks)
+                exit_order = order if (order is not None and order.side != pos.side) else None
+                result = _exit_hit(pos, bar, t, use_ticks=self.use_ticks, exit_order=exit_order)
             done, px, outcome = result
             if done:
                 break
@@ -530,10 +577,14 @@ class EpisodeRunner:
                 self.engaged = False  # 换了新区间，重新等它被碰到
                 return
 
-        # 先判已有持仓是否出场（持仓本根之前已存在，本根极值可判）
+        # 先判已有持仓是否出场（持仓本根之前已存在，本根极值可判；含反向平仓挂单）
         if st.position is not None:
-            done, exit_px, outcome = _exit_hit(st.position, bar, bar_time, use_ticks=self.use_ticks)
+            exit_order = st.pending if (st.pending is not None and st.pending.side != st.position.side) else None
+            done, exit_px, outcome = _exit_hit(
+                st.position, bar, bar_time, use_ticks=self.use_ticks, exit_order=exit_order
+            )
             if done:
+                st.pending = None
                 self._finish_auto_exit(j, bar, exit_px, outcome)
                 return
 
@@ -580,11 +631,19 @@ class EpisodeRunner:
         # 每根用 AI 重判的支撑/阻力更新区间带（只更新显示参考，不动已有挂单/持仓）。
         self._update_zone(dec, bar)
         trace = getattr(self.decider, "last_trace", None)
+        reverse_exit = (
+            before.position is not None
+            and dec.action in ("place_stop", "place_limit")
+            and st.pending is not None
+            and st.pending.side != before.position.side
+            and before != st
+        )
         self.ep.steps.append(_snap(j, bar, st, dec,
                                    extra={"zone": {"upper": self.plan.upper, "lower": self.plan.lower,
                                                    "upper_band": list(self.upper_band),
                                                    "lower_band": list(self.lower_band)},
-                                          "trace": trace, "manual": manual, "applied": before != st}))
+                                          "trace": trace, "manual": manual, "applied": before != st,
+                                          "reverse_exit": reverse_exit}))
         if before != st:
             self.engaged = True
             self._reviews.append((len(self._bars), self.ep.steps[-1], before, deepcopy(st)))
@@ -663,6 +722,18 @@ def _apply_decision(dec: BarDecision, state: EpisodeState):
         dec.sl, dec.tp1, dec.tp2 = sl, tp1, tp2  # 回写，便于落盘记录修正后的值
         kind = "stop" if a == "place_stop" else "limit"
         state.pending = Order(kind, dec.side, dec.entry, sl, tp1, tp2)
+    elif a in ("place_stop", "place_limit") and state.position is not None:
+        p = state.position
+        if dec.side not in ("buy", "sell") or dec.side == p.side:
+            return  # 持仓同向不加仓 -> 当作不动
+        if not math.isfinite(dec.entry) or dec.entry <= 0:
+            return
+        kind = "stop" if a == "place_stop" else "limit"
+        # 持仓期间收到反向单：转为平仓触发单，触发后直接平仓结束本局，不反手开新仓。
+        state.pending = Order(kind, dec.side, dec.entry, 0.0, 0.0, 0.0)
+        dec.sl = dec.tp1 = dec.tp2 = 0.0
+        tag = f"反向{'突破' if kind == 'stop' else '限价'}单转为平仓触发 @ {dec.entry:g}（仅平仓，不反手开仓）。"
+        dec.reason = tag + dec.reason
     elif a == "cancel":
         state.pending = None
     elif a == "modify":

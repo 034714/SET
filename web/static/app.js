@@ -183,6 +183,8 @@
     if (p) {
       lines.push([p.entry, C.entry, "入场"], [p.sl, C.sl, "止损"], [p.tp1, C.tp, "TP1"]);
       if (p.tp2 && p.tp2 !== p.tp1) lines.push([p.tp2, C.tp, "TP2"]);
+      if (o && o.side !== p.side && o.entry)
+        lines.push([o.entry, C.sl, o.kind === "stop" ? "反向平仓(突破)" : "反向平仓(限价)"]);
     } else if (o) {
       lines.push([o.entry, C.entry, o.kind === "stop" ? "突破挂单" : "限价挂单"], [o.sl, C.sl, "止损"], [o.tp1, C.tp, "TP1"]);
       if (o.tp2 && o.tp2 !== o.tp1) lines.push([o.tp2, C.tp, "TP2"]);
@@ -202,7 +204,8 @@
     for (const st of steps) {
       if (st.kind !== "decision" || !st.t) continue;
       if (st.action === "place_stop" || st.action === "place_limit")
-        ev.push({ t: st.t, type: "order", side: st.side, text: st.side === "buy" ? "挂多" : "挂空" });
+        ev.push({ t: st.t, type: "order", side: st.side,
+                  text: st.reverse_exit ? "平仓挂单" : (st.side === "buy" ? "挂多" : "挂空") });
       else if (st.action === "filled") ev.push({ t: st.t, type: "fill", text: "成交" });
       else if (st.action === "auto_exit") ev.push({ t: st.t, type: "exit", text: st.outcome || "出场" });
     }
@@ -731,6 +734,10 @@
   }
   function actBadge(st) {
     const a = st.action;
+    if (st.reverse_exit) {
+      const kind = a === "place_stop" ? "突破" : "限价";
+      return `<span class="badge b-order">${st.manual ? '手动 · ' : ''}反向平仓(${kind})</span>`;
+    }
     let cls = "b-hold";
     if (a === "place_stop" || a === "place_limit") cls = st.side === "buy" ? "b-buy" : "b-sell";
     else if (a === "filled") cls = "b-fill"; else if (a === "auto_exit") cls = "b-exit";
@@ -762,7 +769,9 @@
       h += `<div class="card"><div class="card-h"><span class="card-t">DECISION · 最新决策</span>
         <span class="muted small mono">${d.t ? mdhm(d.t + s.tf_sec) : ""}</span></div>
         <div>${actBadge(d)} ${cycleChip(d.cycle)}</div>`;
-      if (d.entry) h += `<div class="kv"><div><span>入场</span><b class="c-entry">${fx(d.entry)}</b></div>
+      if (d.reverse_exit && d.entry) h += `<div class="kv"><div><span>平仓触发价</span><b class="c-sl">${fx(d.entry)}</b></div>
+        <div><span>方式</span><b>${d.action === "place_stop" ? "突破触发·仅平仓" : "限价触发·仅平仓"}</b></div></div>`;
+      else if (d.entry) h += `<div class="kv"><div><span>入场</span><b class="c-entry">${fx(d.entry)}</b></div>
         <div><span>止损</span><b class="c-sl">${fx(d.sl)}</b></div>
         <div><span>TP1</span><b class="c-tp">${fx(d.tp1)}</b></div>
         <div><span>TP2</span><b class="c-tp">${fx(d.tp2)}</b></div>
@@ -939,8 +948,9 @@
         <div><span>TP1</span><b class="c-tp">${fx(p.tp1)}</b></div>
         <div><span>TP2</span><b class="c-tp">${fx(p.tp2)}</b></div>
         <div><span>每 R 风险</span><b>${fx(p.risk)}</b></div>
-        <div><span>半仓</span><b>${p.half_closed ? "TP1 已平一半" : "未平"}</b></div></div>
-        <div class="muted small">TP1 到了平一半；剩下一半用原止损扛到 TP2。</div></div>`;
+        <div><span>半仓</span><b>${p.half_closed ? "TP1 已平一半" : "未平"}</b></div>
+        ${(o && o.side !== p.side && o.entry) ? `<div><span>反向平仓</span><b class="c-sl">${fx(o.entry)} (${o.kind === "stop" ? "突破" : "限价"})</b></div>` : ""}</div>
+        <div class="muted small">TP1 到了平一半；剩下一半用原止损扛到 TP2；触发反向挂单则直接平仓不开新仓。</div></div>`;
     } else if (o) {
       const dist = s.price != null ? (o.entry - s.price) : null;
       h = `<div class="card"><div class="card-h"><span class="card-t">ORDER · 挂单中</span>
@@ -967,6 +977,7 @@
       line = actBadge(st);
       if (st.action === "filled") line += `@ ${fx(st.filled_at)}`;
       else if (st.action === "auto_exit") line += `${esc(st.outcome || "")} @ ${fx(st.exit)}`;
+      else if (st.reverse_exit && st.entry) line += `<span class="mono small">@ ${fx(st.entry)} · 仅平仓</span>`;
       else if (st.entry) line += `<span class="mono small">${fx(st.entry)} / SL ${fx(st.sl)}</span>`;
       else line += `<span class="muted small">${esc((st.reason || "").slice(0, 26))}</span>`;
       if (st.reason) detail = `<div class="reason">${esc(st.reason)}</div>`;

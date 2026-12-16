@@ -54,14 +54,36 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _send_feishu_order(url: str, symbol: str, interval: str, order, reason: str):
+def _send_feishu_order(url: str, symbol: str, interval: str, order, reason: str,
+                       *, reverse_exit: bool = False):
     side = "做多" if order.side == "buy" else "做空"
     kind = "突破单" if order.kind == "stop" else "限价单"
-    text = (f"【模拟挂单信号】{symbol} · {interval} · {side}{kind}\n"
-            f"入场：{order.entry} | 止损：{order.sl}\n"
-            f"止盈 1：{order.tp1} | 止盈 2：{order.tp2}")
+    if reverse_exit:
+        text = (f"【模拟反向平仓挂单】{symbol} · {interval} · 反向{side}{kind}\n"
+                f"平仓触发价：{order.entry}（触发仅平仓，不反手开仓）")
+    else:
+        text = (f"【模拟挂单信号】{symbol} · {interval} · {side}{kind}\n"
+                f"入场：{order.entry} | 止损：{order.sl}\n"
+                f"止盈 1：{order.tp1} | 止盈 2：{order.tp2}")
     if reason:
         text += f"\n理由：{reason[:1000]}"
+    _send_feishu_text(url, text)
+
+
+def _send_feishu_exit(url: str, symbol: str, interval: str, position, outcome: str,
+                      exit_px: float | None, net_R: float | None, *, half_exit: bool = False):
+    side = "多单" if position.side == "buy" else "空单"
+    if half_exit:
+        text = (f"【模拟半仓止盈提醒】{symbol} · {interval} · {side}\n"
+                f"TP1 平半仓：{position.tp1} | 入场：{position.entry}\n"
+                f"剩余半仓：止损 {position.sl} | TP2 {position.tp2}")
+    else:
+        r_text = f"{net_R:+.2f}R" if net_R is not None else "—"
+        half_note = "（含 TP1 已平半仓）" if position.half_closed else ""
+        px_text = f"{exit_px}" if exit_px is not None else "—"
+        text = (f"【模拟平仓提醒】{symbol} · {interval} · {side} · {outcome}\n"
+                f"入场：{position.entry} | 平仓：{px_text}\n"
+                f"净盈亏：{r_text}{half_note}")
     _send_feishu_text(url, text)
 
 
@@ -613,6 +635,8 @@ class LiveEngine:
             return 0
         self._set_busy(True, self._task_name())
         previous_order = self.runner.state.pending
+        previous_done = self.runner.done
+        previous_half_closed = bool(self.runner.state.position and self.runner.state.position.half_closed)
         with self.lock:
             execution_bar = self._observe_after_order(df.iloc[j]) if self._order_window else None
         passive = j <= getattr(self, '_offline_end', -1)
@@ -628,6 +652,7 @@ class LiveEngine:
         self._set_busy(False)
         if not passive:
             self._notify_order(previous_order)
+            self._notify_exit(previous_done, previous_half_closed, float(df['close'].iloc[j]))
         return 0
 
     def _notify_order(self, previous_order):
@@ -636,10 +661,35 @@ class LiveEngine:
         url = self.feishu_webhook_url
         order = self.runner.state.pending
         if url and order is not None and order is not previous_order and order != previous_order:
+            pos = self.runner.state.position
+            reverse_exit = pos is not None and order.side != pos.side
             decision = self.runner.ep.steps[-1]["decision"]
             threading.Thread(target=_send_feishu_order, name="feishu-notify", daemon=True,
                              args=(url, self.symbol, self.interval, order,
-                                   decision.get("reason") or "")).start()
+                                   decision.get("reason") or ""),
+                             kwargs={"reverse_exit": reverse_exit}).start()
+
+    def _notify_exit(self, previous_done: bool, previous_half_closed: bool, bar_close: float):
+        if getattr(self, '_stop_event', None) and self._stop_event.is_set():
+            return
+        url = self.feishu_webhook_url
+        r = self.runner
+        if not url or r is None or r.state.position is None:
+            return
+        pos = dataclasses.replace(r.state.position)
+        if r.done and not previous_done and r.ep is not None and r.ep.result_R is not None:
+            last_step = r.ep.steps[-1] if r.ep.steps else {}
+            last_dec = last_step.get("decision") or {}
+            last_ex = last_step.get("extra") or {}
+            exit_px = last_ex.get("exit") if last_dec.get("action") == "auto_exit" else bar_close
+            outcome = r.ep.outcome or "平仓"
+            net_R = r.ep.net_R if r.ep.net_R is not None else r.ep.result_R
+            threading.Thread(target=_send_feishu_exit, name="feishu-exit-notify", daemon=True,
+                             args=(url, self.symbol, self.interval, pos, outcome, exit_px, net_R)).start()
+        elif not r.done and pos.half_closed and not previous_half_closed:
+            threading.Thread(target=_send_feishu_exit, name="feishu-exit-notify", daemon=True,
+                             args=(url, self.symbol, self.interval, pos, "TP1半仓止盈", pos.tp1, None),
+                             kwargs={"half_exit": True}).start()
 
     def _decide_latest_close(self, df):
         """仅绕过等区间，不绕过暂停、跳过或已处理的收盘线。"""
@@ -1138,7 +1188,9 @@ class LiveEngine:
         if st is None:
             return None, None, False
         if st.position:
-            return _pos(st.position, self.price, st.risk), None, False
+            pend = (dataclasses.asdict(st.pending)
+                    if (st.pending is not None and st.pending.side != st.position.side) else None)
+            return _pos(st.position, self.price, st.risk), pend, False
         if st.pending is None:
             return None, None, False
         if self.forming and not self.queue and not self.ai_busy:
@@ -1204,7 +1256,8 @@ def _compact(s: dict, eid: str) -> dict:
     d = s.get("decision", {})
     ex = s.get("extra", {}) or {}
     return {"kind": "decision", "action": d.get("action"), "side": d.get("side"),
-            "manual": ex.get('manual', False), "applied": ex.get('applied'), "offline": ex.get('offline', False),
+            "manual": ex.get('manual', False), "applied": ex.get('applied'),
+            "reverse_exit": bool(ex.get("reverse_exit")), "offline": ex.get('offline', False),
             "entry": d.get("entry"), "sl": d.get("sl"), "tp1": d.get("tp1"), "tp2": d.get("tp2"),
             "cycle": d.get("cycle"), "reason": d.get("reason", ""), "t": s.get("t"), "ep": eid,
             "filled_at": ex.get("filled_at"), "exit": ex.get("exit"), "outcome": ex.get("outcome")}

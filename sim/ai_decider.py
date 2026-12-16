@@ -184,9 +184,9 @@ class AIDecider:
             user = '在决策JSON中增加 flow_effect 字符串，简述市场证据如何影响本次动作；没有影响写 none。\n' + user
         self._begin_turn(phase, system, user, cards_text)
         d, raw = self._ask_json(system, user, self.mtd, phase)
-        # TP1 最小 ATR 校验：不够就把实情打回去，让 AI 重挑 tp1
+        # TP1 最小 ATR 校验（仅空仓开新单时校验；持仓反向单仅作平仓触发，不校验 TP1）
         extra_user = user
-        if d is not None and atr > 0:
+        if d is not None and atr > 0 and state.position is None:
             for _ in range(C.MAX_TP1_RETRY):
                 a = d.get("action")
                 if a not in ("place_stop", "place_limit"):

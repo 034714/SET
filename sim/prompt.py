@@ -140,8 +140,9 @@ ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信
 震荡区间里尽量别用突破单：震荡区的突破多是假突破，冲一下就回来扫止损。
 震荡区优先用限价单，在区间下沿接多、上沿接空；只有明确趋势里的顺势突破才考虑突破单。
 
-注意：你不能主动平仓。有持仓时，出场只靠止盈(tp1/tp2)、止损、或到时间自动平仓。
-成交后止损永久锁定，不得移动、保本或追踪。即使历史案例做过，也不能照做。
+注意：你不能主动市价平仓。有持仓时，出场靠止盈(tp1/tp2)、止损、反向平仓触发单、或到时间自动平仓。
+持仓期间若给出反向挂单（如持多单时下空单 place_stop/place_limit，或持空单时下多单），系统会自动将其转为当前持仓的反向平仓触发单：价格触及该挂单价即直接平仓结束本局，不会反手开新仓；也可以 cancel 撤掉该平仓挂单。
+成交后原止损永久锁定，不得通过 modify 移动、保本或追踪。即使历史案例做过，也不能照做。
 多单新目标必须高于该目标当前价，空单必须低于该目标当前价；TP1 不得比 TP2 更远。
 TP1 平半仓后只能延伸 TP2。没有更远且合理的结构目标就 hold，禁止拉近止盈。
 
@@ -213,9 +214,14 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
 def state_to_text(state) -> str:
     if state.position is not None:
         p = state.position
-        return (f"持仓: {p.side} 入场{p.entry:.2f} 止损{p.sl:.2f} "
+        text = (f"持仓: {p.side} 入场{p.entry:.2f} 止损{p.sl:.2f} "
                 f"tp1={p.tp1:.2f} tp2={p.tp2:.2f} "
                 f"{'(TP1已平半仓，止损锁定，只能延伸TP2)' if p.half_closed else '(止损锁定，只能延伸TP1或TP2)'}")
+        if state.pending is not None and state.pending.side != p.side:
+            o = state.pending
+            text += (f"\n已挂反向平仓单: {o.kind} {o.side} 触发价{o.entry:.2f}"
+                     "（触及即平仓结束本局，不开新仓；可 cancel 撤销或重下反向单改价）")
+        return text
     if state.pending is not None:
         o = state.pending
         return (f"挂单: {o.kind} {o.side} 入场{o.entry:.2f} 止损{o.sl:.2f} "
