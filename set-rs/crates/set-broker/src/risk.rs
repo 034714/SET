@@ -94,6 +94,8 @@ pub enum RiskReason {
     PriceDeviationTooLarge,
     SlippageTooHigh,
     MarginExceedsEquity,
+    /// 账户 / 持仓快照因网络、鉴权或读取失败不可用；保守阻止下单，不得按零敞口放行。
+    SnapshotUnavailable,
 }
 
 /// 下单前风控请求。`reference_price` 用于市价单名义估算与价格偏离校验。
@@ -221,6 +223,15 @@ impl RiskManager {
             return Err(RiskError::DailyLossExceeded);
         }
         Ok(())
+    }
+
+    /// 账户 / 持仓快照可用性决策：网络、鉴权或读取失败导致状态未知时，保守拒绝下单。
+    pub fn snapshot_decision(available: bool) -> RiskDecision {
+        if available {
+            RiskDecision::allow()
+        } else {
+            RiskDecision::reject(RiskReason::SnapshotUnavailable)
+        }
     }
 
     fn evaluate(&self, request: &RiskRequest, account: &Account) -> RiskDecision {
@@ -478,6 +489,45 @@ mod tests {
         let decision = rm.check(&req, &low_equity);
         assert!(!decision.approved);
         assert_eq!(decision.reason, Some(RiskReason::MarginExceedsEquity));
+    }
+
+    #[test]
+    fn unified_check_rejects_position_notional_overflow() {
+        let rm = RiskManager::new(RiskLimits::default());
+        let req = request(5.0, Some(1_000.0));
+        let decision = rm.check(&req, &account(48_000.0, 0.0));
+        assert!(!decision.approved);
+        assert_eq!(decision.reason, Some(RiskReason::PositionNotionalTooLarge));
+    }
+
+    #[test]
+    fn unified_check_rejects_daily_loss_breach() {
+        let rm = RiskManager::new(RiskLimits::default());
+        let req = request(1.0, Some(1_000.0));
+        let decision = rm.check(&req, &account(0.0, -1_001.0));
+        assert!(!decision.approved);
+        assert_eq!(decision.reason, Some(RiskReason::DailyLossExceeded));
+    }
+
+    #[test]
+    fn unified_check_rejects_order_below_min_notional() {
+        let rm = RiskManager::new(RiskLimits::default());
+        let mut req = request(0.01, Some(100.0));
+        req.min_notional = 10.0;
+        let decision = rm.check(&req, &account(0.0, 0.0));
+        assert!(!decision.approved);
+        assert_eq!(
+            decision.reason,
+            Some(RiskReason::InvalidInput(OrderInputError::NotionalBelowMin))
+        );
+    }
+
+    #[test]
+    fn unavailable_snapshot_is_conservatively_blocked() {
+        assert!(RiskManager::snapshot_decision(true).approved);
+        let blocked = RiskManager::snapshot_decision(false);
+        assert!(!blocked.approved);
+        assert_eq!(blocked.reason, Some(RiskReason::SnapshotUnavailable));
     }
 
     #[test]
