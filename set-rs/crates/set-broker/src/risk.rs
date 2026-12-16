@@ -52,6 +52,36 @@ pub enum RiskError {
 }
 
 /// 统一风控拒绝原因。前四项保持与历史 [`RiskError`] 兼容；其余为统一决策口径补充。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RiskRejection {
+    pub status: u16,
+    pub message: &'static str,
+}
+
+impl RiskError {
+    /// 共享的拒绝状态码与用户提示；Web / API 层只负责把该结果映射为响应字段。
+    pub fn rejection(&self) -> RiskRejection {
+        match self {
+            RiskError::KillSwitchActive => RiskRejection {
+                status: 403,
+                message: "一键熔断已开启，禁止新开仓；请在风控设置中解除。",
+            },
+            RiskError::OrderNotionalTooLarge => RiskRejection {
+                status: 403,
+                message: "单笔名义价值超过风控上限。",
+            },
+            RiskError::PositionNotionalTooLarge => RiskRejection {
+                status: 403,
+                message: "累计持仓名义价值超过风控上限。",
+            },
+            RiskError::DailyLossExceeded => RiskRejection {
+                status: 403,
+                message: "当日已实现亏损达到上限，禁止新开仓。",
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RiskReason {
     KillSwitchActive,
@@ -357,6 +387,37 @@ mod tests {
             rm.approve(1.0, &account(0.0, 0.0)).unwrap_err(),
             RiskError::KillSwitchActive
         );
+    }
+
+    #[test]
+    fn risk_error_rejection_uses_forbidden_status_and_message() {
+        let cases = [
+            RiskError::KillSwitchActive,
+            RiskError::OrderNotionalTooLarge,
+            RiskError::PositionNotionalTooLarge,
+            RiskError::DailyLossExceeded,
+        ];
+        for error in cases {
+            let rejection = error.rejection();
+            assert_eq!(rejection.status, 403);
+            assert!(!rejection.message.is_empty());
+        }
+    }
+
+    #[test]
+    fn account_snapshot_constructor_preserves_position_and_pnl() {
+        let account = Account::new(123.0, -45.0);
+        assert_eq!(account.position_notional, 123.0);
+        assert_eq!(account.realized_pnl_today, -45.0);
+        assert_eq!(account.cash, 0.0);
+        assert_eq!(account.equity, 0.0);
+    }
+
+    #[test]
+    fn risk_request_notional_falls_back_to_reference_price() {
+        let mut request = request(2.0, None);
+        request.reference_price = Some(50.0);
+        assert_eq!(request.notional(), Some(100.0));
     }
 
     #[test]

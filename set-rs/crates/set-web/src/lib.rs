@@ -32,8 +32,8 @@ use set_exchange::{
 
 use set_broker::{
     Account, AmendError, CloseError, ExecutionCosts, FundingConfig, LiveConfirm, MarginConfig,
-    MarginMode, OrderKind, RiskError, RiskLimits, RiskManager, RulePolicy, Side, SlippageModel,
-    TradeJournal, TradeRecord, TradingMode,
+    MarginMode, OrderKind, RiskLimits, RiskManager, RulePolicy, Side, SlippageModel, TradeJournal,
+    TradeRecord, TradingMode,
 };
 use set_data::{BarSource, CsvBarSource};
 use set_decision::{
@@ -1300,29 +1300,14 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
         journal.account_snapshot(now_secs())
     };
     if let Err(e) = st.risk.lock().unwrap().approve(order_notional, &account) {
-        let (code, msg) = match e {
-            RiskError::KillSwitchActive => (
-                StatusCode::FORBIDDEN,
-                "一键熔断已开启，禁止新开仓；请在风控设置中解除。",
-            ),
-            RiskError::OrderNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "单笔名义价值超过风控上限。")
-            }
-            RiskError::PositionNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "累计持仓名义价值超过风控上限。")
-            }
-            RiskError::DailyLossExceeded => (
-                StatusCode::FORBIDDEN,
-                "当日已实现亏损达到上限，禁止新开仓。",
-            ),
-        };
-        st.notify(NotifyLevel::Error, "风控拦截", msg);
+        let rejection = e.rejection();
+        st.notify(NotifyLevel::Error, "风控拦截", rejection.message);
         return Err((
-            code,
+            StatusCode::from_u16(rejection.status).unwrap_or(StatusCode::FORBIDDEN),
             Json(json!({
                 "ok": false,
                 "risk_blocked": true,
-                "error": msg,
+                "error": rejection.message,
                 "risk_error": format!("{e:?}"),
                 "order_notional": order_notional,
                 "position_notional": account.position_notional,
@@ -2563,36 +2548,16 @@ async fn account_futures_order(
             }
         };
 
-    let account = Account {
-        cash: 0.0,
-        equity: 0.0,
-        realized_pnl_today,
-        position_notional,
-    };
+    let account = Account::new(position_notional, realized_pnl_today);
     if let Err(e) = st.risk.lock().unwrap().approve(order_notional, &account) {
-        let (code, msg) = match e {
-            RiskError::KillSwitchActive => (
-                StatusCode::FORBIDDEN,
-                "一键熔断已开启，禁止新开仓；请在风控设置中解除。",
-            ),
-            RiskError::OrderNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "单笔名义价值超过风控上限。")
-            }
-            RiskError::PositionNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "累计持仓名义价值超过风控上限。")
-            }
-            RiskError::DailyLossExceeded => (
-                StatusCode::FORBIDDEN,
-                "当日已实现亏损达到上限，禁止新开仓。",
-            ),
-        };
-        st.notify(NotifyLevel::Error, "风控拦截", msg);
+        let rejection = e.rejection();
+        st.notify(NotifyLevel::Error, "风控拦截", rejection.message);
         return Err((
-            code,
+            StatusCode::from_u16(rejection.status).unwrap_or(StatusCode::FORBIDDEN),
             Json(json!({
                 "ok": false,
                 "risk_blocked": true,
-                "error": msg,
+                "error": rejection.message,
                 "risk_error": format!("{e:?}"),
                 "order_notional": order_notional,
                 "position_notional": position_notional,
@@ -2937,34 +2902,15 @@ async fn account_futures_amend(
             0.0
         }
     };
-    let account = Account {
-        cash: 0.0,
-        equity: 0.0,
-        realized_pnl_today,
-        position_notional,
-    };
+    let account = Account::new(position_notional, realized_pnl_today);
     if let Err(e) = st.risk.lock().unwrap().approve(plan.notional, &account) {
-        let (code, msg) = match e {
-            RiskError::KillSwitchActive => (
-                StatusCode::FORBIDDEN,
-                "一键熔断已开启，禁止开仓；请在风控设置中解除。",
-            ),
-            RiskError::OrderNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "单笔名义价值超过风控上限。")
-            }
-            RiskError::PositionNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "累计持仓名义价值超过风控上限。")
-            }
-            RiskError::DailyLossExceeded => {
-                (StatusCode::FORBIDDEN, "当日已实现亏损达到上限，禁止开仓。")
-            }
-        };
+        let rejection = e.rejection();
         return Err((
-            code,
+            StatusCode::from_u16(rejection.status).unwrap_or(StatusCode::FORBIDDEN),
             Json(json!({
                 "ok": false,
                 "risk_blocked": true,
-                "error": msg,
+                "error": rejection.message,
                 "risk_error": format!("{e:?}"),
                 "order_notional": plan.notional,
             })),
@@ -3409,36 +3355,16 @@ async fn account_futures_trigger(
             0.0
         }
     };
-    let account = Account {
-        cash: 0.0,
-        equity: 0.0,
-        realized_pnl_today,
-        position_notional,
-    };
+    let account = Account::new(position_notional, realized_pnl_today);
     if let Err(e) = st.risk.lock().unwrap().approve(input.notional, &account) {
-        let (code, msg) = match e {
-            RiskError::KillSwitchActive => (
-                StatusCode::FORBIDDEN,
-                "一键熔断已开启，禁止新开仓；请在风控设置中解除。",
-            ),
-            RiskError::OrderNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "单笔名义价值超过风控上限。")
-            }
-            RiskError::PositionNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "累计持仓名义价值超过风控上限。")
-            }
-            RiskError::DailyLossExceeded => (
-                StatusCode::FORBIDDEN,
-                "当日已实现亏损达到上限，禁止新开仓。",
-            ),
-        };
-        st.notify(NotifyLevel::Error, "风控拦截", msg);
+        let rejection = e.rejection();
+        st.notify(NotifyLevel::Error, "风控拦截", rejection.message);
         return Err((
-            code,
+            StatusCode::from_u16(rejection.status).unwrap_or(StatusCode::FORBIDDEN),
             Json(json!({
                 "ok": false,
                 "risk_blocked": true,
-                "error": msg,
+                "error": rejection.message,
                 "risk_error": format!("{e:?}"),
                 "order_notional": input.notional,
             })),
