@@ -1,12 +1,20 @@
-//! 风控：下单前限额检查与一键熔断（Kill Switch）。
+//! 风控：下单前限额检查、输入合法性与一键熔断（Kill Switch）。
 //!
 //! 这是真实交易的强制安全层。默认限额应保守；实盘前需结合账户规模、
 //! 品种波动率与交易所规则校准。
+//!
+//! 分层口径：
+//! - [`RiskManager`]：状态化限额与熔断，供 Web / 引擎持有；
+//! - [`RiskGate`]：统一风控检查 trait，输入订单请求与账户快照，输出 [`RiskDecision`]；
+//! - [`crate::validation`]：纯数量、价位与最小名义校验；
+//! - 订单超时、撤单失败补偿属于订单生命周期 / 引擎状态职责，不在纯下单前风控内完成。
 
-use crate::types::Account;
+use crate::types::{Account, Side};
+use crate::validation::validate_order_inputs;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RiskLimits {
     /// 单笔订单名义价值上限（按入场价 × 数量）。
     pub max_order_notional: f64,
@@ -14,6 +22,12 @@ pub struct RiskLimits {
     pub max_position_notional: f64,
     /// 当日最大亏损（正数）；当日已实现盈亏 <= -该值时禁止新开仓。
     pub max_daily_loss: f64,
+    /// 允许杠杆上限；`<= 0` 表示不校验杠杆。
+    pub max_leverage: f64,
+    /// 委托价相对参考价的最大偏离（bps）；`<= 0` 表示不校验。
+    pub max_price_deviation_bps: f64,
+    /// 请求滑点上限（bps）；`<= 0` 表示不校验。
+    pub max_slippage_bps: f64,
 }
 
 impl Default for RiskLimits {
@@ -22,6 +36,9 @@ impl Default for RiskLimits {
             max_order_notional: 10_000.0,
             max_position_notional: 50_000.0,
             max_daily_loss: 1_000.0,
+            max_leverage: 0.0,
+            max_price_deviation_bps: 0.0,
+            max_slippage_bps: 0.0,
         }
     }
 }
@@ -32,6 +49,78 @@ pub enum RiskError {
     OrderNotionalTooLarge,
     PositionNotionalTooLarge,
     DailyLossExceeded,
+}
+
+/// 统一风控拒绝原因。前四项保持与历史 [`RiskError`] 兼容；其余为统一决策口径补充。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RiskReason {
+    KillSwitchActive,
+    OrderNotionalTooLarge,
+    PositionNotionalTooLarge,
+    DailyLossExceeded,
+    InvalidInput(crate::validation::OrderInputError),
+    DuplicateClientOrder,
+    LeverageTooHigh,
+    PriceDeviationTooLarge,
+    SlippageTooHigh,
+    MarginExceedsEquity,
+}
+
+/// 下单前风控请求。`reference_price` 用于市价单名义估算与价格偏离校验。
+#[derive(Debug, Clone)]
+pub struct RiskRequest {
+    pub symbol: String,
+    pub side: Side,
+    pub qty: f64,
+    pub entry: Option<f64>,
+    pub reference_price: Option<f64>,
+    pub leverage: f64,
+    pub requested_slippage_bps: Option<f64>,
+    pub min_notional: f64,
+    /// 调用方根据客户端订单号 / 活动订单表判定为重复委托时置 true。
+    pub duplicate_client_order_id: bool,
+}
+
+impl RiskRequest {
+    /// 估算订单名义价值；价格或数量非法时返回 None。
+    pub fn notional(&self) -> Option<f64> {
+        let price = self.entry.or(self.reference_price)?;
+        if !self.qty.is_finite() || self.qty <= 0.0 || !price.is_finite() || price <= 0.0 {
+            return None;
+        }
+        Some(self.qty * price)
+    }
+}
+
+/// 风控决策：`approved=false` 时 `reason` 必为拒绝原因；`warnings` 仅记录可继续交易的保守提示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiskDecision {
+    pub approved: bool,
+    pub reason: Option<RiskReason>,
+    pub warnings: Vec<&'static str>,
+}
+
+impl RiskDecision {
+    pub fn allow() -> Self {
+        Self {
+            approved: true,
+            reason: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn reject(reason: RiskReason) -> Self {
+        Self {
+            approved: false,
+            reason: Some(reason),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// 统一风控检查接口。`RiskManager` 为默认实现；测试可提供桩实现。
+pub trait RiskGate {
+    fn check(&self, request: &RiskRequest, account: &Account) -> RiskDecision;
 }
 
 #[derive(Debug, Clone)]
@@ -103,11 +192,89 @@ impl RiskManager {
         }
         Ok(())
     }
+
+    fn evaluate(&self, request: &RiskRequest, account: &Account) -> RiskDecision {
+        if self.kill_switch {
+            return RiskDecision::reject(RiskReason::KillSwitchActive);
+        }
+        // 与历史行为一致：关闭数值限额后跳过敞口/杠杆等业务校验；熔断仍在上一步拦截。
+        if !self.enabled {
+            return RiskDecision::allow();
+        }
+
+        if let Err(input) = validate_order_inputs(request.qty, request.entry, request.min_notional)
+        {
+            return RiskDecision::reject(RiskReason::InvalidInput(input));
+        }
+
+        if request.duplicate_client_order_id {
+            return RiskDecision::reject(RiskReason::DuplicateClientOrder);
+        }
+
+        let Some(notional) = request.notional() else {
+            return RiskDecision::reject(RiskReason::InvalidInput(
+                crate::validation::OrderInputError::NonFinitePrice,
+            ));
+        };
+
+        if notional > self.limits.max_order_notional {
+            return RiskDecision::reject(RiskReason::OrderNotionalTooLarge);
+        }
+        if account.position_notional + notional > self.limits.max_position_notional {
+            return RiskDecision::reject(RiskReason::PositionNotionalTooLarge);
+        }
+        if account.realized_pnl_today <= -self.limits.max_daily_loss {
+            return RiskDecision::reject(RiskReason::DailyLossExceeded);
+        }
+
+        if request.leverage > 0.0
+            && self.limits.max_leverage > 0.0
+            && request.leverage > self.limits.max_leverage
+        {
+            return RiskDecision::reject(RiskReason::LeverageTooHigh);
+        }
+
+        if request.leverage > 0.0 && account.equity > 0.0 {
+            let margin = notional / request.leverage;
+            if margin > account.equity {
+                return RiskDecision::reject(RiskReason::MarginExceedsEquity);
+            }
+        }
+
+        if let (Some(entry), Some(reference)) = (request.entry, request.reference_price) {
+            if entry.is_finite() && reference.is_finite() && reference > 0.0 && entry > 0.0 {
+                let deviation_bps = (entry - reference).abs() / reference * 10_000.0;
+                if self.limits.max_price_deviation_bps > 0.0
+                    && deviation_bps > self.limits.max_price_deviation_bps
+                {
+                    return RiskDecision::reject(RiskReason::PriceDeviationTooLarge);
+                }
+            }
+        }
+
+        if let Some(slippage) = request.requested_slippage_bps {
+            if !slippage.is_finite() {
+                return RiskDecision::reject(RiskReason::SlippageTooHigh);
+            }
+            if self.limits.max_slippage_bps > 0.0 && slippage > self.limits.max_slippage_bps {
+                return RiskDecision::reject(RiskReason::SlippageTooHigh);
+            }
+        }
+
+        RiskDecision::allow()
+    }
+}
+
+impl RiskGate for RiskManager {
+    fn check(&self, request: &RiskRequest, account: &Account) -> RiskDecision {
+        self.evaluate(request, account)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::validation::OrderInputError;
 
     fn account(position: f64, pnl: f64) -> Account {
         Account {
@@ -115,6 +282,20 @@ mod tests {
             equity: 100_000.0,
             realized_pnl_today: pnl,
             position_notional: position,
+        }
+    }
+
+    fn request(qty: f64, entry: Option<f64>) -> RiskRequest {
+        RiskRequest {
+            symbol: "BTCUSDT".to_string(),
+            side: Side::Long,
+            qty,
+            entry,
+            reference_price: None,
+            leverage: 0.0,
+            requested_slippage_bps: None,
+            min_notional: 0.0,
+            duplicate_client_order_id: false,
         }
     }
 
@@ -176,5 +357,98 @@ mod tests {
             rm.approve(1.0, &account(0.0, 0.0)).unwrap_err(),
             RiskError::KillSwitchActive
         );
+    }
+
+    #[test]
+    fn unified_check_allows_normal_limit_order() {
+        let rm = RiskManager::new(RiskLimits::default());
+        let req = request(1.0, Some(1_000.0));
+        assert!(rm.check(&req, &account(0.0, 0.0)).approved);
+    }
+
+    #[test]
+    fn unified_check_rejects_invalid_input() {
+        let rm = RiskManager::new(RiskLimits::default());
+        let mut req = request(0.0, Some(100.0));
+        let decision = rm.check(&req, &account(0.0, 0.0));
+        assert!(!decision.approved);
+        assert_eq!(
+            decision.reason,
+            Some(RiskReason::InvalidInput(OrderInputError::NonPositiveQty))
+        );
+
+        req = request(0.1, Some(f64::NAN));
+        let decision = rm.check(&req, &account(0.0, 0.0));
+        assert!(!decision.approved);
+        assert_eq!(
+            decision.reason,
+            Some(RiskReason::InvalidInput(OrderInputError::NonFinitePrice))
+        );
+    }
+
+    #[test]
+    fn unified_check_rejects_duplicate_client_order() {
+        let rm = RiskManager::new(RiskLimits::default());
+        let mut req = request(1.0, Some(1_000.0));
+        req.duplicate_client_order_id = true;
+        let decision = rm.check(&req, &account(0.0, 0.0));
+        assert!(!decision.approved);
+        assert_eq!(decision.reason, Some(RiskReason::DuplicateClientOrder));
+    }
+
+    #[test]
+    fn unified_check_rejects_excessive_leverage_and_margin() {
+        let limits = RiskLimits {
+            max_leverage: 5.0,
+            ..Default::default()
+        };
+        let rm = RiskManager::new(limits);
+
+        let mut req = request(1.0, Some(1_000.0));
+        req.leverage = 10.0;
+        let decision = rm.check(&req, &account(0.0, 0.0));
+        assert!(!decision.approved);
+        assert_eq!(decision.reason, Some(RiskReason::LeverageTooHigh));
+
+        let rm = RiskManager::new(RiskLimits::default());
+        req.leverage = 10.0;
+        let mut low_equity = account(0.0, 0.0);
+        low_equity.equity = 50.0;
+        let decision = rm.check(&req, &low_equity);
+        assert!(!decision.approved);
+        assert_eq!(decision.reason, Some(RiskReason::MarginExceedsEquity));
+    }
+
+    #[test]
+    fn unified_check_rejects_price_deviation_and_slippage() {
+        let limits = RiskLimits {
+            max_price_deviation_bps: 10.0,
+            max_slippage_bps: 20.0,
+            ..Default::default()
+        };
+        let rm = RiskManager::new(limits);
+
+        let mut req = request(1.0, Some(101.0));
+        req.reference_price = Some(100.0);
+        let decision = rm.check(&req, &account(0.0, 0.0));
+        assert!(!decision.approved);
+        assert_eq!(decision.reason, Some(RiskReason::PriceDeviationTooLarge));
+
+        req.entry = Some(100.0);
+        req.requested_slippage_bps = Some(30.0);
+        let decision = rm.check(&req, &account(0.0, 0.0));
+        assert!(!decision.approved);
+        assert_eq!(decision.reason, Some(RiskReason::SlippageTooHigh));
+    }
+
+    #[test]
+    fn unified_check_skips_optional_limits_when_disabled() {
+        let rm = RiskManager::new(RiskLimits::default());
+        let mut req = request(1.0, Some(101.0));
+        req.reference_price = Some(100.0);
+        req.requested_slippage_bps = Some(30.0);
+        req.leverage = 20.0;
+        let decision = rm.check(&req, &account(0.0, 0.0));
+        assert!(decision.approved);
     }
 }
