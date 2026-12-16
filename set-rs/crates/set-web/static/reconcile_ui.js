@@ -76,6 +76,21 @@
     return filterEntries(entries, 'error');
   }
 
+  /** 汇总条目总数；缺失或非法字段按 0 计。 */
+  function summaryTotal(summary) {
+    var s = summary && typeof summary === 'object' ? summary : {};
+    return ['consistent', 'diff', 'pending', 'error'].reduce(function (acc, k) {
+      var n = Number(s[k]);
+      return acc + (Number.isFinite(n) && n > 0 ? n : 0);
+    }, 0);
+  }
+
+  /** 是否存在需关注的差异（diff）或错误（error）明细。 */
+  function hasReconcileIssue(summary) {
+    var s = summary && typeof summary === 'object' ? summary : {};
+    return Number(s.diff) > 0 || Number(s.error) > 0;
+  }
+
   /** 建议动作中文标签；未知动作原样返回。 */
   function actionLabel(action) {
     if (!action) return '—';
@@ -210,6 +225,8 @@
     classify: classify,
     filterEntries: filterEntries,
     errorEntries: errorEntries,
+    summaryTotal: summaryTotal,
+    hasReconcileIssue: hasReconcileIssue,
     actionLabel: actionLabel,
     severityLabel: severityLabel,
     errorMessage: errorMessage,

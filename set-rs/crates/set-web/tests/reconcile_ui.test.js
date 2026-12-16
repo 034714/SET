@@ -155,3 +155,17 @@ test('审计来源标签与变更摘要（before → after，附单号）', () =
   assert.match(text, /cid-7/);
   assert.equal(UI.auditText(null), '');
 });
+
+test('summaryTotal 汇总四类计数；空对象或非法输入返回 0', () => {
+  assert.equal(UI.summaryTotal({ consistent: 2, diff: 1, pending: 3, error: 1 }), 7);
+  assert.equal(UI.summaryTotal({}), 0);
+  assert.equal(UI.summaryTotal(null), 0);
+  assert.equal(UI.summaryTotal({ consistent: 'x' }), 0);
+});
+
+test('hasReconcileIssue：仅一致 / 待确认无问题；存在 diff 或 error 判定为需关注', () => {
+  assert.equal(UI.hasReconcileIssue({ consistent: 2, pending: 1 }), false);
+  assert.equal(UI.hasReconcileIssue({ diff: 1, pending: 1 }), true);
+  assert.equal(UI.hasReconcileIssue({ error: 1 }), true);
+  assert.equal(UI.hasReconcileIssue(null), false);
+});
