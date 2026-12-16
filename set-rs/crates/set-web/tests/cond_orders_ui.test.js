@@ -166,3 +166,30 @@ test('交易所支持判定与降级提示：已支持返回 null，未支持返
   assert.match(UI.exchangeHint('okx', supported), /暂未接入条件单/);
   assert.deepEqual(UI.filterOrders(undefined, 'open'), []);
 });
+
+test('formatTriggerTime：秒 / 毫秒 / ISO / Date 输出一致；非法输入返回 null', () => {
+  const sec = 1734357274;
+  const ms = sec * 1000;
+  const iso = new Date(ms).toISOString();
+  const re = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+  assert.match(UI.formatTriggerTime(sec), re);
+  assert.equal(UI.formatTriggerTime(sec), UI.formatTriggerTime(ms));
+  assert.equal(UI.formatTriggerTime(ms), UI.formatTriggerTime(iso));
+  assert.equal(UI.formatTriggerTime(ms), UI.formatTriggerTime(new Date(ms)));
+  for (const bad of [null, undefined, '', 'not-a-date', NaN, Infinity, {}]) {
+    assert.equal(UI.formatTriggerTime(bad), null, String(bad));
+  }
+});
+
+test('failureReasonLabel：非失败状态返回 null；空原因按状态兜底；已知码翻译，未知码原样回传', () => {
+  assert.equal(UI.failureReasonLabel('pending', 'x'), null);
+  assert.equal(UI.failureReasonLabel('filled', 'x'), null);
+  assert.match(UI.failureReasonLabel('rejected', ''), /拒绝/);
+  assert.match(UI.failureReasonLabel('cancel_failed', ''), /撤单/);
+  assert.match(UI.failureReasonLabel('rejected', 'insufficient_balance'), /余额/);
+  assert.match(UI.failureReasonLabel('cancel_failed', 'RATE_LIMITED'), /限流/);
+  assert.equal(
+    UI.failureReasonLabel('rejected', '  custom_unknown_error  '),
+    'custom_unknown_error'
+  );
+});

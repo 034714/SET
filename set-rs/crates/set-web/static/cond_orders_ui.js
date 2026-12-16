@@ -223,6 +223,76 @@
     return '当前交易所暂未接入条件单交易，仅展示行情 / 只读；如需下单请切换到已支持交易所';
   }
 
+  function pad2(n) {
+    return n < 10 ? '0' + n : String(n);
+  }
+
+  /**
+   * 触发时间格式化（纯函数，无 DOM / 无网络）。
+   * 接受 epoch 秒、epoch 毫秒（绝对值 ≥ 1e12 视为毫秒）、ISO 字符串或 Date；
+   * 缺失或非法日期返回 `null`，输出本地时间 `YYYY-MM-DD HH:mm:ss`。
+   */
+  function formatTriggerTime(value) {
+    if (value === null || value === undefined || value === '') return null;
+    var date;
+    if (value instanceof Date) {
+      date = value;
+    } else if (typeof value === 'number' && Number.isFinite(value)) {
+      var ms = Math.abs(value) >= 1e12 ? value : value * 1000;
+      date = new Date(ms);
+    } else if (typeof value === 'string' && value.trim() !== '') {
+      date = new Date(value.trim());
+    } else {
+      return null;
+    }
+    if (isNaN(date.getTime())) return null;
+    return (
+      date.getFullYear() +
+      '-' +
+      pad2(date.getMonth() + 1) +
+      '-' +
+      pad2(date.getDate()) +
+      ' ' +
+      pad2(date.getHours()) +
+      ':' +
+      pad2(date.getMinutes()) +
+      ':' +
+      pad2(date.getSeconds())
+    );
+  }
+
+  // 常见机器原因码 → 中文文案；后端 `failure_reason` 目前为自由文本，未知码原样回传。
+  var REASON_CODE_LABELS = {
+    insufficient_balance: '账户余额 / 保证金不足',
+    qty_too_small: '委托数量低于最小下单量',
+    price_out_of_range: '价格超出允许区间',
+    rate_limited: '请求过于频繁，已被限流',
+    network_timeout: '网络超时，回报未确认',
+    rejected_by_exchange: '交易所拒绝委托',
+    idempotent_conflict: '幂等冲突：委托已存在，请勿重复提交',
+  };
+
+  /**
+   * 失败原因前端可读映射。
+   * 仅终态失败（`rejected` / `cancel_failed`）返回文案；其余状态返回 `null`。
+   * 有原始原因时优先回传（已知原因码翻译，未知码原样保留并去空白）；缺失时按状态给兜底提示。
+   */
+  function failureReasonLabel(status, reason) {
+    var key = normalizeStatus(status);
+    var raw = typeof reason === 'string' ? reason.trim() : '';
+    if (key !== 'rejected' && key !== 'cancel_failed') return null;
+    if (raw === '') {
+      return key === 'cancel_failed'
+        ? '撤单未成功，请在交易所核对委托状态'
+        : '委托被交易所或本地校验拒绝，未进入成交';
+    }
+    var code = raw.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(REASON_CODE_LABELS, code)) {
+      return REASON_CODE_LABELS[code];
+    }
+    return raw;
+  }
+
   return {
     STATUS_META: STATUS_META,
     normalizeStatus: normalizeStatus,
@@ -237,5 +307,7 @@
     filterOrders: filterOrders,
     exchangeSupported: exchangeSupported,
     exchangeHint: exchangeHint,
+    formatTriggerTime: formatTriggerTime,
+    failureReasonLabel: failureReasonLabel,
   };
 });
