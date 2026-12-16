@@ -167,3 +167,42 @@ test('clampQty：下限 / 上限钳制与精度取整；非法数量返回 null'
   assert.ok(Math.abs(UI.clampQty(1.234, { qtyTick: 0.1 }) - 1.2) < 1e-9);
   assert.equal(UI.clampQty(0, { minQty: 0.1 }), null);
 });
+
+test('合约面值非法时名义与数量换算返回 null', () => {
+  assert.equal(UI.qtyFromNotional(30000, 30000, 0, 0, 3), null);
+  assert.equal(UI.qtyFromNotional(30000, 30000, -1, 0, 3), null);
+  assert.equal(UI.notionalFromQty(1, 30000, 0), null);
+  assert.equal(UI.notionalFromQty(1, 30000, -1), null);
+});
+
+test('钳制在无边界时只做精度取整；边界缺失不额外限制', () => {
+  assert.equal(UI.clampPrice(30001.234, { priceDecimals: 2 }), 30001.23);
+  assert.ok(Math.abs(UI.clampQty(1.234, { qtyDecimals: 2 }) - 1.23) < 1e-9);
+});
+
+test('状态机容忍空状态；未知事件保持 draft；无快照失败重试不伪造参数', () => {
+  const params = { price: 30100, qty: 1 };
+  const empty = UI.transitionDrag(null, 'preview', params);
+  assert.equal(empty.ok, true);
+  assert.equal(empty.state, 'preview');
+
+  const unknown = UI.transitionDrag(UI.createDragState(null), 'retry');
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.state, 'draft');
+
+  const failed = UI.transitionDrag(UI.transitionDrag(null, 'preview'), 'fail');
+  const retry = UI.transitionDrag(failed, 'retry');
+  assert.equal(retry.state, 'draft');
+  assert.equal(retry.params, null);
+  assert.deepEqual(retry.retained, { params: null, clientOrderId: null });
+});
+
+test('缺少止盈价时仍计算止损风险金额，但盈亏比为空', () => {
+  const preview = UI.buildPreview({
+    side: 'long', entry: 30000, sl: 29500,
+    qty: 1, price: 30000, contractSize: 1, maxNotional: 100000
+  });
+  assert.equal(preview.valid, true);
+  assert.equal(preview.riskAmount, 500);
+  assert.equal(preview.rewardRiskRatio, null);
+});

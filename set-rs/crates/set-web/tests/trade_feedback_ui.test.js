@@ -112,3 +112,46 @@ test('sideLabel：long/buy 做多，short/sell 做空，空或未知返回 —',
   assert.equal(UI.sideLabel(null), '—');
   assert.equal(UI.sideLabel('unknown'), '—');
 });
+
+test('finiteNumber 仅接受有限数值；缺失、字符串和非法数字回退 null', () => {
+  assert.equal(UI.finiteNumber(3.5), 3.5);
+  assert.equal(UI.finiteNumber('3.5'), 3.5);
+  assert.equal(UI.finiteNumber(null), null);
+  assert.equal(UI.finiteNumber(undefined), null);
+  assert.equal(UI.finiteNumber(NaN), null);
+  assert.equal(UI.finiteNumber(Infinity), null);
+  assert.equal(UI.finiteNumber('abc'), null);
+});
+
+test('预览：负手续费按 0 处理；非正杠杆不生成预估保证金', () => {
+  const preview = UI.orderPreview({ qty: 2, price: 50, feeRate: -0.1, leverage: 0 });
+  assert.equal(preview.valid, true);
+  assert.equal(preview.qty, 2);
+  assert.equal(preview.price, 50);
+  assert.equal(preview.fee, 0);
+  assert.equal(preview.margin, null);
+});
+
+test('valuesUnchanged：缺字段或数值非法即视为有变化', () => {
+  const prev = { price: 50, qty: 2, sl: 45, tp1: 55, tp2: 58 };
+  assert.equal(UI.valuesUnchanged(prev, { price: 50, qty: 2, sl: 45, tp1: 55 }), false);
+  assert.equal(UI.valuesUnchanged(prev, { ...prev, qty: NaN }), false);
+});
+
+test('响应映射：缺失单号、不支持降级与 HTTP 错误兜底文案不抛异常', () => {
+  const saga = UI.classifyResponse(200, { saga_incomplete: true });
+  assert.equal(saga.confirmed, false);
+  assert.match(saga.detail, /—/);
+
+  const unsupported = UI.classifyResponse(400, { supports_trigger: false });
+  assert.equal(unsupported.supported, false);
+  assert.match(unsupported.detail, /限价|市价/);
+
+  const degraded = UI.classifyResponse(200, { degraded: true });
+  assert.equal(degraded.confirmed, true);
+  assert.match(degraded.detail, /—/);
+
+  const httpError = UI.classifyResponse(500, {});
+  assert.equal(httpError.confirmed, false);
+  assert.equal(httpError.detail, 'HTTP 500');
+});

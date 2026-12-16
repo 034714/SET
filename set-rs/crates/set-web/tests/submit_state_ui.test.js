@@ -85,3 +85,22 @@ test('状态提示与禁用口径一致：idle 可提交且无提示', () => {
   assert.match(UI.hint('submitting'), /请勿重复点击/);
   assert.match(UI.hint('duplicate'), /核对|查询/);
 });
+
+test('重试判定：提交中 / idle 不重试；失败且缺少幂等条件不自动重试', () => {
+  assert.equal(UI.retryDecision('submitting', {}).retry, false);
+  assert.equal(UI.retryDecision('idle', {}).retry, false);
+  assert.equal(UI.retryDecision('failed', { idempotent: true, sameKey: false }).retry, false);
+  assert.equal(UI.retryDecision('failed', { idempotent: false, sameKey: true }).retry, false);
+});
+
+test('提示文案覆盖成功、失败与超时分支', () => {
+  assert.match(UI.hint('succeeded'), /成功/);
+  assert.match(UI.hint('failed'), /可重试/);
+  assert.match(UI.hint('timeout'), /幂等键/);
+});
+
+test('提交回执迁移：success、error、timeout 进入对应状态', () => {
+  assert.equal(UI.transition('submitting', 'success').state, 'succeeded');
+  assert.equal(UI.transition('submitting', 'error').state, 'failed');
+  assert.equal(UI.transition('submitting', 'timeout').state, 'timeout');
+});

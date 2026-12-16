@@ -193,3 +193,25 @@ test('failureReasonLabel：非失败状态返回 null；空原因按状态兜底
     'custom_unknown_error'
   );
 });
+
+test('状态归一化处理空白与大小写；未知状态回退 unknown 元数据', () => {
+  assert.equal(UI.normalizeStatus('  Pending '), 'pending');
+  assert.equal(UI.normalizeStatus(''), 'unknown');
+  assert.equal(UI.normalizeStatus(null), 'unknown');
+  assert.equal(UI.statusMeta('  CANCELED ').label, '已撤单');
+});
+
+test('交易所支持集合兼容 Set；空交易所与未命中交易所不视为支持', () => {
+  const supported = new Set(['Binance', 'Gate']);
+  assert.equal(UI.exchangeSupported('gate', supported), true);
+  assert.equal(UI.exchangeSupported('', supported), false);
+  assert.equal(UI.exchangeSupported('okx', supported), false);
+  assert.match(UI.exchangeHint('okx', supported), /只读/);
+});
+
+test('筛选器排除未知 / 未匹配状态；非法订单状态归一为 unknown 参与未知桶', () => {
+  const orders = [{ status: 'pending' }, { status: null }, { status: 'unknown' }];
+  assert.equal(UI.filterOrders(orders, 'pending').length, 1);
+  assert.equal(UI.filterOrders(orders, 'unknown').length, 2);
+  assert.equal(UI.filterOrders(orders, 'filled').length, 0);
+});
