@@ -4,9 +4,30 @@
 """
 from __future__ import annotations
 import functools
+import math
 import pandas as pd
 from . import config as C
 from . import data as D
+
+
+def fmt_vol(v) -> str:
+    """自适应格式化成交量：大数取整省 token，小数保留有效位，避免高单价品种小周期被取整成 0。"""
+    if pd.isna(v):
+        return "-"
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return "-"
+    if not math.isfinite(x):
+        return "-"
+    ax = abs(x)
+    if ax == 0:
+        return "0"
+    if ax >= 10:
+        return f"{x:.0f}"
+    if ax >= 0.01:
+        return f"{x:.2f}".rstrip("0").rstrip(".")
+    return f"{x:.2g}"
 
 
 @functools.lru_cache(maxsize=16)
@@ -59,7 +80,7 @@ def _bars_core(df: pd.DataFrame, last_n: int | None = None) -> str:
         elif has_ema:
             row += " -"                      # 前面 K 线不够算 ema20，占位，保证列对齐
         if has_vol:
-            row += f" {r['tick_volume']:.0f}" if pd.notna(r["tick_volume"]) else " -"
+            row += f" {fmt_vol(r['tick_volume'])}"
         lines.append(row)
     return "\n".join(lines)
 

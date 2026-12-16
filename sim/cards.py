@@ -16,6 +16,7 @@ from pathlib import Path
 import pandas as pd
 from . import config as C, data as D, llm
 from .card_features import features, similarity
+from .prompt import fmt_vol
 
 _cards_lock = threading.RLock()
 
@@ -44,7 +45,7 @@ def _bars_text(df: pd.DataFrame) -> str:
         if has_ema:
             row += f",{r['ema20']:.2f}" if pd.notna(r["ema20"]) else ",-"
         if has_vol:
-            row += f",{r['tick_volume']:.0f}" if pd.notna(r["tick_volume"]) else ",-"
+            row += f",{fmt_vol(r['tick_volume'])}"
         out.append(row)
     return ";".join(out)
 
@@ -115,7 +116,7 @@ def structure_text(seg: pd.DataFrame, n_total: int) -> str:
             spikes = sorted(((x / mean, i) for i, x in enumerate(v) if x / mean >= C.CARD_VOL_SPIKE),
                             reverse=True)[:C.CARD_VOL_MAX]
             spikes.sort(key=lambda z: z[1])
-            txt = f"量: 均量{mean:.0f}"
+            txt = f"量: 均量{fmt_vol(mean)}"
             if spikes:
                 txt += " 放量: " + " ".join(f"{lab(i)}({r:.1f}倍)" for r, i in spikes)
             lines.append(txt)

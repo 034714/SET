@@ -23,6 +23,7 @@ from pathlib import Path
 
 from . import binance_feed as F
 from microstructure.profile import VP_HOURS, _fl, nice_bin, dynamic_profile, vp_calc
+from sim.prompt import fmt_vol
 
 CACHE_FILE = Path(__file__).resolve().parent / ".heat_cache.jsonl"   # 挂单分钟桶存盘（已 gitignore）
 
@@ -491,7 +492,7 @@ class HeatFeed:
 
         def one(q: float, i: int, side: int) -> str:
             mid = (i + 0.5) * b
-            s = f"{_rng(i, b, d)}（量{q:.0f}，约为中位数的{q / med:.0f}倍，距现价{mid - price:+.{d}f}"
+            s = f"{_rng(i, b, d)}（量{fmt_vol(q)}，约为中位数的{q / med:.0f}倍，距现价{mid - price:+.{d}f}"
             n = persist(i, side)
             if n >= 40:
                 s += "，40分钟以上高于中位数2倍"
@@ -531,7 +532,7 @@ class HeatFeed:
                 return B, A
             B, A = band(avg)
             if B > 0 and A > 0:
-                s = f"现价±1ATR内挂单量：买{B:.0f}/卖{A:.0f}（买卖比{B / A:.2f}"
+                s = f"现价±1ATR内挂单量：买{fmt_vol(B)}/卖{fmt_vol(A)}（买卖比{B / A:.2f}"
                 if prev:
                     Bp, Ap = band(prev)
                     if Bp > 0 and Ap > 0:
