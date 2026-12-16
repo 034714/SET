@@ -323,7 +323,7 @@ class MarketManager:
                         sym = live.MT5.PRESETS[0] if target == 'mt5' else live._presets(target)[0]
                     key = _key(target, body.get('symbol', sym), body.get('interval', iv))
                     if target == 'mt5':
-                        key = (target, live.MT5.cached_symbol(key[1]), iv)
+                        key = (target, live.MT5.cached_symbol(key[1]), key[2])
                     if key in self._occupied(exclude=self.active):
                         raise ValueError('该数据源、品种和周期已在监控中')
                     if src in live._BINANCE_SOURCES and target not in live._BINANCE_SOURCES:
