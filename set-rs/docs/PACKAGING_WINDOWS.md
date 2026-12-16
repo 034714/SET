@@ -116,4 +116,4 @@ Nuitka 同理（`python -m nuitka --standalone --include-data-dir=web=web web/se
 - 确认 `.env`、密钥、`*.jsonl`、`settings.json`、`set_data/` 未被打入或提交
   （`set-rs/.gitignore` 与根 `.gitignore` 已覆盖）；
 - 版本号、README、`PROGRESS.md`、变更日志同步；
-- 仅在确认仓库地址与分支后 push；**不向 `034714/SET` 上游 push，除非明确授权**。
+- 仅在确认仓库地址与分支后 push；**所有写入仅限 fork（origin `034714/SET`）的 `feat/rust-full-rewrite`**。父仓库 upstream（`rosemarycox5334-debug/Self-Evolving_Trader`）保持只读：不 push、不开 PR、不评论、不发布；`main` 与上游分叉时不强推，先汇报差异等待确认。

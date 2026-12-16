@@ -102,3 +102,13 @@ test('响应映射：幂等冲突 / 对账恢复 / 平台不支持 / 普通失�
   assert.equal(ok.kind, 'success');
   assert.equal(ok.confirmed, true);
 });
+
+test('sideLabel：long/buy 做多，short/sell 做空，空或未知返回 —', () => {
+  assert.equal(UI.sideLabel('long'), '做多');
+  assert.equal(UI.sideLabel('BUY'), '做多');
+  assert.equal(UI.sideLabel('short'), '做空');
+  assert.equal(UI.sideLabel('SELL'), '做空');
+  assert.equal(UI.sideLabel(''), '—');
+  assert.equal(UI.sideLabel(null), '—');
+  assert.equal(UI.sideLabel('unknown'), '—');
+});

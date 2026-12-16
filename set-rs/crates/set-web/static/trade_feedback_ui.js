@@ -80,6 +80,14 @@
     });
   }
 
+  /** 交易方向中文标签；`long/buy` 做多，`short/sell` 做空，空或未知返回 `—`。 */
+  function sideLabel(side) {
+    const s = String(side || '').trim().toLowerCase();
+    if (s === 'long' || s === 'buy') return '做多';
+    if (s === 'short' || s === 'sell') return '做空';
+    return '—';
+  }
+
   /**
    * 后端响应 → 前端反馈映射。
    * 返回 { kind, level, confirmed, supported, title, detail }：
@@ -178,6 +186,7 @@
     orderPreview: orderPreview,
     exceedsLimit: exceedsLimit,
     valuesUnchanged: valuesUnchanged,
+    sideLabel: sideLabel,
     classifyResponse: classifyResponse,
   };
 });
