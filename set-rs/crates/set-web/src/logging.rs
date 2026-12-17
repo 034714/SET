@@ -219,10 +219,14 @@ fn now_secs() -> i64 {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     fn temp_dir(tag: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("set-log-{tag}-{:?}", std::time::SystemTime::now()));
+            std::env::temp_dir().join(format!("set-log-{}-{}-{}", tag, std::process::id(), n));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -240,6 +244,7 @@ mod tests {
         assert!(text.contains("\"event\":\"error\""));
         assert!(text.contains("\"event\":\"degraded\""));
         assert!(text.contains("上游行情不可达"));
+        drop(logger);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -266,6 +271,7 @@ mod tests {
         assert!(!text.contains("token-raw-xyz"));
         assert!(text.matches("***").count() >= 4);
         assert!(text.contains("binance"));
+        drop(logger);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -283,6 +289,7 @@ mod tests {
         let log_dir = dir.join("logs");
         assert!(log_dir.join("set.log").exists());
         assert!(log_dir.join("set.log.1").exists());
+        drop(logger);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -303,6 +310,7 @@ mod tests {
         assert!(text.contains("test_context"));
         assert!(text.contains("risk_limit"));
         assert!(!text.contains("secret-state-raw"));
+        drop(state);
         let _ = fs::remove_dir_all(&dir);
     }
 }
