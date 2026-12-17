@@ -59,8 +59,8 @@ Gate / OKX 触发单字段需联网核对，trait 显式返回 `Unsupported`，W
 
 数据默认存于 `%APPDATA%\SET`（`cards/` 经验卡、`trades.jsonl` 交易日志、
 `settings.json` 模式 / 确认级别 / 通知开关、`conditional_orders.json` 条件单记录、
-`futures_idem.json` 幂等记录、`risk.json` 风控配置、`credentials.json` 加密凭据与
-`ai_config.json` / `ai_decisions.jsonl` AI 配置与记录）；
+`futures_idem.json` 幂等记录、`risk.json` 风控配置、`credentials.json` 加密凭据、
+`logs/set.log` 滚动运行日志与 `ai_config.json` / `ai_decisions.jsonl` AI 配置与记录）；
 也可用 `--data-dir` 或环境变量 `SET_DATA_DIR` 指定。前端资源已内嵌进单个 exe，
 无需 Node/Python 或额外配置文件。
 控制台提供：交易总览（胜率/累计 R/逐笔平仓）、经验卡增删改备注/归档/清空、
@@ -78,8 +78,11 @@ Gate / OKX 触发单字段需联网核对，trait 显式返回 `Unsupported`，W
   改单和条件单交易保持只读或禁用，并在界面给出明确提示。
 - **降级与失败反馈**：未支持的交易所、订单类型、网络错误、鉴权失败或交易拒绝由后端返回明确状态；
   前端只展示后端原因并禁用对应操作，不会把未确认请求标记为成交或成功。
-- **数据与日志目录**：配置、凭据、风控、幂等和历史记录写入上述数据目录；当前版本没有独立文件 logger，
-  运行日志输出到进程 stderr，托盘后台运行时的 stderr 可见性需 Windows 实机确认。
+- **数据与日志目录**：配置、凭据、风控、幂等和历史记录写入上述数据目录；结构化运行日志写入
+  数据目录 `logs/set.log`，按 1 MiB 当前文件轮转并保留 5 份备份。日志只记录启动、配置加载、
+  API 请求、拒绝原因、订单状态、错误与降级；`api_key`、`api_secret`、`passphrase`、token、
+  password、私钥等字段统一脱敏，明文密钥不写入日志。stderr 仍作为轮转异常的兜底输出；托盘后台
+  运行时的日志收集可见性需 Windows 实机确认。
 - **打包排除**：Tauri/CLI 发布产物只包含 Rust 二进制、内嵌前端资源、图标、README 与环境模板；
   根目录旧 Python 目录（`sim/`、`web/`、`microstructure/`、`tools/`、`viz/`、旧测试脚本）与
   `set-rs/scripts/smoke.py` 这个可选本地开发脚本不进入安装包，也不作为运行依赖。

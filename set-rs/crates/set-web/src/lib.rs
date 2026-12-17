@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{Request, StatusCode};
+use axum::middleware::Next;
 use axum::response::{Html, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -45,12 +46,14 @@ use set_engine::{BacktestRunner, EngineConfig};
 mod credentials;
 mod idem_store;
 mod live;
+mod logging;
 pub mod notify;
 pub mod reconcile;
 mod trigger_store;
 use credentials::{CredMask, CredentialStore, StoredCred};
 use idem_store::{decide, IdemDecision, IdemRecord, IdemStatus, IdemStore};
 use live::{LiveManager, LiveStartReq};
+use logging::AppLogger;
 use notify::{NotifyLevel, NotifySink};
 use reconcile::{
     build_report, order_action_key, reconcile as run_reconcile, save_report, LocalOrder,
@@ -85,6 +88,8 @@ pub struct AppState {
     pub idem: Arc<Mutex<IdemStore>>,
     /// 合约条件单本地记录与状态机（`conditional_orders.json`；不保存密钥）。
     pub triggers: Arc<Mutex<TriggerStore>>,
+    /// 本地滚动文件日志；只记录非敏感状态、拒绝原因和订单状态，不写入明文凭据。
+    pub logger: Arc<AppLogger>,
     /// 通知出口（桌面壳注入 Tauri 事件转发；CLI / 测试默认 no-op）。
     pub notifier: Option<Arc<dyn NotifySink>>,
     /// 通知开关（持久化在 settings.json；默认开启）。
@@ -309,6 +314,7 @@ impl AppState {
         }
 
         let credentials = Arc::new(Mutex::new(CredentialStore::new(&data_dir)));
+        let logger = Arc::new(AppLogger::new(&data_dir));
 
         // 合约幂等记录：启动加载磁盘快照并裁剪过期条目；磁盘为权威层，内存为热缓存。
         let idem_path = data_dir.join("futures_idem.json");
@@ -319,7 +325,7 @@ impl AppState {
         let triggers_path = data_dir.join("conditional_orders.json");
         let triggers = TriggerStore::load(triggers_path);
 
-        Self {
+        let state = Self {
             cards,
             journal: Arc::new(Mutex::new(journal)),
             mode: Arc::new(Mutex::new(mode)),
@@ -333,6 +339,7 @@ impl AppState {
             credentials,
             idem: Arc::new(Mutex::new(idem)),
             triggers: Arc::new(Mutex::new(triggers)),
+            logger,
             notifier,
             notify_enabled: Arc::new(Mutex::new(notify_enabled)),
             reconcile: Arc::new(Mutex::new(ReconcileRuntime {
@@ -347,7 +354,14 @@ impl AppState {
                 last_error: None,
                 applied_count: 0,
             })),
-        }
+        };
+        let credential_count = state.credentials.lock().unwrap().list_masked().len();
+        state.logger.config_loaded(
+            &format!("{mode:?}"),
+            state.risk.lock().unwrap().is_enabled(),
+            credential_count,
+        );
+        state
     }
 
     /// best-effort 通知：开关关闭或无 sink 时直接跳过；不影响交易 / 下单主流程。
@@ -577,7 +591,7 @@ struct KlinesQ {
 }
 
 /// 公共 K 线（无需密钥）。上游不可达时返回 502，前端可回退到明确标注的模拟数据。
-async fn market_klines(Query(q): Query<KlinesQ>) -> ApiResult {
+async fn market_klines(State(st): State<AppState>, Query(q): Query<KlinesQ>) -> ApiResult {
     let ex_s = q.exchange.as_deref().unwrap_or("binance");
     let sym_s = q.symbol.as_deref().unwrap_or("BTC/USDT");
     let interval = q.interval.as_deref().unwrap_or("15m");
@@ -588,12 +602,16 @@ async fn market_klines(Query(q): Query<KlinesQ>) -> ApiResult {
     let symbol = Symbol::parse(sym_s).map_err(|e| bad(e.to_string()))?;
     let source = MarketSource::from_id(exchange).map_err(|e| bad(e.to_string()))?;
 
-    let bars = source.klines(&symbol, interval, limit).await.map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": e.to_string(), "source": "live" })),
-        )
-    })?;
+    let bars = match source.klines(&symbol, interval, limit).await {
+        Ok(bars) => bars,
+        Err(e) => {
+            st.logger.error("market_klines", &e.to_string());
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": e.to_string(), "source": "live" })),
+            ));
+        }
+    };
 
     ok(json!({
         "exchange": exchange.as_str(),
@@ -1301,6 +1319,13 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
     };
     if let Err(e) = st.risk.lock().unwrap().approve(order_notional, &account) {
         let rejection = e.rejection();
+        st.logger.rejected(
+            "risk",
+            &[
+                ("symbol", req.symbol.trim().to_string()),
+                ("order_notional", order_notional.to_string()),
+            ],
+        );
         st.notify(NotifyLevel::Error, "风控拦截", rejection.message);
         return Err((
             StatusCode::from_u16(rejection.status).unwrap_or(StatusCode::FORBIDDEN),
@@ -1338,6 +1363,8 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
     journal.open(record.clone());
     drop(journal);
     st.save_journal();
+    st.logger
+        .order_status(&next_id.to_string(), "recorded", req.symbol.trim());
 
     if let Some(cid) = cid {
         order_idem()
@@ -1510,8 +1537,17 @@ async fn account_credentials_save(
     }
     store.upsert(&ex, &final_key, &api_secret, &passphrase, allow_trading);
     if let Err(e) = store.save() {
+        st.logger.error("credentials_save", &e.to_string());
         return Err(bad(format!("凭据加密保存失败：{e}")));
     }
+    st.logger.log(
+        logging::LogLevel::Info,
+        "credentials_saved",
+        &[
+            ("exchange", ex.clone()),
+            ("allow_trading", allow_trading.to_string()),
+        ],
+    );
     let creds = store.list_masked();
     ok(json!({ "ok": true, "credentials": creds }))
 }
@@ -1537,6 +1573,8 @@ async fn account_balances(State(st): State<AppState>, Query(q): Query<BalancesQ>
         .unwrap_or_else(|| "binance".to_string())
         .to_ascii_lowercase();
     if !supported_exchange(&ex) {
+        st.logger
+            .rejected("unsupported_exchange", &[("exchange", ex.clone())]);
         return Err(bad("仅支持 binance / gate / huobi"));
     }
     let cred = {
@@ -1544,6 +1582,8 @@ async fn account_balances(State(st): State<AppState>, Query(q): Query<BalancesQ>
         store.get(&ex)
     };
     let Some(cred) = cred else {
+        st.logger
+            .rejected("credentials_missing", &[("exchange", ex.clone())]);
         return Err((
             StatusCode::CONFLICT,
             Json(json!({
@@ -1575,6 +1615,7 @@ async fn account_balances(State(st): State<AppState>, Query(q): Query<BalancesQ>
             "balances": balances,
         })),
         Err(e) => {
+            st.logger.error("account_balances", &e.to_string());
             let code = match e {
                 ExchangeError::Auth(_) => StatusCode::UNAUTHORIZED,
                 ExchangeError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
@@ -4082,12 +4123,21 @@ async fn reconcile_background(state: Arc<AppState>) {
             failures = 0;
         } else {
             failures += 1;
+            state
+                .logger
+                .degraded("reconcile", "对账上游暂不可达，继续退避重试");
             let backoff = interval
                 .saturating_mul(2u64.saturating_pow(failures.min(5)))
                 .min(RECON_BACKOFF_CAP_SECS);
             tokio::time::sleep(std::time::Duration::from_secs(backoff.max(30))).await;
         }
     }
+}
+
+async fn log_api_request(State(st): State<AppState>, req: Request<Body>, next: Next) -> Response {
+    st.logger
+        .api_request(req.method().as_str(), req.uri().path(), None);
+    next.run(req).await
 }
 
 pub fn router(state: AppState) -> Router {
@@ -4165,6 +4215,10 @@ pub fn router(state: AppState) -> Router {
             get(get_reconcile_settings).post(set_reconcile_settings),
         )
         .route("/api/account/reconcile/audit", get(list_reconcile_audit))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            log_api_request,
+        ))
         .with_state(state)
 }
 
@@ -4187,6 +4241,7 @@ pub fn default_data_dir() -> PathBuf {
 pub async fn serve(data_dir: PathBuf, addr: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(&data_dir)?;
     let state = Arc::new(AppState::load(data_dir));
+    state.logger.startup();
     let app = router(state.as_ref().clone());
     tokio::spawn(reconcile_background(state));
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -4206,6 +4261,7 @@ pub async fn start_ephemeral(
 ) -> std::io::Result<u16> {
     std::fs::create_dir_all(&data_dir)?;
     let state = Arc::new(AppState::load_with(data_dir, notifier));
+    state.logger.startup();
     let app = router(state.as_ref().clone());
     tokio::spawn(reconcile_background(state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
