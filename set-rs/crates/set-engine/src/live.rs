@@ -649,8 +649,10 @@ mod tests {
         let bars = synth();
         let zero = BacktestRunner::new(EngineConfig::default()).run(&bars);
 
-        let mut cfg = EngineConfig::default();
-        cfg.costs = set_broker::ExecutionCosts::new(0.0, 10.0, 10.0);
+        let cfg = EngineConfig {
+            costs: set_broker::ExecutionCosts::new(0.0, 10.0, 10.0),
+            ..Default::default()
+        };
         let costly = BacktestRunner::new(cfg).run(&bars);
 
         assert!(costly.total_net_r <= zero.total_net_r + 1e-9);

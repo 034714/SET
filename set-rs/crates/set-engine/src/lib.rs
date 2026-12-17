@@ -323,8 +323,10 @@ mod tests {
 
     #[test]
     fn permissive_policy_still_runs() {
-        let mut cfg = EngineConfig::default();
-        cfg.policy = RulePolicy::permissive();
+        let cfg = EngineConfig {
+            policy: RulePolicy::permissive(),
+            ..Default::default()
+        };
         let mut runner = BacktestRunner::new(cfg);
         let result = runner.run(&synthetic_bars());
         assert_eq!(result.bars, 30);
@@ -383,10 +385,12 @@ mod tests {
 
     #[test]
     fn engine_passes_slippage_and_participation_to_broker() {
-        let mut cfg = EngineConfig::default();
-        cfg.slippage = SlippageModel::Fixed { bps: 20.0 };
-        cfg.participation_rate = 0.3;
-        cfg.max_fill_qty = Some(5.0);
+        let cfg = EngineConfig {
+            slippage: SlippageModel::Fixed { bps: 20.0 },
+            participation_rate: 0.3,
+            max_fill_qty: Some(5.0),
+            ..Default::default()
+        };
         let live = LiveEngine::new(cfg, Box::new(EmaStrategy::new(9, 21, 14)));
         assert_eq!(live.broker().participation_rate, 0.3);
         assert_eq!(live.broker().max_fill_qty, Some(5.0));

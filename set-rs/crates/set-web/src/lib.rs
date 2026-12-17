@@ -4461,10 +4461,12 @@ mod futures_order_req_tests {
 
     #[test]
     fn amend_validator_requires_confirm_and_positive_fields() {
-        let mut req = FuturesAmendReq::default();
-        req.symbol = "BTCUSDT".into();
-        req.order_id = "o-1".into();
-        req.new_price = Some(60100.0);
+        let mut req = FuturesAmendReq {
+            symbol: "BTCUSDT".into(),
+            order_id: "o-1".into(),
+            new_price: Some(60100.0),
+            ..Default::default()
+        };
         assert!(validate_futures_amend_req(&req).is_err());
         req.confirm = Some(true);
         assert!(validate_futures_amend_req(&req).is_ok());
@@ -4548,16 +4550,17 @@ mod futures_order_req_tests {
     }
 
     fn base_trigger() -> FuturesTriggerReq {
-        let mut req = FuturesTriggerReq::default();
-        req.exchange = Some("binance".into());
-        req.symbol = "BTCUSDT".into();
-        req.side = "SELL".into();
-        req.qty = Some(0.1);
-        req.trigger_price = 90.0;
-        req.kind = "stop_market".into();
-        req.reference_price = Some(100.0);
-        req.confirm = Some(true);
-        req
+        FuturesTriggerReq {
+            exchange: Some("binance".into()),
+            symbol: "BTCUSDT".into(),
+            side: "SELL".into(),
+            qty: Some(0.1),
+            trigger_price: 90.0,
+            kind: "stop_market".into(),
+            reference_price: Some(100.0),
+            confirm: Some(true),
+            ..Default::default()
+        }
     }
 
     #[test]
