@@ -1,6 +1,6 @@
 # set-rs — SET 的 Rust 重写（进行中）
 
-本目录是 Self-Evolving Trader 的 **Rust 全量重写**工作区。Python 版（仓库根目录的 `sim/`、`web/`、`microstructure/`）保留为**行为基准与参考实现**，在 Rust 各模块通过一致性测试前不删除。
+本目录是 Self-Evolving Trader 的 **Rust 全量重写**工作区。仓库根目录旧 Python 文件仅作为历史资料保留；当前 Rust/Tauri 构建、测试与打包链路不读取、不复制、不依赖 Python 脚本、旧依赖或 PyInstaller 产物。
 
 > 状态：核心地基 + 模拟撮合/风控/规则/标签/LLM 客户端 + 可替换策略源（EMA/AI 决策映射）
 > + 回测自动沉淀经验卡 + 本地 Web 控制台 + 多交易所公共行情（币安/Bybit/OKX/Gate/火币HTX）
@@ -59,11 +59,30 @@ Gate / OKX 触发单字段需联网核对，trait 显式返回 `Unsupported`，W
 
 数据默认存于 `%APPDATA%\SET`（`cards/` 经验卡、`trades.jsonl` 交易日志、
 `settings.json` 模式 / 确认级别 / 通知开关、`conditional_orders.json` 条件单记录、
+`futures_idem.json` 幂等记录、`risk.json` 风控配置、`credentials.json` 加密凭据与
 `ai_config.json` / `ai_decisions.jsonl` AI 配置与记录）；
 也可用 `--data-dir` 或环境变量 `SET_DATA_DIR` 指定。前端资源已内嵌进单个 exe，
 无需 Node/Python 或额外配置文件。
 控制台提供：交易总览（胜率/累计 R/逐笔平仓）、经验卡增删改备注/归档/清空、
 手动下单记录、模式与实盘确认级别设置。
+
+### 桌面即用性与打包边界
+
+- **前端资源**：Web 控制台静态文件由 `rust-embed` 编译进 Rust 二进制；Tauri 配置的
+  `frontendDist` 指向 `../set-web/static`。运行时不需要 `npm install`、打包器或单独拷贝 HTML/JS/CSS；
+  Node 仅用于本地 `node --check` 与 `node --test` 门禁，不参与桌面程序运行。
+- **窗口与单实例**：Tauri 主窗口标题为「SET 控制台」，启动后在本地 `127.0.0.1` 拉起 axum 服务；
+  `tauri-plugin-single-instance` 保证重复启动时聚焦已有窗口，不新开进程或端口。
+- **默认安全状态**：仓库和安装包不内置任何交易所 API Key / Secret / Passphrase。
+  首次启动凭据库为空，交易开关默认关闭；未配置密钥时行情与本地模拟可使用，账户私有查询、撤单、
+  改单和条件单交易保持只读或禁用，并在界面给出明确提示。
+- **降级与失败反馈**：未支持的交易所、订单类型、网络错误、鉴权失败或交易拒绝由后端返回明确状态；
+  前端只展示后端原因并禁用对应操作，不会把未确认请求标记为成交或成功。
+- **数据与日志目录**：配置、凭据、风控、幂等和历史记录写入上述数据目录；当前版本没有独立文件 logger，
+  运行日志输出到进程 stderr，托盘后台运行时的 stderr 可见性需 Windows 实机确认。
+- **打包排除**：Tauri/CLI 发布产物只包含 Rust 二进制、内嵌前端资源、图标、README 与环境模板；
+  根目录旧 Python 目录（`sim/`、`web/`、`microstructure/`、`tools/`、`viz/`、旧测试脚本）
+  不进入安装包，也不作为运行依赖。
 
 > 当前手动下单仅写入本地模拟日志，**不会真实下单**；真实交易所私有接口接入后开放。
 
@@ -101,13 +120,13 @@ Gate / OKX 触发单字段需联网核对，trait 显式返回 `Unsupported`，W
 
 ### 环境变量与配置模板
 
-复制 [`.env.example`](.env.example) 为 `.env` 填写（`.env` 已被忽略，不会入库）；
-也可直接在终端「AI」页与设置页配置。常用变量：
+`.env.example` 仅记录可选环境变量；交易所凭据优先在应用界面保存到本机加密凭据库，
+`.env` 已被忽略，不会入库。常用变量：
 
-- `SET_DATA_DIR`：运行期数据目录（持仓/委托/成交/经验卡/设置/AI 配置与历史）。
+- `SET_DATA_DIR`：运行期数据目录（持仓/委托/成交/经验卡/设置/风控/幂等记录/AI 配置与历史）。
 - `SET_LLM_BASE` / `SET_LLM_MODEL` / `AI_API_KEY`（或 `CC_KEY`）：OpenAI 兼容 LLM。
-- 各交易所 `*_API_KEY` / `*_API_SECRET` / `*_API_BASE`：仅用于签名查询与受限下单，
-  实盘需界面显式切换并二次确认；建议使用仅现货、最小权限的 Key。
+- 各交易所 `*_API_KEY` / `*_API_SECRET` / `*_API_BASE`：可选环境变量；真实私有查询或下单仍需在界面
+  保存凭据并显式开启交易开关，建议使用最小权限、禁止提币的 Key。
 
 ### 专业图表终端 `/terminal`
 
@@ -124,7 +143,9 @@ TradingView lightweight-charts，提供 K 线/成交量、MA/EMA/BOLL 与 MACD/R
 Windows 打包（cargo/Tauri，非 PyInstaller）见 [`docs/PACKAGING_WINDOWS.md`](docs/PACKAGING_WINDOWS.md)。
 当前为模拟/只读演示，真实余额、私有下单、密钥加密与精确 tickSize/lotSize、滑点模型仍在完善中。
 
-冒烟自检：`python3 scripts/smoke.py`（健康/静态资源/行情容错/下单幂等/参数校验）。
+本地门禁：`cargo fmt --check`、`cargo test --workspace`、`node --test crates/set-web/tests/*.test.js`、
+`cargo clippy --workspace --all-targets`；Tauri 桌面壳另用 `cargo check --features desktop -p set-desktop`
+校验编译与静态资源嵌入。
 
 ## 构建与测试（Windows）
 
@@ -153,22 +174,22 @@ cargo build --release -p set-desktop --features desktop
 正式分发需购买代码签名证书并在 CI 配置签名（见 `docs/PACKAGING_WINDOWS.md`）。托盘后台、
 通知与可靠性边界见 `docs/BACKGROUND_TRAY.md`。
 
-## 工作区结构（规划）
+## 工作区结构
 
-| Crate | 对应 Python | 职责 |
-|---|---|---|
-| `set-core` | `sim/config.py`、`sim/data.py` 指标、领域模型 | 配置、周期、EMA/ATR、K 线/周期类型 |
-| `set-data` | `sim/data.py`、`microstructure/` | parquet/tick 回放、SQLite 存储、行情归一化 |
-| `set-exchange` | `web/binance_*.py`、`mt5_feed.py` 等 | `MarketDataProvider`/交易所 trait、ccxt-Rust 适配 |
-| `set-broker` | （新增，原项目无真实下单） | PaperBroker、订单状态机、账户、风控、对账 |
-| `set-decision` | `sim/engine.py`、`ai_decider.py`、`prompt.py`、`llm.py`、`cards.py`、`labels.py` | 决策引擎、LLM 客户端、经验卡、标签 |
-| `set-gui` | `web/static/` | 原生界面（框架待定：egui/iced/Slint/Tauri） |
-| `set-cli` | `python -m web.server`、`sim.runner` | 命令行/服务入口 |
+| Crate | 职责 |
+|---|---|
+| `set-core` | 配置、周期、EMA/ATR、K 线与领域模型 |
+| `set-broker` | PaperBroker、订单状态机、账户、风控、对账 |
+| `set-data` | CSV/K 线数据读取、行情归一化与数据模型 |
+| `set-exchange` | 公共行情与私有签名适配、交易所 trait |
+| `set-decision` | 决策引擎、LLM 客户端、经验卡、标签 |
+| `set-engine` | 回测与实时模拟盘会话、指标推进和持仓快照 |
+| `set-web` | 本地 axum 服务、API、内嵌静态前端与持久化状态 |
+| `set-cli` | 命令行/服务入口与自检 |
+| `set-desktop` | Tauri 2 桌面壳、单实例、托盘与本地窗口集成 |
 
-## 一致性原则
+## Rust-only 原则
 
-- 指标、周期、成本、阈值等默认值与 Python 一一对应；改动需同步更新两边并在 `PORTING.md` 记录。
-- 每个模块迁移时，用相同输入对比 Python 输出（K 线、ATR/EMA、订单、R 值、标签、经验卡），通过后再切换。
-- 实盘/下单能力为新增，默认关闭；密钥本地加密、禁提币、IP 白名单、限额与熔断为强制项。
-
-详见 [PORTING.md](./PORTING.md)。
+- 当前发布链路只维护上述 Rust workspace；旧 Python 目录仅保留在仓库历史资料中，不参与构建、测试、依赖安装或打包。
+- 行为校验以 Rust 单测、Node 前端纯函数测试、`cargo check --features desktop` 和 CI 产物为准；不再要求与 Python 输出逐字段对齐。
+- 实盘/下单能力默认关闭；密钥本地加密、禁提币、IP 白名单、限额与熔断为实盘前必须核对的安全项。

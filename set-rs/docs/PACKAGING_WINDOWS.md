@@ -1,8 +1,9 @@
 # Windows 打包与发布说明
 
-当前主实现是 **Rust workspace**，前端（含图表终端）通过 `rust-embed` 编译进二进制，
-因此**不需要** PyInstaller/Nuitka 这类 Python 打包工具。PyInstaller/Nuitka 仅适用于
-仓库根目录保留的旧 Python 版（`sim/`、`web/`），不是当前发布路径。
+当前发布实现是 **Rust workspace**，前端（含图表终端）通过 `rust-embed` 编译进二进制，
+因此**不需要** PyInstaller/Nuitka 这类 Python 打包工具。仓库根目录保留的旧 Python 版
+（`sim/`、`web/`、`microstructure/`、`tools/`、`viz/` 等）只是历史资料；Tauri/CLI 打包清单
+不复制这些脚本、旧依赖或旧策略文件，运行时也不调用 Python。
 
 ## 前置依赖（Windows 本地构建 / 运行）
 
@@ -70,6 +71,15 @@ cargo tauri build
 
 桌面壳在后台运行 axum 服务，关闭窗口最小化到托盘（见 `BACKGROUND_TRAY.md`）。
 
+### Windows 用户安装 / 解压说明
+
+- **Tauri NSIS/MSI**：运行 `SET_*_x64-setup.exe` 或 MSI；NSIS 当前为 `currentUser` 安装。安装完成后从开始菜单或桌面快捷方式启动「SET」。首次启动若系统缺少 WebView2，安装程序会按 `downloadBootstrapper` 策略联网引导安装；企业环境也可先预装 Evergreen Runtime。
+- **CLI zip 产物**：解压 `SET-windows-x86_64.zip` 后运行 `SET.exe serve`；该产物启动本地浏览器控制台，不是 Tauri 窗口安装包。
+- **配置与数据**：默认写入 `%APPDATA%\SET`，可用 `SET_DATA_DIR` 覆盖；凭据、风控、幂等记录、条件单和 AI 历史都保存在该目录，不要把目录内文件提交到仓库。
+- **日志口径**：当前没有独立文件 logger，服务启动、退出、错误和降级信息输出到 stderr；托盘后台运行时的日志可见性需 Windows 实机确认。
+- **模拟盘 / 实盘边界**：默认无交易所凭据、交易开关关闭；本地手动单和实时模拟只写本地记录，不向交易所发单。接入真实 Key 后仍需显式开启交易开关、二次确认，并核对只读/禁提币权限、IP 白名单、风控限额和熔断。
+- **免责声明**：本软件仅用于行情分析、回测与纸面模拟，不构成投资建议；加密资产波动极大，实盘风险由使用者自行承担，使用者需确认所在地区法规。
+
 GitHub Actions（`.github/workflows/`）：
 
 - `tauri.yml`：仅当 `set-desktop/`、`set-web/` 或该 workflow 本身变更，且 push 到 `main`/`feat/**`/`feature/**` 时，在 `windows-latest` 执行 `cargo check --features desktop` → `cargo tauri build`，上传 artifact **`SET-tauri-windows`**（NSIS `.exe` + MSI；`if-no-files-found: warn`，即没产出时只告警不失败）。
@@ -88,17 +98,13 @@ GitHub Actions（`.github/workflows/`）：
 - Tauri 自动更新需要签名密钥（`cargo tauri signer generate`）与更新清单，
   参考 `tauri.conf.updater.example.json`；**私钥不得提交到仓库**。
 
-## 4. 旧 Python 版（仅维护参考，非当前发布）
+## 4. 旧 Python 文件的打包排除
 
-若仍需打包根目录 Python 版，可使用：
+根目录旧 Python 文件仅作为历史资料保留，不属于当前 Rust/Tauri 发布链路：
 
-```powershell
-pip install pyinstaller
-pyinstaller --onefile --add-data "web;web" -n SET web\server.py
-```
-
-Nuitka 同理（`python -m nuitka --standalone --include-data-dir=web=web web/server.py`）。
-但该路径不包含 Rust 重写的引擎、交易所与图表终端，**不建议作为发布版本**。
+- 不执行 `pip install`、`PyInstaller` 或 Nuitka 打包；
+- 不把 `sim/`、`web/`、`microstructure/`、`tools/`、`viz/`、旧 `tests/` 目录复制进 Tauri bundle、CLI zip 或 Release 资产；
+- Tauri 只嵌入 `crates/set-web/static/` 前端资源和桌面图标，CLI 只发布 Rust 二进制、内嵌资源、README 与可选环境模板。
 
 ## 5. 常见问题排查（本地构建 / 运行）
 
@@ -109,11 +115,19 @@ Nuitka 同理（`python -m nuitka --standalone --include-data-dir=web=web web/se
 - **离线 registry 缺插件**：`tauri-plugin-notification` 在离线 registry 无缓存、未引入；原生 OS 通知暂走前端页面 Notification / toast 链路（见 `BACKGROUND_TRAY.md`），需联网补依赖后再接入。
 - **交易所 / 订单类型不支持**：后端返回降级或不支持原因（如条件单仅 Binance、部分成交订单不支持在线改量），前端按后端提示展示并禁用对应操作，不会伪造请求成功。
 
-## 6. 发布前检查
+## 6. 合并与新版本发布前检查
 
-- `cargo test --workspace` 全绿；`python3 scripts/smoke.py` 通过；
-- `cargo build --release` 无错误；
-- 确认 `.env`、密钥、`*.jsonl`、`settings.json`、`set_data/` 未被打入或提交
-  （`set-rs/.gitignore` 与根 `.gitignore` 已覆盖）；
-- 版本号、README、`PROGRESS.md`、变更日志同步；
-- 仅在确认仓库地址与分支后 push；**所有写入仅限 fork（origin `034714/SET`）的 `feat/rust-full-rewrite`**。父仓库 upstream（`rosemarycox5334-debug/Self-Evolving_Trader`）保持只读：不 push、不开 PR、不评论、不发布；`main` 与上游分叉时不强推，先汇报差异等待确认。
+### 合并 `main` 前置条件
+
+- `cargo fmt --all -- --check`、`cargo test --workspace`、Node 前端测试、Clippy 和 Tauri `cargo check --features desktop` 均通过；GitHub Actions Rust CI 与 Tauri Desktop 全绿。
+- 与目标基线合并后无文本冲突；冲突解决只保留 Rust/Tauri 行为，不恢复旧 Python 兼容层。
+- 变更清单、生产源码文件、测试文件、文档和打包边界已复核；未提交凭据、`.env`、本地数据目录或签名私钥。
+
+### 新版本打包前置条件
+
+- Windows CI 产出 NSIS `.exe`、MSI 与 CLI zip 产物；Linux 产物仅作辅助，不能替代 Windows 实机安装验证。
+- `set-rs/Cargo.toml` workspace 版本与 `set-desktop/tauri.conf.json` 版本号一致；Release Notes 列明功能、降级边界、已知缺口和风险提示。
+- Windows 实机验证：WebView2 安装/启动、窗口与托盘、单实例、本地数据目录、只读/模拟提示、公共行情与离线模拟回退。
+- 正式分发前完成代码签名；未签名安装包会出现 SmartScreen「未知发布者」提示，杀软误报需另行验证。
+- 仅在用户再次确认后打 `v*` tag、构建 Release 或上传 exe/MSI；当前 feat 分支不合并 `main`、不打 tag、不发布新安装包。
+- 所有写入仅限 fork（origin `034714/SET`）的 `feat/rust-full-rewrite`；父仓库 upstream（`rosemarycox5334-debug/Self-Evolving_Trader`）保持只读：不 push、不开 PR、不评论、不发布；`main` 与上游分叉时不强推，先汇报差异等待确认。
