@@ -293,6 +293,9 @@ mod tests {
                 ("passphrase", "passphrase-raw-123".to_string()),
                 ("token", "token-raw-xyz".to_string()),
                 ("signature", "signature-raw-abcdef".to_string()),
+                ("password", "password-raw-456".to_string()),
+                ("private_key", "private-key-raw-789".to_string()),
+                ("master_key", "master-key-raw-abc".to_string()),
                 ("exchange", "binance".to_string()),
             ],
         );
@@ -303,7 +306,10 @@ mod tests {
         assert!(!text.contains("passphrase-raw-123"));
         assert!(!text.contains("token-raw-xyz"));
         assert!(!text.contains("signature-raw-abcdef"));
-        assert!(text.matches("***").count() >= 5);
+        assert!(!text.contains("password-raw-456"));
+        assert!(!text.contains("private-key-raw-789"));
+        assert!(!text.contains("master-key-raw-abc"));
+        assert!(text.matches("***").count() >= 8);
         assert!(text.contains("binance"));
         drop(logger);
         let _ = fs::remove_dir_all(&dir);
