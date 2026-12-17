@@ -81,8 +81,8 @@ Gate / OKX 触发单字段需联网核对，trait 显式返回 `Unsupported`，W
 - **数据与日志目录**：配置、凭据、风控、幂等和历史记录写入上述数据目录；当前版本没有独立文件 logger，
   运行日志输出到进程 stderr，托盘后台运行时的 stderr 可见性需 Windows 实机确认。
 - **打包排除**：Tauri/CLI 发布产物只包含 Rust 二进制、内嵌前端资源、图标、README 与环境模板；
-  根目录旧 Python 目录（`sim/`、`web/`、`microstructure/`、`tools/`、`viz/`、旧测试脚本）
-  不进入安装包，也不作为运行依赖。
+  根目录旧 Python 目录（`sim/`、`web/`、`microstructure/`、`tools/`、`viz/`、旧测试脚本）与
+  `set-rs/scripts/smoke.py` 这个可选本地开发脚本不进入安装包，也不作为运行依赖。
 
 > 当前手动下单仅写入本地模拟日志，**不会真实下单**；真实交易所私有接口接入后开放。
 

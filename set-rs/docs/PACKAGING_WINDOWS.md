@@ -8,7 +8,7 @@
 ## 前置依赖（Windows 本地构建 / 运行）
 
 - **Rust 工具链**：通过 [rustup.rs](https://rustup.rs) 安装（`winget install Rustlang.Rustup`）。工作区离线测试依赖本机 Cargo registry 缓存；首次需联网拉取依赖，之后可 `--offline` 重复构建。仓库不随附第三方 crate 源码。
-- **Node（仅检查 / 测试，非构建链）**：CI 用 Node 对 `crates/set-web/static/*.js` 与 HTML 内联脚本做 `node --check`，并运行 `node --test crates/set-web/tests/*.test.js`；桌面壳与 Web 服务二进制运行时**不调用 Node**，也没有 `npm install` / 前端打包步骤。
+- **Node（仅检查 / 测试，非构建链）**：CI 用 Node 对 `crates/set-web/static/*.js` 与 HTML 内联脚本做 `node --check`，并运行 `node --test crates/set-web/tests/*.test.js`；桌面壳与 Web 服务二进制运行时**不调用 Node**，也没有 `npm install` / 前端打包步骤。CI 提取 HTML 内联脚本时使用的 `python3` 只是流水线胶水脚本；安装包和运行时不依赖 Python。
 - **WebView2 运行时**：Tauri 桌面壳的界面由系统 WebView2（Chromium 内核）渲染，**它不是 Rust 编译产物的一部分**；Windows 10/11 一般预装 Evergreen Runtime。当前 `tauri.conf.json` 显式配置 `bundle.windows.webviewInstallMode = { type: "downloadBootstrapper", silent: true }`（即 Tauri 2 默认值）：安装时若检测不到 WebView2，会联网下载并静默运行微软引导程序，安装包体积小，但**安装过程需要联网**，Windows 7 支持不佳。可选模式（改 `webviewInstallMode.type`，需在 Windows 真机验证）：
   - `embedBootstrapper`：内嵌引导程序（约 +1.8 MB），仍需联网下载运行时，对 Win7 更友好；
   - `offlineInstaller`：内嵌完整离线安装器（约 +127 MB），安装无需联网；
@@ -104,7 +104,8 @@ GitHub Actions（`.github/workflows/`）：
 
 - 不执行 `pip install`、`PyInstaller` 或 Nuitka 打包；
 - 不把 `sim/`、`web/`、`microstructure/`、`tools/`、`viz/`、旧 `tests/` 目录复制进 Tauri bundle、CLI zip 或 Release 资产；
-- Tauri 只嵌入 `crates/set-web/static/` 前端资源和桌面图标，CLI 只发布 Rust 二进制、内嵌资源、README 与可选环境模板。
+- Tauri 配置未声明 `bundle.resources` 或 `externalBin`，只嵌入 `crates/set-web/static/` 前端资源和桌面图标；CLI 只发布 Rust 二进制、内嵌资源、README 与可选环境模板；
+- `set-rs/scripts/smoke.py` 是可选的本地开发冒烟脚本，不属于 CI 门禁，也不进入 Tauri bundle、CLI zip 或 Release 资产。
 
 ## 5. 常见问题排查（本地构建 / 运行）
 
