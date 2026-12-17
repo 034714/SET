@@ -83,6 +83,7 @@ node --test crates/set-web/tests/*.test.js
 - `.github/workflows/ci.yml`：测试、Clippy（告警不阻断）与 Windows / Linux CLI 构建 artifact。
 - `.github/workflows/tauri.yml`：Tauri Windows NSIS `.exe` 与 MSI `.msi`，作为 Actions artifact 上传。
 - `.github/workflows/release.yml`：仅 `v*` tag 推送时创建 GitHub Release 并附带 CLI 与桌面安装包；手动 `workflow_dispatch` 只产出 artifact，不创建 Release。
+- **Python 历史文件边界**：根目录 `sim/`、`web/`、`microstructure/`、`tools/`、`viz/`、旧 `tests/`、`pyproject.toml` 与 `requirements*.txt` 仅供追溯；Tauri/CLI bundle 不复制这些脚本、旧依赖或旧策略文件，运行时也不调用 Python。
 - **Artifact 与 Release 的区别**：artifact 是工作流临时产物，供下载调试；Release 是 tag 对应的正式版本页面。
 
 ## 下载与安装

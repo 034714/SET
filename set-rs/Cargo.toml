@@ -1,6 +1,6 @@
 # Self-Evolving Trader — Rust 重写工作区
-# 目标：在保留 Python 版行为口径的前提下，逐步迁移为多交易所、可模拟/实盘、
-#       原生 GUI、可打包为 Windows 单 exe 的实现。
+# 当前发布链路只维护本 Rust workspace；仓库根目录旧 Python 文件仅保留为历史资料，
+# 不参与构建、测试、依赖安装或 Tauri/CLI 打包。
 #
 # 现阶段 set-core 仅使用标准库，保证在无网络/无第三方依赖时也能 cargo test。
 # 后续按模块引入：serde / serde_json / reqwest / tokio / polars / parquet /

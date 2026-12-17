@@ -52,6 +52,36 @@ pub enum RiskError {
 }
 
 /// 统一风控拒绝原因。前四项保持与历史 [`RiskError`] 兼容；其余为统一决策口径补充。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RiskRejection {
+    pub status: u16,
+    pub message: &'static str,
+}
+
+impl RiskError {
+    /// 共享的拒绝状态码与用户提示；Web / API 层只负责把该结果映射为响应字段。
+    pub fn rejection(&self) -> RiskRejection {
+        match self {
+            RiskError::KillSwitchActive => RiskRejection {
+                status: 403,
+                message: "一键熔断已开启，禁止新开仓；请在风控设置中解除。",
+            },
+            RiskError::OrderNotionalTooLarge => RiskRejection {
+                status: 403,
+                message: "单笔名义价值超过风控上限。",
+            },
+            RiskError::PositionNotionalTooLarge => RiskRejection {
+                status: 403,
+                message: "累计持仓名义价值超过风控上限。",
+            },
+            RiskError::DailyLossExceeded => RiskRejection {
+                status: 403,
+                message: "当日已实现亏损达到上限，禁止新开仓。",
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RiskReason {
     KillSwitchActive,
@@ -64,6 +94,8 @@ pub enum RiskReason {
     PriceDeviationTooLarge,
     SlippageTooHigh,
     MarginExceedsEquity,
+    /// 账户 / 持仓快照因网络、鉴权或读取失败不可用；保守阻止下单，不得按零敞口放行。
+    SnapshotUnavailable,
 }
 
 /// 下单前风控请求。`reference_price` 用于市价单名义估算与价格偏离校验。
@@ -191,6 +223,15 @@ impl RiskManager {
             return Err(RiskError::DailyLossExceeded);
         }
         Ok(())
+    }
+
+    /// 账户 / 持仓快照可用性决策：网络、鉴权或读取失败导致状态未知时，保守拒绝下单。
+    pub fn snapshot_decision(available: bool) -> RiskDecision {
+        if available {
+            RiskDecision::allow()
+        } else {
+            RiskDecision::reject(RiskReason::SnapshotUnavailable)
+        }
     }
 
     fn evaluate(&self, request: &RiskRequest, account: &Account) -> RiskDecision {
@@ -360,6 +401,37 @@ mod tests {
     }
 
     #[test]
+    fn risk_error_rejection_uses_forbidden_status_and_message() {
+        let cases = [
+            RiskError::KillSwitchActive,
+            RiskError::OrderNotionalTooLarge,
+            RiskError::PositionNotionalTooLarge,
+            RiskError::DailyLossExceeded,
+        ];
+        for error in cases {
+            let rejection = error.rejection();
+            assert_eq!(rejection.status, 403);
+            assert!(!rejection.message.is_empty());
+        }
+    }
+
+    #[test]
+    fn account_snapshot_constructor_preserves_position_and_pnl() {
+        let account = Account::new(123.0, -45.0);
+        assert_eq!(account.position_notional, 123.0);
+        assert_eq!(account.realized_pnl_today, -45.0);
+        assert_eq!(account.cash, 0.0);
+        assert_eq!(account.equity, 0.0);
+    }
+
+    #[test]
+    fn risk_request_notional_falls_back_to_reference_price() {
+        let mut request = request(2.0, None);
+        request.reference_price = Some(50.0);
+        assert_eq!(request.notional(), Some(100.0));
+    }
+
+    #[test]
     fn unified_check_allows_normal_limit_order() {
         let rm = RiskManager::new(RiskLimits::default());
         let req = request(1.0, Some(1_000.0));
@@ -417,6 +489,45 @@ mod tests {
         let decision = rm.check(&req, &low_equity);
         assert!(!decision.approved);
         assert_eq!(decision.reason, Some(RiskReason::MarginExceedsEquity));
+    }
+
+    #[test]
+    fn unified_check_rejects_position_notional_overflow() {
+        let rm = RiskManager::new(RiskLimits::default());
+        let req = request(5.0, Some(1_000.0));
+        let decision = rm.check(&req, &account(48_000.0, 0.0));
+        assert!(!decision.approved);
+        assert_eq!(decision.reason, Some(RiskReason::PositionNotionalTooLarge));
+    }
+
+    #[test]
+    fn unified_check_rejects_daily_loss_breach() {
+        let rm = RiskManager::new(RiskLimits::default());
+        let req = request(1.0, Some(1_000.0));
+        let decision = rm.check(&req, &account(0.0, -1_001.0));
+        assert!(!decision.approved);
+        assert_eq!(decision.reason, Some(RiskReason::DailyLossExceeded));
+    }
+
+    #[test]
+    fn unified_check_rejects_order_below_min_notional() {
+        let rm = RiskManager::new(RiskLimits::default());
+        let mut req = request(0.01, Some(100.0));
+        req.min_notional = 10.0;
+        let decision = rm.check(&req, &account(0.0, 0.0));
+        assert!(!decision.approved);
+        assert_eq!(
+            decision.reason,
+            Some(RiskReason::InvalidInput(OrderInputError::NotionalBelowMin))
+        );
+    }
+
+    #[test]
+    fn unavailable_snapshot_is_conservatively_blocked() {
+        assert!(RiskManager::snapshot_decision(true).approved);
+        let blocked = RiskManager::snapshot_decision(false);
+        assert!(!blocked.approved);
+        assert_eq!(blocked.reason, Some(RiskReason::SnapshotUnavailable));
     }
 
     #[test]

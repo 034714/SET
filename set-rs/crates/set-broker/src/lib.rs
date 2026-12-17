@@ -28,7 +28,8 @@ pub use paper::{
     PaperBroker, Position, SlippageModel,
 };
 pub use risk::{
-    RiskDecision, RiskError, RiskGate, RiskLimits, RiskManager, RiskReason, RiskRequest,
+    RiskDecision, RiskError, RiskGate, RiskLimits, RiskManager, RiskReason, RiskRejection,
+    RiskRequest,
 };
 pub use rules::{
     enforce_levels, min_distance_ok, EnforcedLevels, LevelError, RuleAdjustment, RulePolicy,

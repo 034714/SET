@@ -124,3 +124,15 @@ pub struct Account {
     pub realized_pnl_today: f64,
     pub position_notional: f64,
 }
+
+impl Account {
+    /// 风控快照构造函数：本地纸面 / 交易所持仓口径都先汇总为持仓名义与当日已实现盈亏。
+    pub fn new(position_notional: f64, realized_pnl_today: f64) -> Self {
+        Self {
+            cash: 0.0,
+            equity: 0.0,
+            realized_pnl_today,
+            position_notional,
+        }
+    }
+}

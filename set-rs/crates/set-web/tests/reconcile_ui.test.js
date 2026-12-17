@@ -169,3 +169,30 @@ test('hasReconcileIssue：仅一致 / 待确认无问题；存在 diff 或 error
   assert.equal(UI.hasReconcileIssue({ error: 1 }), true);
   assert.equal(UI.hasReconcileIssue(null), false);
 });
+
+test('严重级别、错误兜底文案与状态标签覆盖默认分支', () => {
+  assert.equal(UI.severityLabel('info'), '信息');
+  assert.equal(UI.severityLabel('error'), '错误');
+  assert.equal(UI.severityLabel('unknown'), '信息');
+
+  const fallback = UI.errorMessage(entry({ bucket: 'error', severity: 'error', reason: null }));
+  assert.match(fallback, /网络或凭据/);
+  assert.equal(UI.statusText('idle'), '等待下次对账');
+  assert.equal(UI.statusText('unknown'), '尚未对账');
+});
+
+test('人工面板路由覆盖成交 / 幂等记录与未知类型', () => {
+  assert.equal(UI.manualTarget({ kind: 'fill' }), 'orders');
+  assert.equal(UI.manualTarget({ kind: 'idempotent' }), 'orders');
+  assert.equal(UI.manualTarget(null), 'none');
+});
+
+test('间隔描述覆盖分钟与小时；审计摘要补齐缺失字段默认值', () => {
+  assert.equal(UI.describeInterval(90), '每 2 分钟');
+  assert.equal(UI.describeInterval(7200), '每 2 小时');
+
+  const text = UI.auditText({ client_order_id: 'cid-empty' });
+  assert.match(text, /BTCUSDT|—/);
+  assert.match(text, /status/);
+  assert.match(text, /cid-empty/);
+});

@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{Request, StatusCode};
+use axum::middleware::Next;
 use axum::response::{Html, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -32,8 +33,8 @@ use set_exchange::{
 
 use set_broker::{
     Account, AmendError, CloseError, ExecutionCosts, FundingConfig, LiveConfirm, MarginConfig,
-    MarginMode, OrderKind, RiskError, RiskLimits, RiskManager, RulePolicy, Side, SlippageModel,
-    TradeJournal, TradeRecord, TradingMode,
+    MarginMode, OrderKind, RiskLimits, RiskManager, RulePolicy, Side, SlippageModel, TradeJournal,
+    TradeRecord, TradingMode,
 };
 use set_data::{BarSource, CsvBarSource};
 use set_decision::{
@@ -45,12 +46,14 @@ use set_engine::{BacktestRunner, EngineConfig};
 mod credentials;
 mod idem_store;
 mod live;
+mod logging;
 pub mod notify;
 pub mod reconcile;
 mod trigger_store;
 use credentials::{CredMask, CredentialStore, StoredCred};
 use idem_store::{decide, IdemDecision, IdemRecord, IdemStatus, IdemStore};
 use live::{LiveManager, LiveStartReq};
+use logging::AppLogger;
 use notify::{NotifyLevel, NotifySink};
 use reconcile::{
     build_report, order_action_key, reconcile as run_reconcile, save_report, LocalOrder,
@@ -85,6 +88,8 @@ pub struct AppState {
     pub idem: Arc<Mutex<IdemStore>>,
     /// 合约条件单本地记录与状态机（`conditional_orders.json`；不保存密钥）。
     pub triggers: Arc<Mutex<TriggerStore>>,
+    /// 本地滚动文件日志；只记录非敏感状态、拒绝原因和订单状态，不写入明文凭据。
+    pub logger: Arc<AppLogger>,
     /// 通知出口（桌面壳注入 Tauri 事件转发；CLI / 测试默认 no-op）。
     pub notifier: Option<Arc<dyn NotifySink>>,
     /// 通知开关（持久化在 settings.json；默认开启）。
@@ -309,6 +314,7 @@ impl AppState {
         }
 
         let credentials = Arc::new(Mutex::new(CredentialStore::new(&data_dir)));
+        let logger = Arc::new(AppLogger::new(&data_dir));
 
         // 合约幂等记录：启动加载磁盘快照并裁剪过期条目；磁盘为权威层，内存为热缓存。
         let idem_path = data_dir.join("futures_idem.json");
@@ -319,7 +325,7 @@ impl AppState {
         let triggers_path = data_dir.join("conditional_orders.json");
         let triggers = TriggerStore::load(triggers_path);
 
-        Self {
+        let state = Self {
             cards,
             journal: Arc::new(Mutex::new(journal)),
             mode: Arc::new(Mutex::new(mode)),
@@ -333,6 +339,7 @@ impl AppState {
             credentials,
             idem: Arc::new(Mutex::new(idem)),
             triggers: Arc::new(Mutex::new(triggers)),
+            logger,
             notifier,
             notify_enabled: Arc::new(Mutex::new(notify_enabled)),
             reconcile: Arc::new(Mutex::new(ReconcileRuntime {
@@ -347,7 +354,14 @@ impl AppState {
                 last_error: None,
                 applied_count: 0,
             })),
-        }
+        };
+        let credential_count = state.credentials.lock().unwrap().list_masked().len();
+        state.logger.config_loaded(
+            &format!("{mode:?}"),
+            state.risk.lock().unwrap().is_enabled(),
+            credential_count,
+        );
+        state
     }
 
     /// best-effort 通知：开关关闭或无 sink 时直接跳过；不影响交易 / 下单主流程。
@@ -577,7 +591,7 @@ struct KlinesQ {
 }
 
 /// 公共 K 线（无需密钥）。上游不可达时返回 502，前端可回退到明确标注的模拟数据。
-async fn market_klines(Query(q): Query<KlinesQ>) -> ApiResult {
+async fn market_klines(State(st): State<AppState>, Query(q): Query<KlinesQ>) -> ApiResult {
     let ex_s = q.exchange.as_deref().unwrap_or("binance");
     let sym_s = q.symbol.as_deref().unwrap_or("BTC/USDT");
     let interval = q.interval.as_deref().unwrap_or("15m");
@@ -588,12 +602,16 @@ async fn market_klines(Query(q): Query<KlinesQ>) -> ApiResult {
     let symbol = Symbol::parse(sym_s).map_err(|e| bad(e.to_string()))?;
     let source = MarketSource::from_id(exchange).map_err(|e| bad(e.to_string()))?;
 
-    let bars = source.klines(&symbol, interval, limit).await.map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": e.to_string(), "source": "live" })),
-        )
-    })?;
+    let bars = match source.klines(&symbol, interval, limit).await {
+        Ok(bars) => bars,
+        Err(e) => {
+            st.logger.error("market_klines", &e.to_string());
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": e.to_string(), "source": "live" })),
+            ));
+        }
+    };
 
     ok(json!({
         "exchange": exchange.as_str(),
@@ -1300,29 +1318,21 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
         journal.account_snapshot(now_secs())
     };
     if let Err(e) = st.risk.lock().unwrap().approve(order_notional, &account) {
-        let (code, msg) = match e {
-            RiskError::KillSwitchActive => (
-                StatusCode::FORBIDDEN,
-                "一键熔断已开启，禁止新开仓；请在风控设置中解除。",
-            ),
-            RiskError::OrderNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "单笔名义价值超过风控上限。")
-            }
-            RiskError::PositionNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "累计持仓名义价值超过风控上限。")
-            }
-            RiskError::DailyLossExceeded => (
-                StatusCode::FORBIDDEN,
-                "当日已实现亏损达到上限，禁止新开仓。",
-            ),
-        };
-        st.notify(NotifyLevel::Error, "风控拦截", msg);
+        let rejection = e.rejection();
+        st.logger.rejected(
+            "risk",
+            &[
+                ("symbol", req.symbol.trim().to_string()),
+                ("order_notional", order_notional.to_string()),
+            ],
+        );
+        st.notify(NotifyLevel::Error, "风控拦截", rejection.message);
         return Err((
-            code,
+            StatusCode::from_u16(rejection.status).unwrap_or(StatusCode::FORBIDDEN),
             Json(json!({
                 "ok": false,
                 "risk_blocked": true,
-                "error": msg,
+                "error": rejection.message,
                 "risk_error": format!("{e:?}"),
                 "order_notional": order_notional,
                 "position_notional": account.position_notional,
@@ -1353,6 +1363,8 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
     journal.open(record.clone());
     drop(journal);
     st.save_journal();
+    st.logger
+        .order_status(&next_id.to_string(), "recorded", req.symbol.trim());
 
     if let Some(cid) = cid {
         order_idem()
@@ -1525,8 +1537,17 @@ async fn account_credentials_save(
     }
     store.upsert(&ex, &final_key, &api_secret, &passphrase, allow_trading);
     if let Err(e) = store.save() {
+        st.logger.error("credentials_save", &e.to_string());
         return Err(bad(format!("凭据加密保存失败：{e}")));
     }
+    st.logger.log(
+        logging::LogLevel::Info,
+        "credentials_saved",
+        &[
+            ("exchange", ex.clone()),
+            ("allow_trading", allow_trading.to_string()),
+        ],
+    );
     let creds = store.list_masked();
     ok(json!({ "ok": true, "credentials": creds }))
 }
@@ -1552,6 +1573,8 @@ async fn account_balances(State(st): State<AppState>, Query(q): Query<BalancesQ>
         .unwrap_or_else(|| "binance".to_string())
         .to_ascii_lowercase();
     if !supported_exchange(&ex) {
+        st.logger
+            .rejected("unsupported_exchange", &[("exchange", ex.clone())]);
         return Err(bad("仅支持 binance / gate / huobi"));
     }
     let cred = {
@@ -1559,6 +1582,8 @@ async fn account_balances(State(st): State<AppState>, Query(q): Query<BalancesQ>
         store.get(&ex)
     };
     let Some(cred) = cred else {
+        st.logger
+            .rejected("credentials_missing", &[("exchange", ex.clone())]);
         return Err((
             StatusCode::CONFLICT,
             Json(json!({
@@ -1584,12 +1609,16 @@ async fn account_balances(State(st): State<AppState>, Query(q): Query<BalancesQ>
         _ => unreachable!(),
     };
     match result {
-        Ok(balances) => ok(json!({
-            "exchange": ex,
-            "read_only": true,
-            "balances": balances,
-        })),
+        Ok(balances) => {
+            st.logger.account_status(&ex, "ready");
+            ok(json!({
+                "exchange": ex,
+                "read_only": true,
+                "balances": balances,
+            }))
+        }
         Err(e) => {
+            st.logger.error("account_balances", &e.to_string());
             let code = match e {
                 ExchangeError::Auth(_) => StatusCode::UNAUTHORIZED,
                 ExchangeError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
@@ -2027,6 +2056,7 @@ async fn account_futures(State(st): State<AppState>, Query(q): Query<FuturesQ>) 
         .open_orders()
         .await
         .map_err(|e| map_futures_err(e, &ex))?;
+    st.logger.account_status(&ex, "ready");
     // 当日已实现盈亏：best-effort 只读查询；失败返回 null 并打降级标记，不阻断账户概览。
     let now_ms = now_secs() as u64 * 1000;
     let (realized_pnl_today, pnl_degraded) = match client.realized_pnl_today(now_ms).await {
@@ -2155,7 +2185,11 @@ async fn account_futures_cancel(
                     }
                     rec.status = transition(rec.status, CondEvent::CancelOk).unwrap_or(rec.status);
                     rec.updated_at = now_secs();
+                    let status = rec.status.as_str();
+                    let id = rec.id.clone();
+                    let symbol = rec.symbol.clone();
                     tstore.upsert(rec);
+                    st.logger.trigger_status(&id, status, &symbol, &ex);
                 }
             }
             st.save_triggers();
@@ -2563,36 +2597,16 @@ async fn account_futures_order(
             }
         };
 
-    let account = Account {
-        cash: 0.0,
-        equity: 0.0,
-        realized_pnl_today,
-        position_notional,
-    };
+    let account = Account::new(position_notional, realized_pnl_today);
     if let Err(e) = st.risk.lock().unwrap().approve(order_notional, &account) {
-        let (code, msg) = match e {
-            RiskError::KillSwitchActive => (
-                StatusCode::FORBIDDEN,
-                "一键熔断已开启，禁止新开仓；请在风控设置中解除。",
-            ),
-            RiskError::OrderNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "单笔名义价值超过风控上限。")
-            }
-            RiskError::PositionNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "累计持仓名义价值超过风控上限。")
-            }
-            RiskError::DailyLossExceeded => (
-                StatusCode::FORBIDDEN,
-                "当日已实现亏损达到上限，禁止新开仓。",
-            ),
-        };
-        st.notify(NotifyLevel::Error, "风控拦截", msg);
+        let rejection = e.rejection();
+        st.notify(NotifyLevel::Error, "风控拦截", rejection.message);
         return Err((
-            code,
+            StatusCode::from_u16(rejection.status).unwrap_or(StatusCode::FORBIDDEN),
             Json(json!({
                 "ok": false,
                 "risk_blocked": true,
-                "error": msg,
+                "error": rejection.message,
                 "risk_error": format!("{e:?}"),
                 "order_notional": order_notional,
                 "position_notional": position_notional,
@@ -2937,34 +2951,15 @@ async fn account_futures_amend(
             0.0
         }
     };
-    let account = Account {
-        cash: 0.0,
-        equity: 0.0,
-        realized_pnl_today,
-        position_notional,
-    };
+    let account = Account::new(position_notional, realized_pnl_today);
     if let Err(e) = st.risk.lock().unwrap().approve(plan.notional, &account) {
-        let (code, msg) = match e {
-            RiskError::KillSwitchActive => (
-                StatusCode::FORBIDDEN,
-                "一键熔断已开启，禁止开仓；请在风控设置中解除。",
-            ),
-            RiskError::OrderNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "单笔名义价值超过风控上限。")
-            }
-            RiskError::PositionNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "累计持仓名义价值超过风控上限。")
-            }
-            RiskError::DailyLossExceeded => {
-                (StatusCode::FORBIDDEN, "当日已实现亏损达到上限，禁止开仓。")
-            }
-        };
+        let rejection = e.rejection();
         return Err((
-            code,
+            StatusCode::from_u16(rejection.status).unwrap_or(StatusCode::FORBIDDEN),
             Json(json!({
                 "ok": false,
                 "risk_blocked": true,
-                "error": msg,
+                "error": rejection.message,
                 "risk_error": format!("{e:?}"),
                 "order_notional": plan.notional,
             })),
@@ -3409,36 +3404,16 @@ async fn account_futures_trigger(
             0.0
         }
     };
-    let account = Account {
-        cash: 0.0,
-        equity: 0.0,
-        realized_pnl_today,
-        position_notional,
-    };
+    let account = Account::new(position_notional, realized_pnl_today);
     if let Err(e) = st.risk.lock().unwrap().approve(input.notional, &account) {
-        let (code, msg) = match e {
-            RiskError::KillSwitchActive => (
-                StatusCode::FORBIDDEN,
-                "一键熔断已开启，禁止新开仓；请在风控设置中解除。",
-            ),
-            RiskError::OrderNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "单笔名义价值超过风控上限。")
-            }
-            RiskError::PositionNotionalTooLarge => {
-                (StatusCode::FORBIDDEN, "累计持仓名义价值超过风控上限。")
-            }
-            RiskError::DailyLossExceeded => (
-                StatusCode::FORBIDDEN,
-                "当日已实现亏损达到上限，禁止新开仓。",
-            ),
-        };
-        st.notify(NotifyLevel::Error, "风控拦截", msg);
+        let rejection = e.rejection();
+        st.notify(NotifyLevel::Error, "风控拦截", rejection.message);
         return Err((
-            code,
+            StatusCode::from_u16(rejection.status).unwrap_or(StatusCode::FORBIDDEN),
             Json(json!({
                 "ok": false,
                 "risk_blocked": true,
-                "error": msg,
+                "error": rejection.message,
                 "risk_error": format!("{e:?}"),
                 "order_notional": input.notional,
             })),
@@ -3568,9 +3543,11 @@ async fn account_futures_trigger(
     cond.updated_at = now;
     {
         let mut tstore = st.triggers.lock().unwrap();
-        tstore.upsert(cond);
+        tstore.upsert(cond.clone());
     }
     st.save_triggers();
+    st.logger
+        .trigger_status(&cond.id, cond.status.as_str(), &cond.symbol, &cond.exchange);
     st.notify(
         NotifyLevel::Info,
         "条件单已提交",
@@ -4156,12 +4133,21 @@ async fn reconcile_background(state: Arc<AppState>) {
             failures = 0;
         } else {
             failures += 1;
+            state
+                .logger
+                .degraded("reconcile", "对账上游暂不可达，继续退避重试");
             let backoff = interval
                 .saturating_mul(2u64.saturating_pow(failures.min(5)))
                 .min(RECON_BACKOFF_CAP_SECS);
             tokio::time::sleep(std::time::Duration::from_secs(backoff.max(30))).await;
         }
     }
+}
+
+async fn log_api_request(State(st): State<AppState>, req: Request<Body>, next: Next) -> Response {
+    st.logger
+        .api_request(req.method().as_str(), req.uri().path(), None);
+    next.run(req).await
 }
 
 pub fn router(state: AppState) -> Router {
@@ -4239,6 +4225,10 @@ pub fn router(state: AppState) -> Router {
             get(get_reconcile_settings).post(set_reconcile_settings),
         )
         .route("/api/account/reconcile/audit", get(list_reconcile_audit))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            log_api_request,
+        ))
         .with_state(state)
 }
 
@@ -4261,13 +4251,16 @@ pub fn default_data_dir() -> PathBuf {
 pub async fn serve(data_dir: PathBuf, addr: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(&data_dir)?;
     let state = Arc::new(AppState::load(data_dir));
+    state.logger.startup();
     let app = router(state.as_ref().clone());
-    tokio::spawn(reconcile_background(state));
+    tokio::spawn(reconcile_background(state.clone()));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!("SET 控制台已启动: http://{addr}");
-    axum::serve(listener, app)
+    let result = axum::serve(listener, app)
         .await
-        .map_err(std::io::Error::other)
+        .map_err(std::io::Error::other);
+    state.logger.shutdown();
+    result
 }
 
 /// 在随机本地端口启动控制台（供 Tauri 桌面壳使用），返回实际端口。
@@ -4280,6 +4273,7 @@ pub async fn start_ephemeral(
 ) -> std::io::Result<u16> {
     std::fs::create_dir_all(&data_dir)?;
     let state = Arc::new(AppState::load_with(data_dir, notifier));
+    state.logger.startup();
     let app = router(state.as_ref().clone());
     tokio::spawn(reconcile_background(state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -4535,10 +4529,12 @@ mod futures_order_req_tests {
 
     #[test]
     fn amend_validator_requires_confirm_and_positive_fields() {
-        let mut req = FuturesAmendReq::default();
-        req.symbol = "BTCUSDT".into();
-        req.order_id = "o-1".into();
-        req.new_price = Some(60100.0);
+        let mut req = FuturesAmendReq {
+            symbol: "BTCUSDT".into(),
+            order_id: "o-1".into(),
+            new_price: Some(60100.0),
+            ..Default::default()
+        };
         assert!(validate_futures_amend_req(&req).is_err());
         req.confirm = Some(true);
         assert!(validate_futures_amend_req(&req).is_ok());
@@ -4622,16 +4618,17 @@ mod futures_order_req_tests {
     }
 
     fn base_trigger() -> FuturesTriggerReq {
-        let mut req = FuturesTriggerReq::default();
-        req.exchange = Some("binance".into());
-        req.symbol = "BTCUSDT".into();
-        req.side = "SELL".into();
-        req.qty = Some(0.1);
-        req.trigger_price = 90.0;
-        req.kind = "stop_market".into();
-        req.reference_price = Some(100.0);
-        req.confirm = Some(true);
-        req
+        FuturesTriggerReq {
+            exchange: Some("binance".into()),
+            symbol: "BTCUSDT".into(),
+            side: "SELL".into(),
+            qty: Some(0.1),
+            trigger_price: 90.0,
+            kind: "stop_market".into(),
+            reference_price: Some(100.0),
+            confirm: Some(true),
+            ..Default::default()
+        }
     }
 
     #[test]
