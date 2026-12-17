@@ -83,6 +83,34 @@ impl AppLogger {
         self.log(LogLevel::Info, "startup", &[]);
     }
 
+    pub fn shutdown(&self) {
+        self.log(LogLevel::Info, "shutdown", &[]);
+    }
+
+    pub fn trigger_status(&self, trigger_id: &str, status: &str, symbol: &str, exchange: &str) {
+        self.log(
+            LogLevel::Info,
+            "trigger_status",
+            &[
+                ("trigger_id", trigger_id.to_string()),
+                ("status", status.to_string()),
+                ("symbol", symbol.to_string()),
+                ("exchange", exchange.to_string()),
+            ],
+        );
+    }
+
+    pub fn account_status(&self, exchange: &str, status: &str) {
+        self.log(
+            LogLevel::Info,
+            "account_status",
+            &[
+                ("exchange", exchange.to_string()),
+                ("status", status.to_string()),
+            ],
+        );
+    }
+
     pub fn config_loaded(&self, mode: &str, risk_enabled: bool, credential_count: usize) {
         self.log(
             LogLevel::Info,
@@ -198,6 +226,8 @@ fn sensitive_key(key: &str) -> bool {
         || k.contains("password")
         || k.contains("private_key")
         || k.contains("master_key")
+        || k.contains("signature")
+        || k.contains("signed")
 }
 
 fn redacted_value(key: &str, value: &str) -> String {
@@ -236,11 +266,13 @@ mod tests {
         let dir = temp_dir("events");
         let logger = AppLogger::new(&dir);
         logger.startup();
+        logger.shutdown();
         logger.error("market_klines", "上游行情不可达");
         logger.degraded("account", "未配置凭据，账户面板保持只读");
 
         let text = fs::read_to_string(dir.join("logs/set.log")).unwrap();
         assert!(text.contains("\"event\":\"startup\""));
+        assert!(text.contains("\"event\":\"shutdown\""));
         assert!(text.contains("\"event\":\"error\""));
         assert!(text.contains("\"event\":\"degraded\""));
         assert!(text.contains("上游行情不可达"));
@@ -260,6 +292,7 @@ mod tests {
                 ("api_secret", "secret-raw-abcdef".to_string()),
                 ("passphrase", "passphrase-raw-123".to_string()),
                 ("token", "token-raw-xyz".to_string()),
+                ("signature", "signature-raw-abcdef".to_string()),
                 ("exchange", "binance".to_string()),
             ],
         );
@@ -269,7 +302,8 @@ mod tests {
         assert!(!text.contains("secret-raw-abcdef"));
         assert!(!text.contains("passphrase-raw-123"));
         assert!(!text.contains("token-raw-xyz"));
-        assert!(text.matches("***").count() >= 4);
+        assert!(!text.contains("signature-raw-abcdef"));
+        assert!(text.matches("***").count() >= 5);
         assert!(text.contains("binance"));
         drop(logger);
         let _ = fs::remove_dir_all(&dir);
@@ -305,10 +339,16 @@ mod tests {
                 ("api_secret", "secret-state-raw".to_string()),
             ],
         );
+        state
+            .logger
+            .trigger_status("trigger-1", "pending", "BTCUSDT", "binance");
+        state.logger.account_status("binance", "ready");
 
         let text = fs::read_to_string(dir.join("logs/set.log")).unwrap();
         assert!(text.contains("test_context"));
         assert!(text.contains("risk_limit"));
+        assert!(text.contains("\"event\":\"account_status\""));
+        assert!(text.contains("\"event\":\"trigger_status\""));
         assert!(!text.contains("secret-state-raw"));
         drop(state);
         let _ = fs::remove_dir_all(&dir);

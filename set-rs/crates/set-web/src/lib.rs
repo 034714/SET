@@ -1609,11 +1609,14 @@ async fn account_balances(State(st): State<AppState>, Query(q): Query<BalancesQ>
         _ => unreachable!(),
     };
     match result {
-        Ok(balances) => ok(json!({
-            "exchange": ex,
-            "read_only": true,
-            "balances": balances,
-        })),
+        Ok(balances) => {
+            st.logger.account_status(&ex, "ready");
+            ok(json!({
+                "exchange": ex,
+                "read_only": true,
+                "balances": balances,
+            }))
+        }
         Err(e) => {
             st.logger.error("account_balances", &e.to_string());
             let code = match e {
@@ -2053,6 +2056,7 @@ async fn account_futures(State(st): State<AppState>, Query(q): Query<FuturesQ>) 
         .open_orders()
         .await
         .map_err(|e| map_futures_err(e, &ex))?;
+    st.logger.account_status(&ex, "ready");
     // 当日已实现盈亏：best-effort 只读查询；失败返回 null 并打降级标记，不阻断账户概览。
     let now_ms = now_secs() as u64 * 1000;
     let (realized_pnl_today, pnl_degraded) = match client.realized_pnl_today(now_ms).await {
@@ -2181,7 +2185,11 @@ async fn account_futures_cancel(
                     }
                     rec.status = transition(rec.status, CondEvent::CancelOk).unwrap_or(rec.status);
                     rec.updated_at = now_secs();
+                    let status = rec.status.as_str();
+                    let id = rec.id.clone();
+                    let symbol = rec.symbol.clone();
                     tstore.upsert(rec);
+                    st.logger.trigger_status(&id, status, &symbol, &ex);
                 }
             }
             st.save_triggers();
@@ -3535,9 +3543,11 @@ async fn account_futures_trigger(
     cond.updated_at = now;
     {
         let mut tstore = st.triggers.lock().unwrap();
-        tstore.upsert(cond);
+        tstore.upsert(cond.clone());
     }
     st.save_triggers();
+    st.logger
+        .trigger_status(&cond.id, cond.status.as_str(), &cond.symbol, &cond.exchange);
     st.notify(
         NotifyLevel::Info,
         "条件单已提交",
@@ -4243,12 +4253,14 @@ pub async fn serve(data_dir: PathBuf, addr: &str) -> std::io::Result<()> {
     let state = Arc::new(AppState::load(data_dir));
     state.logger.startup();
     let app = router(state.as_ref().clone());
-    tokio::spawn(reconcile_background(state));
+    tokio::spawn(reconcile_background(state.clone()));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!("SET 控制台已启动: http://{addr}");
-    axum::serve(listener, app)
+    let result = axum::serve(listener, app)
         .await
-        .map_err(std::io::Error::other)
+        .map_err(std::io::Error::other);
+    state.logger.shutdown();
+    result
 }
 
 /// 在随机本地端口启动控制台（供 Tauri 桌面壳使用），返回实际端口。
