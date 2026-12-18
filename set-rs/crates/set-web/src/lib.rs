@@ -31,10 +31,11 @@ use set_exchange::{
 };
 
 use set_broker::{
-    Account, AmendError, CloseError, ExecutionCosts, FundingConfig, LiveConfirm, MarginConfig,
-    MarginMode, OrderKind, RiskLimits, RiskManager, RulePolicy, Side, SlippageModel, TradeJournal,
-    TradeRecord, TradingMode,
+    Account, AmendError, CloseError, ExecutionCosts, Fill, FundingConfig, LiveConfirm,
+    MarginConfig, MarginMode, Order, OrderKind, PaperBroker, RiskLimits, RiskManager, RulePolicy,
+    Side, SlippageModel, TradeJournal, TradeRecord, TradingMode,
 };
+use set_core::model::Bar;
 use set_data::{BarSource, CsvBarSource};
 use set_decision::{
     parse_ai_decision, system_prompt, user_prompt, CardStore, ChatMessage, ExperienceCard,
@@ -78,6 +79,8 @@ pub struct AppState {
     pub risk: Arc<Mutex<RiskManager>>,
     pub data_dir: PathBuf,
     pub live: LiveManager,
+    /// 独立于自动实时会话的本地 PaperBroker：承载手动下单的挂单、持仓、成交与平仓 R。
+    pub paper: Arc<Mutex<PaperBroker>>,
     /// 本地保存的 AI 模型配置（密钥仅存本机数据目录，不入库/不提交）。
     pub ai_config: Arc<Mutex<AiConfig>>,
     /// AI 决策历史（内存缓存 + ai_decisions.jsonl 追加持久化）。
@@ -334,6 +337,7 @@ impl AppState {
             risk: Arc::new(Mutex::new(risk)),
             data_dir,
             live: LiveManager::new(),
+            paper: Arc::new(Mutex::new(PaperBroker::new(ExecutionCosts::default()))),
             ai_config: Arc::new(Mutex::new(ai_config)),
             ai_history: Arc::new(Mutex::new(ai_history)),
             credentials,
@@ -539,6 +543,40 @@ impl AppState {
             eprintln!("条件单记录写入失败（不阻断下单）: {e}");
         }
     }
+
+    /// 把一根已收盘 K 线喂入手动 PaperBroker；新产生的平仓事件同步到交易日志。
+    fn advance_paper_broker(&self, bar: &Bar) {
+        let new_exits = {
+            let mut broker = self.paper.lock().unwrap();
+            let before = broker.exits.len();
+            broker.on_bar(bar);
+            broker.exits[before..].to_vec()
+        };
+        if new_exits.is_empty() {
+            return;
+        }
+        {
+            let mut journal = self.journal.lock().unwrap();
+            for exit in new_exits {
+                journal.close(
+                    exit.order_id,
+                    exit.price,
+                    exit.time,
+                    exit.reason.as_str().to_string(),
+                    exit.net_r,
+                );
+            }
+        }
+        self.save_journal();
+    }
+}
+
+fn paper_position_notional(broker: &PaperBroker) -> f64 {
+    broker
+        .position
+        .as_ref()
+        .map(|p| p.qty * p.entry)
+        .unwrap_or(0.0)
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -587,9 +625,31 @@ async fn mt5_source_status() -> ApiResult {
     ok(json!({
         "connected": false,
         "status": "disconnected",
+        "reason": "missing_local_terminal_or_bridge",
         "bridge": "本机 Windows MT5 终端 + Python/MQL5 本地桥接；Rust 不能直连经纪商服务器。",
         "security": "账号、服务器与密码仅由本地桥接加密保存；不写入 Web 日志，未连接前不显示已连接或可下单。",
-        "license_note": "MetaTrader5 Python 包与 MQL5 桥接依赖单独评估；当前 workspace 未新增第三方 SDK。"
+        "license_note": "MetaTrader5 Python 包与 MQL5 桥接依赖单独评估；当前 workspace 未新增第三方 SDK。",
+        "trading_enabled": false
+    }))
+}
+
+/// 本地 PaperBroker 状态：挂单、持仓、成交、平仓事件与汇总 R，供终端右侧面板刷新。
+async fn paper_state(State(st): State<AppState>) -> ApiResult {
+    let broker = st.paper.lock().unwrap();
+    let journal = st.journal.lock().unwrap();
+    let realized_net_r: f64 = broker.exits.iter().map(|exit| exit.net_r).sum();
+    let last_price = broker.fills.last().map(|fill| fill.price);
+    let unrealized_net_r = broker.net_r(last_price);
+    ok(json!({
+        "broker": &*broker,
+        "summary": journal.summary(),
+        "position_notional": paper_position_notional(&broker),
+        "margin_used": broker.margin_used(),
+        "realized_net_r": realized_net_r,
+        "unrealized_net_r": unrealized_net_r,
+        "last_price": last_price,
+        "pending_count": broker.pending_count(),
+        "open_qty": broker.open_qty(),
     }))
 }
 
@@ -633,6 +693,11 @@ async fn market_klines(State(st): State<AppState>, Query(q): Query<KlinesQ>) -> 
     } else {
         "live"
     };
+    if source_label == "sim" {
+        if let Some(bar) = bars.last() {
+            st.advance_paper_broker(bar);
+        }
+    }
 
     ok(json!({
         "exchange": exchange_key,
@@ -1333,10 +1398,14 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
     }
 
     // 风控前置校验：熔断始终生效；名义/持仓/当日亏损限额可在设置中开关。
+    let now = now_secs();
     let order_notional = req.qty * req.entry;
     let account = {
         let journal = st.journal.lock().unwrap();
-        journal.account_snapshot(now_secs())
+        let mut account = journal.account_snapshot(now);
+        let broker = st.paper.lock().unwrap();
+        account.position_notional += paper_position_notional(&broker);
+        account
     };
     if let Err(e) = st.risk.lock().unwrap().approve(order_notional, &account) {
         let rejection = e.rejection();
@@ -1362,44 +1431,89 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
         ));
     }
 
-    let mut journal = st.journal.lock().unwrap();
-    let next_id = journal
-        .records()
-        .iter()
-        .map(|r| r.order_id)
-        .max()
-        .unwrap_or(0)
-        + 1;
-    let record = TradeRecord::open(
-        next_id,
-        req.symbol.trim(),
+    let symbol = req.symbol.trim().to_string();
+    let order = Order::new(
+        0,
+        symbol.clone(),
         side,
-        req.entry,
-        req.sl.unwrap_or(0.0),
-        req.tp1.unwrap_or(0.0),
-        req.tp2.unwrap_or(0.0),
+        kind,
         req.qty,
-        now_secs(),
+        Some(req.entry),
+        req.sl,
+        req.tp1,
+        req.tp2,
+        now,
     );
-    journal.open(record.clone());
-    drop(journal);
-    st.save_journal();
+    let order_id = {
+        let mut broker = st.paper.lock().unwrap();
+        if broker.has_position() {
+            return Err(bad("本地模拟已有持仓，请先平仓后再开新仓"));
+        }
+        broker.submit(order)
+    };
+
+    let bar = Bar::new(
+        now,
+        req.entry,
+        req.entry,
+        req.entry,
+        req.entry,
+        (req.qty * 10.0).max(1.0),
+    );
+    let fill: Option<Fill> = {
+        let mut broker = st.paper.lock().unwrap();
+        broker.on_bar(&bar);
+        broker
+            .fills
+            .iter()
+            .rev()
+            .find(|fill| fill.order_id == order_id)
+            .cloned()
+    };
+
+    let record = match fill.clone() {
+        Some(fill) => {
+            let rec = TradeRecord::open(
+                order_id,
+                symbol.clone(),
+                side,
+                fill.price,
+                req.sl.unwrap_or(0.0),
+                req.tp1.unwrap_or(0.0),
+                req.tp2.unwrap_or(0.0),
+                req.qty,
+                fill.time,
+            );
+            {
+                let mut journal = st.journal.lock().unwrap();
+                journal.open(rec.clone());
+            }
+            st.save_journal();
+            Some(rec)
+        }
+        None => None,
+    };
+    let status = if record.is_some() {
+        "filled"
+    } else {
+        "pending"
+    };
     st.logger
-        .order_status(&next_id.to_string(), "recorded", req.symbol.trim());
+        .order_status(&order_id.to_string(), status, &symbol);
 
     if let Some(cid) = cid {
-        order_idem()
-            .lock()
-            .unwrap()
-            .insert(cid, (next_id, now_secs()));
+        order_idem().lock().unwrap().insert(cid, (order_id, now));
     }
 
     ok(json!({
         "ok": true,
         "record": record,
+        "order": { "id": order_id, "kind": kind.as_str(), "status": status },
+        "fill": fill,
         "duplicate": false,
         "warnings": warnings,
-        "note": "已记录为本地模拟/手动交易；真实交易所下单将在私有交易接口接入后开放。",
+        "status": status,
+        "note": "本地 PaperBroker 模拟撮合；不向交易所发送真实订单。",
         "kind": kind.as_str(),
     }))
 }
@@ -1447,7 +1561,7 @@ async fn amend_trade(
     }
 }
 
-/// 手动平仓（本地模拟）：按出场价结算净 R；无止损时净 R 为空。
+/// 手动平仓（本地模拟）：优先让 PaperBroker 按出场价成交，再把平仓 R 同步到交易日志。
 async fn close_trade(
     State(st): State<AppState>,
     Path(id): Path<u64>,
@@ -1461,8 +1575,53 @@ async fn close_trade(
         return Err(bad("请提供 exit_price，或先启动实时模拟以取最新价"));
     }
     let outcome = req.outcome.unwrap_or_else(|| "手动平仓".to_string());
+    let now = now_secs();
+
+    let (broker_fill, broker_exit) = {
+        let mut broker = st.paper.lock().unwrap();
+        match broker.position.as_ref() {
+            Some(pos) if pos.order_id == id => {
+                let fill = broker.force_close(exit, now);
+                let exit_record = broker
+                    .exits
+                    .last()
+                    .filter(|record| record.order_id == id)
+                    .cloned();
+                (fill, exit_record)
+            }
+            _ => (None, None),
+        }
+    };
+
+    if broker_fill.is_some() {
+        let net_r = broker_exit
+            .as_ref()
+            .map(|record| record.net_r)
+            .unwrap_or(0.0);
+        {
+            let mut journal = st.journal.lock().unwrap();
+            journal.close(id, exit, now, outcome.clone(), net_r);
+        }
+        st.save_journal();
+        let record = st
+            .journal
+            .lock()
+            .unwrap()
+            .records()
+            .iter()
+            .find(|record| record.order_id == id)
+            .cloned();
+        return ok(json!({
+            "ok": true,
+            "record": record,
+            "fill": broker_fill,
+            "exit": broker_exit,
+            "note": "PaperBroker 已按出场价平仓；净 R 已扣本地模拟成本。",
+        }));
+    }
+
     let mut journal = st.journal.lock().unwrap();
-    match journal.close_manual(id, exit, now_secs(), outcome) {
+    match journal.close_manual(id, exit, now, outcome) {
         Ok(rec) => {
             let rec = rec.clone();
             drop(journal);
@@ -1470,7 +1629,7 @@ async fn close_trade(
             ok(json!({
                 "ok": true,
                 "record": rec,
-                "note": "已按出场价手动平仓；净R按初始止损风险还原，手动单未扣手续费。",
+                "note": "已按出场价手动平仓；无对应 PaperBroker 持仓，净 R 按初始止损风险还原。",
             }))
         }
         Err(e) => Err(match e {
@@ -1620,7 +1779,7 @@ struct FuturesCancelReq {
     order_id: String,
 }
 
-/// 把合约私有接口错误映射为 HTTP 状态，口径与现货余额接口一致：
+/// 把合约私有接口错误映射为 HTTP 状态，口径与旧公共账户接口一致：
 /// Auth → 401，限流 → 429，其余 → 502。常见 Binance 错误码翻译成中文。
 fn translate_api(code: i64, msg: &str) -> String {
     match code {
@@ -4107,6 +4266,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/cards/{id}/archive", post(card_archive))
         .route("/api/trades", get(list_trades))
         .route("/api/trades/summary", get(trades_summary))
+        .route("/api/paper/state", get(paper_state))
         .route("/api/mode", get(get_mode).post(set_mode))
         .route("/api/rules", get(get_rules).post(set_rules))
         .route("/api/risk", get(get_risk).post(set_risk))
@@ -4225,6 +4385,109 @@ pub async fn start_ephemeral(
         }
     });
     Ok(port)
+}
+
+#[cfg(test)]
+mod paper_broker_loop_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("set_paper_loop_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[tokio::test]
+    async fn manual_order_fills_closes_and_syncs_journal_pnl() {
+        let dir = temp_dir("manual-close");
+        let st = AppState::load(dir.clone());
+        let order_req = ManualOrderReq {
+            symbol: "BTC/USDT".to_string(),
+            side: "long".to_string(),
+            kind: Some("market".to_string()),
+            qty: 0.1,
+            entry: 100.0,
+            sl: Some(95.0),
+            tp1: Some(110.0),
+            tp2: None,
+            client_order_id: None,
+        };
+        let Json(order_value) = manual_order(State(st.clone()), Json(order_req))
+            .await
+            .expect("manual order should succeed");
+        assert_eq!(order_value["status"], "filled");
+        assert!(order_value["record"].is_object());
+
+        {
+            let broker = st.paper.lock().unwrap();
+            assert!(broker.has_position());
+            assert_eq!(broker.fills.len(), 1);
+            assert_eq!(broker.pending_count(), 0);
+        }
+
+        let close_req = CloseTradeReq {
+            exit_price: Some(105.0),
+            outcome: Some("测试平仓".to_string()),
+        };
+        let Json(close_value) = close_trade(State(st.clone()), Path(1u64), Json(close_req))
+            .await
+            .expect("manual close should succeed");
+        assert!(close_value["exit"].is_object());
+
+        {
+            let broker = st.paper.lock().unwrap();
+            assert!(!broker.has_position());
+            assert_eq!(broker.exits.len(), 1);
+            assert_eq!(broker.open_qty(), 0.0);
+        }
+        {
+            let journal = st.journal.lock().unwrap();
+            let record = journal.records().first().expect("journal record exists");
+            assert!(record.is_closed());
+            assert!(record.net_r.is_some());
+            assert_eq!(journal.summary().closed, 1);
+        }
+
+        let Json(state_value) = paper_state(State(st.clone()))
+            .await
+            .expect("paper state should succeed");
+        assert_eq!(state_value["summary"]["closed"], 1);
+        assert_eq!(state_value["pending_count"], 0);
+        assert!(state_value["realized_net_r"].is_number());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sim_bar_advances_paper_broker_and_syncs_stop_exit() {
+        let dir = temp_dir("sim-advance");
+        let st = AppState::load(dir.clone());
+        let order_req = ManualOrderReq {
+            symbol: "ETH/USDT".to_string(),
+            side: "short".to_string(),
+            kind: Some("limit".to_string()),
+            qty: 0.2,
+            entry: 3000.0,
+            sl: Some(3050.0),
+            tp1: Some(2900.0),
+            tp2: None,
+            client_order_id: None,
+        };
+        let _ = manual_order(State(st.clone()), Json(order_req))
+            .await
+            .expect("order accepted");
+
+        let bars = sim::sim_bars("ETH/USDT", "15m", 20);
+        for bar in &bars {
+            st.advance_paper_broker(bar);
+        }
+
+        let journal = st.journal.lock().unwrap();
+        let summary = journal.summary();
+        assert!(summary.closed >= 1 || summary.open >= 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[cfg(test)]

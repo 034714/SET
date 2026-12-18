@@ -10,6 +10,7 @@
 <script src="/static/chart_lines_ui.js"></script>
 <script src="/static/chart_drag_ui.js"></script>
 <script src="/static/submit_state_ui.js"></script>
+<script src="/static/paper_state_ui.js"></script>
 <script src="/static/reconcile_ui.js"></script>
 <style>
 :root{
@@ -352,6 +353,8 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
         <div style="margin:14px 0 6px;font-size:13px;font-weight:600">已配置交易所</div>
         <div id="credList"></div>
 
+        <div id="paperAccount" style="margin:10px 0"></div>
+
         <!-- 合约：账户权益 / 持仓 / 当前挂单（只读；撤单需交易开关 + 二次确认） -->
         <div id="futPanel">
           <div style="margin:6px 0;display:flex;align-items:center;justify-content:space-between;gap:8px">
@@ -531,7 +534,7 @@ const S={
   bars:[], source:'loading', error:null, lastPrice:null,
   ind:{ma:true,ema:false,boll:false,osc:'macd'},
   drawings:[], selectedDraw:null, drawTool:null, draft:null,
-  side:'long', lines:[], live:null, trades:[],
+  side:'long', lines:[], live:null, trades:[], paper:null,
   feeRate:0.001, minNotional:10, oneClick:false,
   riskMaxNotional:null,
   submitting:false, pendingCid:null,
@@ -847,7 +850,7 @@ function commitDragAmend(l){
       const d=await api(`/api/trades/${S.activeOrderId}/amend`,{method:'POST',body:JSON.stringify({[field]:price})});
       log(`订单 #${S.activeOrderId} ${l.label}已更新为 ${fmtPrice(price)}`,'ok');
       if(d.record) syncFormFromRecord(d.record);
-      await loadTrades(); loadRisk();
+      await loadTrades(); await loadPaper(); loadRisk();
     }catch(e){
       log('改单失败：'+e.message,'err');
       $('orderMsg').innerHTML=`<span style="color:var(--red)">${e.message}</span>`;
@@ -912,7 +915,7 @@ function closeOrder(id){
           const r=d.record||{};
           log(`订单 #${id} 已平仓 @${fmtPrice(r.exit_price)}，净R ${r.net_r==null?'—':fmtR(r.net_r)}`,'ok');
           if(S.activeOrderId===id){ S.activeOrderId=null; updateActiveBar(); }
-          await loadTrades(); loadRisk(); loadLive();
+          await loadTrades(); await loadPaper(); loadRisk(); loadLive();
         }catch(e){
           log('平仓失败：'+e.message,'err');
           $('orderMsg').innerHTML=`<span style="color:var(--red)">${e.message}</span>`;
@@ -1020,7 +1023,7 @@ async function submitOrder(){
       (d.warnings||[]).forEach(w=>log('规则提示：'+w,'warn'));
       $('orderMsg').innerHTML='<span style="color:var(--green)">已记录到本地交易日志</span>';
       if(d.record&&d.record.order_id!=null){ S.activeOrderId=d.record.order_id; updateActiveBar(); }
-      loadTrades();
+      await loadTrades(); await loadPaper();
     }
   }catch(e){ log('下单失败：'+e.message,'err'); $('orderMsg').innerHTML=`<span style="color:var(--red)">${e.message}</span>`; }
   finally{ S.submitting=false; if(okBtn) okBtn.disabled=false; if(subBtn) subBtn.disabled=false; loadRisk(); }
@@ -1122,7 +1125,7 @@ function renderFutures(d){
     ['挂单初始保证金', acc.total_open_order_initial_margin],
     ['最大可转出', acc.max_withdraw_amount],
   ];
-  const pnlRow = `<div class="kv" style="align-items:center" title="${d.realized_pnl_degraded ? '当日已实现盈亏读取失败，日亏限额口径降级为 0' : '交易所合约当日已实现盈亏（UTC 日界，不含现货本地 journal）'}"><span class="k">今日已实现盈亏（合约）</span><span class="v">${pnlSpan(d.realized_pnl_today)}</span></div>`;
+  const pnlRow = `<div class="kv" style="align-items:center" title="${d.realized_pnl_degraded ? '当日已实现盈亏读取失败，日亏限额口径降级为 0' : '交易所合约当日已实现盈亏（UTC 日界，不含本地 Paper journal）'}"><span class="k">今日已实现盈亏（合约）</span><span class="v">${pnlSpan(d.realized_pnl_today)}</span></div>`;
   $('futAccount').innerHTML = accRows.map(([k,v])=>
     `<div class="kv" style="align-items:center"><span class="k">${k}</span><span class="v">${pnlSpan(v)}</span></div>`
   ).join('') + pnlRow;
@@ -2102,7 +2105,21 @@ function riskReasonText(code){
 }
 function renderPositions(){
   renderLiveRisk();
-  const box=$('posList'); const st=S.live||{};
+  const box=$('posList');
+  const paper=S.paper;
+  const pos=paper&&paper.position;
+  if(pos){
+    box.innerHTML=`<div class="sim-banner">本地 PaperBroker 持仓（离线撮合）</div>
+      <div class="kv"><span class="k">交易对</span><span class="v">${esc(pos.symbol||S.symbol)}</span></div>
+      <div class="kv"><span class="k">方向</span><span class="v"><span class="tag ${pos.side==='long'?'long':'short'}">${pos.side==='long'?'多':'空'}</span></span></div>
+      <div class="kv"><span class="k">入场</span><span class="v">${fmtPrice(pos.entry)}</span></div>
+      <div class="kv"><span class="k">最新价</span><span class="v">${fmtPrice(paper.lastPrice)}</span></div>
+      <div class="kv"><span class="k">止损 / TP1 / TP2</span><span class="v">${fmtPrice(pos.sl)} / ${fmtPrice(pos.tp1)} / ${fmtPrice(pos.tp2)}</span></div>
+      <div class="kv"><span class="k">数量</span><span class="v">${fmtNum(pos.qty,4)}</span></div>
+      <div class="kv"><span class="k">未实现 R</span><span class="v">${paper.unrealizedNetR==null?'—':fmtR(paper.unrealizedNetR)}</span></div>`;
+    return;
+  }
+  const st=S.live||{};
   if(st.position_open){
     const rec=(st.recent_records||[]).slice().reverse().find(t=>!t.closed_time)||{};
     box.innerHTML=`<div class="sim-banner">实时模拟持仓（本地撮合）</div>
@@ -2113,7 +2130,7 @@ function renderPositions(){
       <div class="kv"><span class="k">止损 / TP1 / TP2</span><span class="v">${fmtPrice(rec.sl)} / ${fmtPrice(rec.tp1)} / ${fmtPrice(rec.tp2)}</span></div>
       <div class="kv"><span class="k">数量</span><span class="v">${fmtNum(rec.qty,4)}</span></div>`;
   }else{
-    box.innerHTML='<div class="empty">当前无持仓。<br>启动实时模拟或在「下单」页记录模拟单后，这里会显示持仓与成本/止盈止损线。</div>';
+    box.innerHTML='<div class="empty">当前无持仓。<br>离线 Sim K 线驱动本地 PaperBroker；成交、持仓、平仓与盈亏会在这里刷新。</div>';
   }
 }
 async function loadTrades(){
@@ -2144,6 +2161,82 @@ async function loadTrades(){
       <td class="${t.net_r>0?'pos':(t.net_r<0?'neg':'')}">${t.net_r!=null?fmtR(t.net_r):'—'}</td></tr>`).join('')
       ||'<tr><td colspan="7" class="empty">暂无成交</td></tr>';
   }catch(e){}
+}
+function paperStatusText(status){
+  return ({pending:'挂单',partially_filled:'部分成交',filled:'已成交',canceled:'已撤单',rejected:'已拒绝'})[status]||String(status||'—');
+}
+async function loadPaper(){
+  try{
+    const d=await api('/api/paper/state');
+    S.paper=window.PaperStateUI.normalizeState(d);
+    renderPaperOrders(); renderPaperFills(); renderPaperAccount(); renderPositions();
+  }catch(e){
+    S.paper=null;
+    renderPositions();
+    const reason=window.PaperStateUI.failureReason(e);
+    $('openOrders').innerHTML=`<div class="empty">${esc(reason)}</div>`;
+    $('fillsBody').innerHTML=`<tr><td colspan="7" class="empty">${esc(reason)}</td></tr>`;
+    $('paperAccount').innerHTML=`<div class="empty">${esc(reason)}</div>`;
+    log(reason,'error');
+  }
+}
+function renderPaperOrders(){
+  const state=S.paper; if(!state) return;
+  const open=S.trades.filter(t=>!t.closed_time);
+  const journalRows=open.slice().reverse().map(t=>`<tr style="cursor:pointer" onclick="selectOrder(${t.order_id})">
+    <td>${t.order_id}</td>
+    <td class="${t.side==='long'?'pos':'neg'}">${t.side==='long'?'多':'空'}</td>
+    <td>${fmtPrice(t.entry)}</td>
+    <td>${fmtPrice(t.sl)} / ${fmtPrice(t.tp1)}</td>
+    <td>${fmtNum(t.qty,4)}</td>
+    <td onclick="event.stopPropagation()" style="white-space:nowrap">
+      <button class="small" onclick="selectOrder(${t.order_id})">改单</button>
+      <button class="small" style="color:#ff8a8a;border-color:#5a2b2b" onclick="closeOrder(${t.order_id})">平仓</button>
+    </td></tr>`).join('');
+  const pendingRows=state.pending.map(o=>`<tr>
+    <td>${o.id}</td>
+    <td class="${o.side==='long'?'pos':'neg'}">${o.side==='long'?'多':'空'}</td>
+    <td>${fmtPrice(o.entry)}</td>
+    <td>${fmtPrice(o.sl)} / ${fmtPrice(o.tp1)}</td>
+    <td>${fmtNum(o.qty,4)}</td>
+    <td><span class="tag">${paperStatusText(o.status)}</span></td></tr>`).join('');
+  $('openOrders').innerHTML=(journalRows||pendingRows)
+    ?`<table><thead><tr><th>#</th><th>方向</th><th>入场</th><th>SL/TP1</th><th>数量</th><th>操作/状态</th></tr></thead><tbody>${journalRows}${pendingRows}</tbody></table>`
+    :'<div class="empty">无未平仓本地订单，也无待成交挂单。</div>';
+}
+function renderPaperFills(){
+  const state=S.paper; if(!state) return;
+  if(!state.fills.length) return;
+  const exits=Object.fromEntries(state.exits.map(x=>[x.order_id,x]));
+  const rows=state.fills.map(f=>{
+    const ex=exits[f.order_id]||{};
+    const netR=ex.net_r==null?null:ex.net_r;
+    return `<tr>
+      <td>${f.order_id}</td><td>${esc(f.symbol)}</td>
+      <td class="${f.side==='long'?'pos':'neg'}">${f.side==='long'?'多':'空'}</td>
+      <td>${fmtPrice(f.price)}</td><td>${fmtNum(f.qty,4)}</td>
+      <td>${ex.order_id!=null?'<span class="tag">已平</span>':'<span class="tag long">持仓</span>'}</td>
+      <td class="${netR>0?'pos':(netR<0?'neg':'')}">${netR!=null?fmtR(netR):'—'}</td></tr>`;
+  }).join('');
+  $('fillsBody').innerHTML=rows||'<tr><td colspan="7" class="empty">暂无成交</td></tr>';
+}
+function renderPaperAccount(){
+  const state=S.paper; if(!state) return;
+  const s=state.summary||{};
+  const rows=[
+    ['持仓名义价值', fmtNum(state.positionNotional,2)],
+    ['占用保证金', fmtNum(state.marginUsed,2)],
+    ['已实现净 R', state.realizedNetR?fmtR(state.realizedNetR):'—'],
+    ['未实现 R', state.unrealizedNetR==null?'—':fmtR(state.unrealizedNetR)],
+    ['挂单数', fmtNum(state.pendingCount,0)],
+    ['持仓数量', fmtNum(state.openQty,4)],
+    ['最新价', fmtPrice(state.lastPrice)],
+    ['开仓 / 平仓记录', `${fmtNum(Number(s.open||0),0)} / ${fmtNum(Number(s.closed||0),0)}`],
+  ];
+  $('paperAccount').innerHTML=`<div class="sim-banner">离线 PaperBroker 权益与盈亏（本地撮合，不连接交易所）</div>
+    <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px;margin:8px 0">
+      ${rows.map(([k,v])=>`<div class="kv"><span class="k">${k}</span><span class="v">${v}</span></div>`).join('')}
+    </div>`;
 }
 function fmtR(v){return (v>0?'+':'')+Number(v).toFixed(2)+'R';}
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
@@ -2248,9 +2341,9 @@ $('aiClear').addEventListener('click',async()=>{
 function init(){
   initChart(); renderWatch(); loadDrawings(); renderModeBanner();
   document.querySelectorAll('[data-ind]').forEach(b=>b.classList.toggle('active',S.ind[b.dataset.ind]));
-  loadBars(); loadLive(); loadTrades(); ping(); loadAiConfig(); loadAiHistory(); loadRisk(); loadCredentials(); loadMt5Status();
+  loadBars(); loadLive(); loadTrades().then(loadPaper); ping(); loadAiConfig(); loadAiHistory(); loadRisk(); loadCredentials(); loadMt5Status();
   loadNotifyPref(); setupTauriBridge();
-  setInterval(ping,30000); setInterval(loadLive,5000); setInterval(loadTrades,8000);
+  setInterval(ping,30000); setInterval(loadLive,5000); setInterval(loadTrades,8000); setInterval(()=>loadTrades().then(loadPaper),8000);
   $('refreshBtn').onclick=()=>{loadBars();log('手动刷新行情');};
   $('notifyBtn').onclick=requestNotifyPermission;
   $('notifyToggle').onchange=e=>saveNotifyPref(e.target.checked);

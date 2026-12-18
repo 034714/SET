@@ -356,8 +356,8 @@
         <table>
           <thead><tr><th>交易所</th><th>公共行情</th><th>私有签名</th><th>合约权益/下单/撤单</th><th>说明</th></tr></thead>
           <tbody>
-            <tr><td>Binance 币安</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA256</td><td>合约库层已实现</td><td>USD-M 永续合约；公共现货行情不进入合约下单链路</td></tr>
-            <tr><td>Gate.io</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA512</td><td>合约库层已实现</td><td>合约私有接口；公共现货行情仅保留历史适配</td></tr>
+            <tr><td>Binance 币安</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA256</td><td>合约库层已实现</td><td>USD-M 永续合约；旧公共行情适配不进入合约下单链路</td></tr>
+            <tr><td>Gate.io</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA512</td><td>合约库层已实现</td><td>合约私有接口；旧公共行情适配仅保留历史兼容</td></tr>
             <tr><td>OKX</td><td class="pos">✓</td><td class="pos">✓ HMAC</td><td>合约库层已实现</td><td>合约私有接口；条件单/改单按现有降级口径处理</td></tr>
             <tr><td>Bybit</td><td class="pos">✓</td><td class="neg">✗ 待补</td><td>—</td><td>公共行情可用；合约私有接口待补</td></tr>
             <tr><td>MT5</td><td class="neg">需本地终端</td><td class="neg">无公开 REST</td><td>经本地桥接</td><td>需 MT5 终端 + Python MetaTrader5 桥，见 <a href="https://github.com/034714/SET/blob/feat/rust-full-rewrite/set-rs/docs/MT5_BRIDGE.md" target="_blank" rel="noopener">MT5_BRIDGE.md</a></td></tr>

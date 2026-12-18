@@ -13,6 +13,12 @@ MetaTrader 5 **没有公开的 REST/HMAC 行情与下单接口**。它是 MetaQu
 因此 SET 不提供"填 API Key 直连 MT5"的假实现，而是通过一个**本地桥接进程**接入，
 复用现有 `MarketData` / `PrivateTrading` trait 与风控、二次确认、快照持久化。
 
+## 当前 Web 占位状态
+
+`/api/sources/mt5/status` 在本机终端与桥接进程未接通前固定返回：`connected=false`、
+`trading_enabled=false`、`reason=missing_local_terminal_or_bridge`。前端只能显示未连接与缺少终端/桥接，
+不得展示"已连接"或"可下单"。
+
 ## 推荐架构
 
 ```
@@ -25,7 +31,7 @@ MT5 Bridge（Windows 上的 Python 进程，或 MQL5 EA + 本地 HTTP）
 MT5 终端（已登录、允许算法交易）→ 券商服务器
 ```
 
-桥接进程与 SET 同机运行，**不暴露到公网**；SET 侧新增 `Mt5Spot` / `Mt5Private`，
+桥接进程与 SET 同机运行，**不暴露到公网**；SET 侧新增 `Mt5Market` / `Mt5Private`，
 把桥接的 JSON 归一化为 `Bar`、`Balance`、`OrderReceipt`，即可接入实时模拟/回测与（显式开启的）手动下单。
 
 ## 建议的本地 HTTP 契约
@@ -105,7 +111,7 @@ if __name__ == "__main__":
 
 ## SET 侧待实现（下一步）
 
-- `set-exchange/src/mt5.rs`：`Mt5Spot`/`Mt5Private`，通过 `MT5_BRIDGE_URL`
+- `set-exchange/src/mt5.rs`：`Mt5Market`/`Mt5Private`，通过 `MT5_BRIDGE_URL`
   （默认 `http://127.0.0.1:8791`）与 `MT5_BRIDGE_TOKEN` 访问上述契约；
 - `ExchangeId::Mt5` 与 `MarketSource` 工厂分支；
 - 前端交易所下拉增加 `MT5（本地桥接）`，并在未检测到桥接时给出明确提示。

@@ -42,6 +42,7 @@ test('rust-embed 目录中的入口页面、图表库与 UI 纯函数模块均�
     'cond_orders_ui.js',
     'reconcile_ui.js',
     'submit_state_ui.js',
+    'paper_state_ui.js',
     'trade_feedback_ui.js',
   ];
   for (const file of expected) {
