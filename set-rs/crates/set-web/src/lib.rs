@@ -328,6 +328,9 @@ impl AppState {
         let triggers_path = data_dir.join("conditional_orders.json");
         let triggers = TriggerStore::load(triggers_path);
 
+        // 本地模拟券商快照：重启后恢复挂单/持仓/成交/平仓；损坏文件备份后重建空表。
+        let paper = load_paper_broker(&data_dir);
+
         let state = Self {
             cards,
             journal: Arc::new(Mutex::new(journal)),
@@ -337,7 +340,7 @@ impl AppState {
             risk: Arc::new(Mutex::new(risk)),
             data_dir,
             live: LiveManager::new(),
-            paper: Arc::new(Mutex::new(PaperBroker::new(ExecutionCosts::default()))),
+            paper: Arc::new(Mutex::new(paper)),
             ai_config: Arc::new(Mutex::new(ai_config)),
             ai_history: Arc::new(Mutex::new(ai_history)),
             credentials,
@@ -544,6 +547,22 @@ impl AppState {
         }
     }
 
+    /// 持久化本地模拟券商快照（挂单/持仓/成交/平仓）；写盘失败只记录日志，不阻断主流程。
+    fn save_paper(&self) {
+        let broker = self.paper.lock().unwrap();
+        let Ok(text) = serde_json::to_string_pretty(&*broker) else {
+            eprintln!("PaperBroker 快照序列化失败（不阻断下单）");
+            return;
+        };
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let target = self.data_dir.join("paper_state.json");
+        let tmp = self.data_dir.join("paper_state.json.tmp");
+        let _ = std::fs::write(&tmp, text);
+        // Windows 上 rename 不能覆盖已存在文件，先删除目标。
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::rename(&tmp, &target);
+    }
+
     /// 把一根已收盘 K 线喂入手动 PaperBroker；新产生的平仓事件同步到交易日志。
     fn advance_paper_broker(&self, bar: &Bar) {
         let new_exits = {
@@ -568,6 +587,24 @@ impl AppState {
             }
         }
         self.save_journal();
+        self.save_paper();
+    }
+}
+
+/// 启动加载本地模拟券商快照；损坏文件备份后重建空表，缺失时返回默认空券商。
+fn load_paper_broker(data_dir: &std::path::Path) -> PaperBroker {
+    let path = data_dir.join("paper_state.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return PaperBroker::new(ExecutionCosts::default());
+    };
+    match serde_json::from_str::<PaperBroker>(&text) {
+        Ok(broker) => broker,
+        Err(e) => {
+            eprintln!("PaperBroker 快照损坏，备份后重建: {e}");
+            let backup = data_dir.join("paper_state.json.bak");
+            let _ = std::fs::rename(&path, &backup);
+            PaperBroker::new(ExecutionCosts::default())
+        }
     }
 }
 
@@ -1470,6 +1507,8 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
             .find(|fill| fill.order_id == order_id)
             .cloned()
     };
+    // 提交/成交后立即落盘，重启后恢复挂单与持仓。
+    st.save_paper();
 
     let record = match fill.clone() {
         Some(fill) => {
@@ -1592,6 +1631,8 @@ async fn close_trade(
             _ => (None, None),
         }
     };
+    // 手动平仓后落盘，重启后持仓/成交/平仓记录不丢。
+    st.save_paper();
 
     if broker_fill.is_some() {
         let net_r = broker_exit
@@ -4486,6 +4527,97 @@ mod paper_broker_loop_tests {
         let journal = st.journal.lock().unwrap();
         let summary = journal.summary();
         assert!(summary.closed >= 1 || summary.open >= 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn paper_state_restores_position_and_exits_after_reload() {
+        let dir = temp_dir("paper-reload");
+        let st = AppState::load(dir.clone());
+        let order_req = ManualOrderReq {
+            symbol: "BTC/USDT".to_string(),
+            side: "long".to_string(),
+            kind: Some("market".to_string()),
+            qty: 0.1,
+            entry: 100.0,
+            sl: Some(95.0),
+            tp1: Some(110.0),
+            tp2: None,
+            client_order_id: None,
+        };
+        let _ = manual_order(State(st.clone()), Json(order_req))
+            .await
+            .expect("manual order should succeed");
+
+        // 重启：从 paper_state.json 恢复持仓与成交。
+        let st2 = AppState::load(dir.clone());
+        {
+            let broker = st2.paper.lock().unwrap();
+            assert!(broker.has_position(), "重启后应恢复持仓");
+            assert_eq!(broker.fills.len(), 1);
+            assert_eq!(broker.pending_count(), 0);
+        }
+
+        // 平仓后再次重启，平仓事件与净 R 保留。
+        let close_req = CloseTradeReq {
+            exit_price: Some(105.0),
+            outcome: Some("测试平仓".to_string()),
+        };
+        let _ = close_trade(State(st2.clone()), Path(1u64), Json(close_req))
+            .await
+            .expect("manual close should succeed");
+        let st3 = AppState::load(dir.clone());
+        {
+            let broker = st3.paper.lock().unwrap();
+            assert!(!broker.has_position());
+            assert_eq!(broker.exits.len(), 1);
+            assert!((broker.exits[0].net_r).is_finite());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn paper_state_restores_pending_order_after_reload() {
+        let dir = temp_dir("paper-pending");
+        let st = AppState::load(dir.clone());
+        // 直接在券商里挂一笔未成交限价单（手动下单 handler 会立即撮合，
+        // 这里验证快照本身对 pending 状态的往返）。
+        {
+            let mut broker = st.paper.lock().unwrap();
+            let order = Order::new(
+                0,
+                "ETH/USDT",
+                Side::Long,
+                OrderKind::Limit,
+                0.2,
+                Some(3000.0),
+                Some(2900.0),
+                Some(3200.0),
+                None,
+                now_secs(),
+            );
+            broker.submit(order);
+        }
+        st.save_paper();
+
+        let st2 = AppState::load(dir.clone());
+        {
+            let broker = st2.paper.lock().unwrap();
+            assert_eq!(broker.pending_count(), 1, "重启后挂单应恢复");
+            assert!(!broker.has_position());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_paper_state_backup_and_fallback() {
+        let dir = temp_dir("paper-corrupt");
+        std::fs::write(dir.join("paper_state.json"), "{not valid json").unwrap();
+        let st = AppState::load(dir.clone());
+        let broker = st.paper.lock().unwrap();
+        assert!(!broker.has_position());
+        assert_eq!(broker.pending_count(), 0);
+        assert!(dir.join("paper_state.json.bak").exists(), "损坏文件应备份");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
