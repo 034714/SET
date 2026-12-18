@@ -24,11 +24,10 @@ use serde_json::{json, Value};
 
 use set_exchange::{
     parse_history_time_ms, validate_client_order_id, validate_order_precision,
-    validate_trigger_req, Balance, BinanceFutures, BinancePrivate, ExchangeError, ExchangeId,
-    FuturesAccount, FuturesOrder, FuturesOrderReceipt, FuturesTrade, FuturesTrading, GateFutures,
-    GatePrivate, HistoryPage, HistoryQuery, HuobiPrivate, MarketData, MarketSource, OkxFutures,
-    OrderFilters, PositionRisk, PrivateConfig, PrivateTrading, Symbol, TriggerKind,
-    TriggerOrderReq,
+    validate_trigger_req, BinanceFutures, ExchangeError, ExchangeId, FuturesAccount, FuturesOrder,
+    FuturesOrderReceipt, FuturesTrade, FuturesTrading, GateFutures, HistoryPage, HistoryQuery,
+    MarketData, MarketSource, OkxFutures, OrderFilters, PositionRisk, PrivateConfig, Symbol,
+    TriggerKind, TriggerOrderReq,
 };
 
 use set_broker::{
@@ -49,6 +48,7 @@ mod live;
 mod logging;
 pub mod notify;
 pub mod reconcile;
+mod sim;
 mod trigger_store;
 use credentials::{CredMask, CredentialStore, StoredCred};
 use idem_store::{decide, IdemDecision, IdemRecord, IdemStatus, IdemStore};
@@ -582,6 +582,17 @@ async fn health() -> ApiResult {
     ok(json!({ "status": "ok", "service": "set-web" }))
 }
 
+/// MT5 桥接占位状态：未接通前始终返回 disconnected，不暴露可下单能力。
+async fn mt5_source_status() -> ApiResult {
+    ok(json!({
+        "connected": false,
+        "status": "disconnected",
+        "bridge": "本机 Windows MT5 终端 + Python/MQL5 本地桥接；Rust 不能直连经纪商服务器。",
+        "security": "账号、服务器与密码仅由本地桥接加密保存；不写入 Web 日志，未连接前不显示已连接或可下单。",
+        "license_note": "MetaTrader5 Python 包与 MQL5 桥接依赖单独评估；当前 workspace 未新增第三方 SDK。"
+    }))
+}
+
 #[derive(Deserialize, Default)]
 struct KlinesQ {
     exchange: Option<String>,
@@ -597,27 +608,37 @@ async fn market_klines(State(st): State<AppState>, Query(q): Query<KlinesQ>) -> 
     let interval = q.interval.as_deref().unwrap_or("15m");
     let limit = q.limit.unwrap_or(300).clamp(10, 1000);
 
-    let exchange =
-        ExchangeId::from_str(ex_s).ok_or_else(|| bad(format!("不支持的交易所: {ex_s}")))?;
     let symbol = Symbol::parse(sym_s).map_err(|e| bad(e.to_string()))?;
-    let source = MarketSource::from_id(exchange).map_err(|e| bad(e.to_string()))?;
-
-    let bars = match source.klines(&symbol, interval, limit).await {
-        Ok(bars) => bars,
-        Err(e) => {
-            st.logger.error("market_klines", &e.to_string());
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": e.to_string(), "source": "live" })),
-            ));
+    let exchange_key = ex_s.to_ascii_lowercase();
+    let bars = match exchange_key.as_str() {
+        "local" | "sim" | "offline" | "demo" => sim::sim_bars(sym_s, interval, limit),
+        _ => {
+            let exchange = ExchangeId::from_str(&exchange_key)
+                .ok_or_else(|| bad(format!("不支持的交易所: {ex_s}")))?;
+            let source = MarketSource::from_id(exchange).map_err(|e| bad(e.to_string()))?;
+            match source.klines(&symbol, interval, limit).await {
+                Ok(bars) => bars,
+                Err(e) => {
+                    st.logger.error("market_klines", &e.to_string());
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": e.to_string(), "source": "live" })),
+                    ));
+                }
+            }
         }
+    };
+    let source_label = if matches!(exchange_key.as_str(), "local" | "sim" | "offline" | "demo") {
+        "sim"
+    } else {
+        "live"
     };
 
     ok(json!({
-        "exchange": exchange.as_str(),
+        "exchange": exchange_key,
         "symbol": symbol.ccxt(),
         "interval": interval,
-        "source": "live",
+        "source": source_label,
         "bars": bars,
     }))
 }
@@ -1481,22 +1502,8 @@ struct CredSaveReq {
     allow_trading: Option<bool>,
 }
 
-#[derive(Deserialize, Default)]
-struct BalancesQ {
-    exchange: Option<String>,
-}
-
 fn supported_exchange(ex: &str) -> bool {
     matches!(ex, "binance" | "gate" | "huobi" | "okx")
-}
-
-fn default_base(ex: &str) -> &'static str {
-    match ex {
-        "gate" => set_exchange::gate::DEFAULT_BASE,
-        "huobi" => set_exchange::huobi::DEFAULT_BASE,
-        "okx" => set_exchange::okx::DEFAULT_BASE,
-        _ => "https://api.binance.com",
-    }
 }
 
 /// 列出已配置交易所（仅掩码）。
@@ -1564,72 +1571,6 @@ async fn account_credentials_delete(
         .save()
         .map_err(|e| bad(format!("凭据删除后保存失败：{e}")))?;
     ok(json!({ "ok": true, "credentials": store.list_masked() }))
-}
-
-/// 只读查询现货余额（不携带下单能力；allow_trading 强制 false）。
-async fn account_balances(State(st): State<AppState>, Query(q): Query<BalancesQ>) -> ApiResult {
-    let ex = q
-        .exchange
-        .unwrap_or_else(|| "binance".to_string())
-        .to_ascii_lowercase();
-    if !supported_exchange(&ex) {
-        st.logger
-            .rejected("unsupported_exchange", &[("exchange", ex.clone())]);
-        return Err(bad("仅支持 binance / gate / huobi"));
-    }
-    let cred = {
-        let store = st.credentials.lock().unwrap();
-        store.get(&ex)
-    };
-    let Some(cred) = cred else {
-        st.logger
-            .rejected("credentials_missing", &[("exchange", ex.clone())]);
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "尚未配置该交易所的 API Key/Secret",
-                "configured": false,
-                "exchange": ex,
-            })),
-        ));
-    };
-    // 只读查询：即使凭据里开了交易开关，余额接口也强制关闭交易能力。
-    let cfg = PrivateConfig {
-        api_key: cred.api_key,
-        secret: cred.api_secret,
-        passphrase: cred.passphrase.clone(),
-        base_url: default_base(&ex).to_string(),
-        recv_window_ms: 5000,
-        allow_trading: false,
-    };
-    let result: Result<Vec<Balance>, ExchangeError> = match ex.as_str() {
-        "binance" => BinancePrivate::new(cfg).account_balances().await,
-        "gate" => GatePrivate::new(cfg).account_balances().await,
-        "huobi" => HuobiPrivate::new(cfg).account_balances().await,
-        _ => unreachable!(),
-    };
-    match result {
-        Ok(balances) => {
-            st.logger.account_status(&ex, "ready");
-            ok(json!({
-                "exchange": ex,
-                "read_only": true,
-                "balances": balances,
-            }))
-        }
-        Err(e) => {
-            st.logger.error("account_balances", &e.to_string());
-            let code = match e {
-                ExchangeError::Auth(_) => StatusCode::UNAUTHORIZED,
-                ExchangeError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-                _ => StatusCode::BAD_GATEWAY,
-            };
-            Err((
-                code,
-                Json(json!({ "error": e.to_string(), "exchange": ex })),
-            ))
-        }
-    }
 }
 
 fn rand_suffix() -> u64 {
@@ -4157,6 +4098,7 @@ pub fn router(state: AppState) -> Router {
         .route("/terminal.html", get(terminal_page))
         .route("/static/{*path}", get(static_asset))
         .route("/api/health", get(health))
+        .route("/api/sources/mt5/status", get(mt5_source_status))
         .route("/api/market/klines", get(market_klines))
         .route("/api/cards", get(list_cards).post(add_card))
         .route("/api/cards/clear", post(cards_clear))
@@ -4192,7 +4134,6 @@ pub fn router(state: AppState) -> Router {
             "/api/account/credentials/{exchange}",
             delete(account_credentials_delete),
         )
-        .route("/api/account/balances", get(account_balances))
         .route("/api/account/futures", get(account_futures))
         .route("/api/account/futures/history", get(account_futures_history))
         .route("/api/account/futures/cancel", post(account_futures_cancel))

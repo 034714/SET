@@ -171,13 +171,9 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
 <div class="app">
   <!-- 顶部 -->
   <header class="top">
-    <span class="logo">SET 终端</span>
+    <span class="logo">SET 合约终端</span>
     <select id="exSel" style="width:128px">
-      <option value="binance">Binance</option>
-      <option value="bybit">Bybit</option>
-      <option value="okx">OKX</option>
-      <option value="gate">Gate.io</option>
-      <option value="huobi">火币/HTX</option>
+      <option value="local">离线模拟</option>
     </select>
     <input id="symInput" value="BTC/USDT" style="width:120px" placeholder="BTC/USDT">
     <span class="sym" id="topSym">BTC/USDT</span>
@@ -189,11 +185,19 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
     <button id="refreshBtn">刷新行情</button>
     <label id="notifyToggleWrap" title="关闭后不再推送页面 toast / 系统通知"><input type="checkbox" id="notifyToggle" checked> 通知</label>
     <button id="notifyBtn" title="开启浏览器/桌面系统通知（断线、成交、平仓告警）">请求通知权限</button>
-    <a href="/" style="font-size:12px">旧控制台</a>
   </header>
 
   <!-- 左：自选 -->
   <aside class="left">
+    <div class="hd">导航</div>
+    <div class="search">
+      <button class="small navBtn active" data-nav="order" style="width:100%;margin-bottom:6px">下单 / 图表</button>
+      <button class="small navBtn" data-nav="pos" style="width:100%;margin-bottom:6px">持仓</button>
+      <button class="small navBtn" data-nav="orders" style="width:100%;margin-bottom:6px">委托</button>
+      <button class="small navBtn" data-nav="fills" style="width:100%;margin-bottom:6px">成交</button>
+      <button class="small navBtn" data-nav="account" style="width:100%;margin-bottom:6px">账户 / 行情源</button>
+      <button class="small navBtn" data-nav="ai" style="width:100%">AI</button>
+    </div>
     <div class="hd">自选 / 搜索</div>
     <div class="search"><input id="watchSearch" placeholder="搜索交易对…"></div>
     <div class="wlist" id="watchList"></div>
@@ -348,29 +352,8 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
         <div style="margin:14px 0 6px;font-size:13px;font-weight:600">已配置交易所</div>
         <div id="credList"></div>
 
-        <div style="margin:14px 0 6px;display:flex;align-items:center;justify-content:space-between;gap:8px">
-          <strong style="font-size:13px">账户视图</strong>
-          <span style="display:flex;gap:6px">
-            <button class="small active" id="modeSpotBtn" data-mode="spot">现货</button>
-            <button class="small" id="modeFuturesBtn" data-mode="futures">合约</button>
-          </span>
-        </div>
-
-        <!-- 现货（保持原有行为与接口不变） -->
-        <div id="spotPanel">
-          <div style="margin:6px 0;display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <strong style="font-size:13px">现货余额（只读）</strong>
-            <button class="small" id="balQueryBtn">查询余额</button>
-          </div>
-          <div id="balStatus" class="mini"></div>
-          <div style="overflow-x:auto"><table>
-            <thead><tr><th>资产</th><th>可用</th><th>冻结</th></tr></thead>
-            <tbody id="balBody"></tbody>
-          </table></div>
-        </div>
-
         <!-- 合约：账户权益 / 持仓 / 当前挂单（只读；撤单需交易开关 + 二次确认） -->
-        <div id="futPanel" style="display:none">
+        <div id="futPanel">
           <div style="margin:6px 0;display:flex;align-items:center;justify-content:space-between;gap:8px">
             <strong style="font-size:13px">USD-M 永续合约（只读）</strong>
             <button class="small" id="futQueryBtn">查询合约</button>
@@ -479,6 +462,13 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
             <div id="foReduceWarn" class="mini" style="grid-column:span 3;color:var(--red);display:none">双向持仓（LONG/SHORT）下不允许同时设置 reduce-only；请改用 BOTH（单向持仓）或对应方向的普通平仓单。</div>
           </div>
           <div class="mini" style="margin-top:8px" id="futHint">合约账户、持仓与挂单为只读查询；撤单需在凭据中开启真实交易开关并二次确认。</div>
+
+          <div style="margin:14px 0 6px;font-size:12px;font-weight:600">外部行情 / 桥接源（占位状态，未接通前不可下单）</div>
+          <div style="border:1px solid var(--line);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px">
+            <div class="kv"><span class="k">CoinGlass REST</span><span class="v">占位：可接入无需鉴权或用户配置 Key 的合约指标；WS 需套餐，当前未接 SDK。</span></div>
+            <div class="kv"><span class="k">TradingView</span><span class="v">占位：官方图表不提供市场数据；保留 Bar→datafeed 抽象，非官方 WS 有 ToS 风险。</span></div>
+            <div class="kv"><span class="k">MT5 本地桥接</span><span class="v" id="mt5Status">未连接：需本机 Windows MT5 + Python/MQL5 桥接；凭据本地加密、不写日志。</span></div>
+          </div>
         </div>
       </div>
 
@@ -537,7 +527,7 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
  * ============================================================ */
 const $=id=>document.getElementById(id);
 const S={
-  exchange:'binance', symbol:'BTC/USDT', interval:'15m', limit:300,
+  exchange:'local', symbol:'BTC/USDT', interval:'15m', limit:300,
   bars:[], source:'loading', error:null, lastPrice:null,
   ind:{ma:true,ema:false,boll:false,osc:'macd'},
   drawings:[], selectedDraw:null, drawTool:null, draft:null,
@@ -547,8 +537,8 @@ const S={
   submitting:false, pendingCid:null,
   // 当前选中、正在拖拽改止损/止盈的未平仓订单；null 表示表单是"新单草稿"。
   activeOrderId:null,
-  // 账户面板：spot 现货 / futures 合约；合约缓存最近一次只读查询结果；下单防重复提交标志。
-  acctMode:'spot', futures:null, futOrderBusy:false, futPendingCid:null,
+  // 合约账户缓存最近一次只读查询结果；下单防重复提交标志。
+  futures:null, futOrderBusy:false, futPendingCid:null,
   // 本地条件单记录（状态机 + 对账）；busy 防重复查询。
   triggers:{rows:[], busy:false, statusFilter:'', supports:true},
   // 通知开关（后端 settings.json 持久化）；busy 防重复保存。
@@ -1060,7 +1050,7 @@ function renderCreds(list){
       </span>
     </div>`).join(''):'<div class="empty">尚未配置任何交易所密钥。</div>';
   syncAcctTradeFlag();
-  if(S.futures && S.acctMode==='futures') renderFutures(S.futures);
+  if(S.futures) renderFutures(S.futures);
 }
 function syncAcctTradeFlag(){
   const c=(S.creds||[]).find(x=>x.exchange===$('acctExchange').value);
@@ -1097,23 +1087,7 @@ async function deleteCred(ex){
       catch(e){ notify(e.message,'err'); }
     }});
 }
-async function queryBalances(){
-  const ex=$('acctExchange').value;
-  $('balStatus').textContent='查询中…'; $('balBody').innerHTML='';
-  try{
-    const d=await api(`/api/account/balances?exchange=${encodeURIComponent(ex)}`);
-    const rows=d.balances||[];
-    $('balStatus').innerHTML=`<span style="color:var(--green)">${esc(ex)} 只读余额（${rows.length} 项）</span>`;
-    $('balBody').innerHTML=rows.length
-      ? rows.map(b=>`<tr><td>${esc(b.asset)}</td><td>${fmtNum(b.free,6)}</td><td>${fmtNum(b.locked,6)}</td></tr>`).join('')
-      : '<tr><td colspan="3" class="empty">无非零资产。</td></tr>';
-  }catch(e){
-    $('balStatus').innerHTML=`<span style="color:var(--red)">${esc(e.message)}</span>`;
-    $('balBody').innerHTML='';
-  }
-}
 $('acctSaveBtn').addEventListener('click',saveCred);
-$('balQueryBtn').addEventListener('click',queryBalances);
 $('acctExchange').addEventListener('change',syncAcctTradeFlag);
 
 /* ---------- 合约只读：账户权益 / 持仓 / 挂单 + 撤单二次确认 ---------- */
@@ -1122,13 +1096,6 @@ function credAllowsTrading(){
   const ex=futEx();
   const c=(S.creds||[]).find(x=>x.exchange===ex);
   return !!(c&&c.allow_trading);
-}
-function setAcctMode(mode){
-  S.acctMode=mode;
-  $('spotPanel').style.display = mode==='spot'?'':'none';
-  $('futPanel').style.display = mode==='futures'?'':'none';
-  document.querySelectorAll('#modeSpotBtn,#modeFuturesBtn').forEach(b=>b.classList.toggle('active',b.dataset.mode===mode));
-  if(mode==='futures'){ queryFutures(); loadReconcileSettings(); }
 }
 function pnlSpan(v){
   if(v==null||v===''||isNaN(Number(v))) return '—';
@@ -1918,14 +1885,12 @@ $('fsMarginBtn').addEventListener('click',()=>{
   postFutSettings('/api/account/futures/margin',{symbol,margin_type:mt},`${symbol} 保证金 → ${mt}`);
 });
 
-$('modeSpotBtn').addEventListener('click',()=>setAcctMode('spot'));
-$('modeFuturesBtn').addEventListener('click',()=>setAcctMode('futures'));
 $('futQueryBtn').addEventListener('click',queryFutures);
 $('reconBtn').addEventListener('click',runReconcile);
 $('reconIntervalBtn').addEventListener('click',saveReconcileSettings);
 $('trigRefreshBtn').addEventListener('click',()=>queryTriggers(true));
 $('trigStatusFilter').addEventListener('change',()=>queryTriggers(false));
-$('acctExchange').addEventListener('change',()=>{ if(S.acctMode==='futures') queryFutures(); });
+$('acctExchange').addEventListener('change',queryFutures);
 
 /* ---------- 行情加载 ---------- */
 async function loadBars(){
@@ -1936,8 +1901,10 @@ async function loadBars(){
     const r=await fetch('/api/market/klines?'+q,{signal:ctrl.signal}); clearTimeout(to);
     const d=await r.json().catch(()=>({}));
     if(!r.ok||!d.bars||!d.bars.length) throw new Error(d.error||('HTTP '+r.status));
-    S.bars=d.bars; S.source='live'; S.error=null;
-    setSourcePill('live'); log(`真实行情 ${S.exchange} ${S.symbol} ${S.interval} ${S.bars.length} 根`,'ok');
+    S.bars=d.bars; S.source=d.source||'live'; S.error=null;
+    setSourcePill(S.source==='sim'?'sim':'live');
+    const srcLabel=S.source==='sim'?'离线模拟行情':'真实公共行情';
+    log(`${srcLabel} ${S.exchange} ${S.symbol} ${S.interval} ${S.bars.length} 根`,'ok');
   }catch(e){
     S.bars=genSimBars(); S.source='sim'; S.error=e.message;
     setSourcePill('sim'); log(`真实行情不可用（${e.message}），已使用本地模拟数据，非真实行情`,'warn');
@@ -1993,11 +1960,20 @@ document.addEventListener('keydown',e=>{ if(e.key==='Escape'){S.drawTool=null;S.
 });
 
 /* ---------- 右侧 tab / 持仓 / 成交 ---------- */
-document.querySelectorAll('.rtabs button').forEach(b=>b.onclick=()=>{
-  document.querySelectorAll('.rtabs button').forEach(x=>x.classList.remove('active'));b.classList.add('active');
+function activateRightPane(rt){
+  document.querySelectorAll('.rtabs button').forEach(x=>x.classList.toggle('active',x.dataset.rt===rt));
   document.querySelectorAll('.rpane').forEach(p=>p.classList.remove('active'));
-  $('rp-'+b.dataset.rt).classList.add('active');
-});
+  $('rp-'+rt).classList.add('active');
+  document.querySelectorAll('.navBtn').forEach(x=>x.classList.toggle('active',x.dataset.nav===rt));
+}
+document.querySelectorAll('.rtabs button').forEach(b=>b.onclick=()=>activateRightPane(b.dataset.rt));
+document.querySelectorAll('.navBtn').forEach(b=>b.onclick=()=>activateRightPane(b.dataset.nav));
+async function loadMt5Status(){
+  try{
+    const d=await api('/api/sources/mt5/status');
+    $('mt5Status').textContent=d.connected?'已连接':'未连接：'+(d.bridge||'本机 MT5 桥接不可用');
+  }catch(e){ $('mt5Status').textContent='未连接：MT5 桥接状态读取失败（'+e.message+'）'; }
+}
 async function api(path,opts){ const r=await fetch(path,Object.assign({headers:{'Content-Type':'application/json'}},opts));
   const d=await r.json().catch(()=>({})); if(!r.ok)throw new Error(d.error||('HTTP '+r.status)); return d; }
 async function loadRisk(){
@@ -2272,7 +2248,7 @@ $('aiClear').addEventListener('click',async()=>{
 function init(){
   initChart(); renderWatch(); loadDrawings(); renderModeBanner();
   document.querySelectorAll('[data-ind]').forEach(b=>b.classList.toggle('active',S.ind[b.dataset.ind]));
-  loadBars(); loadLive(); loadTrades(); ping(); loadAiConfig(); loadAiHistory(); loadRisk(); loadCredentials();
+  loadBars(); loadLive(); loadTrades(); ping(); loadAiConfig(); loadAiHistory(); loadRisk(); loadCredentials(); loadMt5Status();
   loadNotifyPref(); setupTauriBridge();
   setInterval(ping,30000); setInterval(loadLive,5000); setInterval(loadTrades,8000);
   $('refreshBtn').onclick=()=>{loadBars();log('手动刷新行情');};

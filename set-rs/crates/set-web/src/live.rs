@@ -14,10 +14,10 @@ use set_core::indicators::atr;
 use set_core::model::Bar;
 use set_decision::{parse_ai_decision, system_prompt, user_prompt, ChatMessage};
 use set_engine::{DecisionMapStrategy, EmaStrategy, EngineConfig, LiveEngine, LiveSnapshot};
-use set_exchange::{ExchangeId, MarketData, MarketSource, Symbol};
+use set_exchange::{ExchangeError, ExchangeId, MarketData, MarketSource, Symbol};
 use tokio::task::JoinHandle;
 
-use crate::{format_bars, now_secs, AppState};
+use crate::{format_bars, now_secs, sim, AppState};
 
 /// 启动实时模拟所需参数。
 #[derive(Debug, Clone, Deserialize)]
@@ -96,6 +96,33 @@ struct Running {
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// 实时会话行情来源：联网公共行情或离线确定性模拟 K 线。
+enum LiveMarket {
+    Remote(MarketSource),
+    Sim,
+}
+
+impl LiveMarket {
+    fn label(&self) -> &'static str {
+        match self {
+            LiveMarket::Remote(source) => source.id().as_str(),
+            LiveMarket::Sim => "local",
+        }
+    }
+
+    async fn klines(
+        &self,
+        symbol: &Symbol,
+        interval: &str,
+        limit: u32,
+    ) -> Result<Vec<Bar>, ExchangeError> {
+        match self {
+            LiveMarket::Remote(source) => source.klines(symbol, interval, limit).await,
+            LiveMarket::Sim => Ok(sim::sim_bars(&symbol.ccxt(), interval, limit)),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct LiveManager {
     inner: Arc<Mutex<Option<Running>>>,
@@ -133,10 +160,17 @@ impl LiveManager {
             return Err("实时模拟已在运行".into());
         }
 
-        let exchange = ExchangeId::from_str(&req.exchange)
-            .ok_or_else(|| format!("不支持的交易所: {}", req.exchange))?;
-        let source =
-            MarketSource::from_id(exchange).map_err(|e| format!("行情源初始化失败: {e}"))?;
+        let market = match req.exchange.to_ascii_lowercase().as_str() {
+            "local" | "sim" | "offline" | "demo" => LiveMarket::Sim,
+            _ => {
+                let exchange = ExchangeId::from_str(&req.exchange)
+                    .ok_or_else(|| format!("不支持的交易所: {}", req.exchange))?;
+                let source = MarketSource::from_id(exchange)
+                    .map_err(|e| format!("行情源初始化失败: {e}"))?;
+                LiveMarket::Remote(source)
+            }
+        };
+        let exchange_label = market.label();
         let symbol = Symbol::parse(&req.symbol).map_err(|e| format!("交易对格式错误: {e}"))?;
         let interval_secs = interval_seconds(&req.interval)
             .ok_or_else(|| format!("不支持的周期: {}", req.interval))?;
@@ -159,7 +193,7 @@ impl LiveManager {
         let mode = if ai_mode { "ai" } else { "ema" };
         let snapshot_path = snapshot_path(
             &state.data_dir,
-            exchange.as_str(),
+            exchange_label,
             &symbol,
             &req.interval,
             mode,
@@ -176,7 +210,7 @@ impl LiveManager {
 
         let status = Arc::new(Mutex::new(LiveStatus {
             running: true,
-            exchange: exchange.as_str().to_string(),
+            exchange: exchange_label.to_string(),
             symbol: symbol.ccxt(),
             interval: req.interval.clone(),
             strategy: mode.to_string(),
@@ -187,7 +221,7 @@ impl LiveManager {
 
         let task = tokio::spawn(run_loop(
             state,
-            source,
+            market,
             symbol,
             req.interval.clone(),
             interval_secs,
@@ -243,7 +277,7 @@ fn interval_seconds(interval: &str) -> Option<i64> {
 #[allow(clippy::too_many_arguments)]
 async fn run_loop(
     state: AppState,
-    source: MarketSource,
+    source: LiveMarket,
     symbol: Symbol,
     interval: String,
     interval_secs: i64,

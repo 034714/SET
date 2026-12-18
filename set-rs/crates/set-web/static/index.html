@@ -211,17 +211,13 @@
   <!-- 实时模拟 -->
   <section id="tab-live" class="tab">
     <div class="panel">
-      <h2>实时模拟盘（公共行情轮询 · 仅纸面成交，不下单）</h2>
-      <p class="hint">从交易所公共 K 线接口拉取已收盘 K 线，按 EMA 基线策略逐根推进；信号在收盘确认、下一根开盘成交。启动时用最近约 200 根做指标预热，不会把历史 K 线当成新交易。</p>
+      <h2>离线合约模拟盘（本地 K 线 · 仅纸面成交，不下单）</h2>
+      <p class="hint">默认使用后端确定性离线 K 线回放，PaperBroker 逐根推进挂单、持仓、成交、平仓与净 R；信号在收盘确认、下一根开盘成交。联网公共行情受网络/区域限制时，状态区会显示失败原因，不会静默空表。</p>
       <div class="row" style="align-items:flex-end;flex-wrap:wrap">
         <div style="width:130px">
-          <label>交易所</label>
+          <label>行情源</label>
           <select id="lvExchange">
-            <option value="binance">Binance 币安</option>
-            <option value="bybit">Bybit</option>
-            <option value="okx">OKX</option>
-            <option value="gate">Gate.io</option>
-            <option value="huobi">火币 / HTX</option>
+            <option value="local">离线模拟</option>
           </select>
         </div>
         <div style="width:150px">
@@ -358,13 +354,12 @@
         前端密钥管理与真实下单路由尚未开放，需先完成密钥本地加密存储、二次确认与风控联调；默认 <code>allow_trading=false</code>，不会自动下单。</p>
       <div style="overflow-x:auto">
         <table>
-          <thead><tr><th>交易所</th><th>公共行情</th><th>私有签名</th><th>余额/下单/撤单</th><th>说明</th></tr></thead>
+          <thead><tr><th>交易所</th><th>公共行情</th><th>私有签名</th><th>合约权益/下单/撤单</th><th>说明</th></tr></thead>
           <tbody>
-            <tr><td>Binance 币安</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA256</td><td>库层已实现</td><td>现货；前端路由待开放</td></tr>
-            <tr><td>Gate.io</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA512</td><td>库层已实现</td><td>现货；K 线字段顺序已适配</td></tr>
-            <tr><td>火币 / HTX</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA256+Base64</td><td>库层已实现</td><td>现货；v2 签名与账户 ID 已适配</td></tr>
-            <tr><td>Bybit</td><td class="pos">✓</td><td class="neg">✗ 待补</td><td>—</td><td>公共行情可用</td></tr>
-            <tr><td>OKX</td><td class="pos">✓</td><td class="neg">✗ 待补</td><td>—</td><td>公共行情可用</td></tr>
+            <tr><td>Binance 币安</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA256</td><td>合约库层已实现</td><td>USD-M 永续合约；公共现货行情不进入合约下单链路</td></tr>
+            <tr><td>Gate.io</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA512</td><td>合约库层已实现</td><td>合约私有接口；公共现货行情仅保留历史适配</td></tr>
+            <tr><td>OKX</td><td class="pos">✓</td><td class="pos">✓ HMAC</td><td>合约库层已实现</td><td>合约私有接口；条件单/改单按现有降级口径处理</td></tr>
+            <tr><td>Bybit</td><td class="pos">✓</td><td class="neg">✗ 待补</td><td>—</td><td>公共行情可用；合约私有接口待补</td></tr>
             <tr><td>MT5</td><td class="neg">需本地终端</td><td class="neg">无公开 REST</td><td>经本地桥接</td><td>需 MT5 终端 + Python MetaTrader5 桥，见 <a href="https://github.com/034714/SET/blob/feat/rust-full-rewrite/set-rs/docs/MT5_BRIDGE.md" target="_blank" rel="noopener">MT5_BRIDGE.md</a></td></tr>
           </tbody>
         </table>
