@@ -1,12 +1,11 @@
 # set-rs — SET 的 Rust 重写（进行中）
 
-本目录是 Self-Evolving Trader 的 **Rust 全量重写**工作区。仓库根目录旧 Python 文件仅作为历史资料保留；当前 Rust/Tauri 构建、测试与打包链路不读取、不复制、不依赖 Python 脚本、旧依赖或 PyInstaller 产物。
+本目录是 Self-Evolving Trader 的 **Rust 全量重写**工作区。旧 Python 架构脚本、旧静态页面与 Python 依赖清单已从当前工作区移除；Rust/Tauri 构建、测试与打包链路不读取、不复制、不依赖 Python 脚本、旧依赖或 PyInstaller 产物。
 
 > 状态：核心地基 + 模拟撮合/风控/规则/标签/LLM 客户端 + 可替换策略源（EMA/AI 决策映射）
 > + 回测自动沉淀经验卡 + 本地 Web 控制台 + 多交易所公共行情（币安/Bybit/OKX/Gate/火币HTX）
-> + 实时模拟盘轮询会话（AI 逐根决策、EMA 回退、限频、持仓/挂单跨重启快照）已完成，本地门禁基线为 Rust 309 个单测、前端 77 个 Node 纯函数测试；
-> + 私有接口：币安（HMAC-SHA256）、Gate（HMAC-SHA512）、火币/HTX（HMAC-SHA256+Base64）
->   余额/限价下单/撤单，默认只读、显式开启交易；
+> + 实时模拟盘轮询会话（AI 逐根决策、EMA 回退、限频、持仓/挂单跨重启快照）已完成；
+> + 合约私有接口：Binance USD-M、Gate 合约、OKX 合约的账户只读、限价下单/撤单等已接通，默认只读、显式开启交易；AI 信号与自动实盘下单未接通；
 > Tauri 2 桌面壳已接入单实例、系统托盘（关闭最小化到托盘、菜单退出）与通知事件转发
 > （后端 `NotifySink` → Tauri 事件 → 浏览器 Notification / 页面 toast；托盘可切换通知开关），
 > 自动更新提供签名/更新源配置模板（`tauri.conf.updater.example.json`，需密钥后启用）；
@@ -83,11 +82,10 @@ Gate / OKX 触发单字段需联网核对，trait 显式返回 `Unsupported`，W
   API 请求、账户状态、订单与条件单状态、风控拒绝原因、错误与降级；`api_key`、`api_secret`、
   `passphrase`、token、password、私钥、签名等字段统一脱敏，明文密钥不写入日志。日志写入失败只走
   stderr 兜底，不阻断主交易流程；托盘后台运行时的日志收集可见性需 Windows 实机确认。
-- **打包排除**：Tauri/CLI 发布产物只包含 Rust 二进制、内嵌前端资源、图标、README 与环境模板；
-  根目录旧 Python 目录（`sim/`、`web/`、`microstructure/`、`tools/`、`viz/`、旧测试脚本）与
-  `set-rs/scripts/smoke.py` 这个可选本地开发脚本不进入安装包，也不作为运行依赖。
+- **打包范围**：Tauri/CLI 发布产物只包含 Rust 二进制、内嵌前端资源、图标、README 与环境模板；
+  `set-rs/scripts/smoke.py` 只是可选本地开发冒烟脚本，不进入安装包，也不作为运行依赖。
 
-> 当前手动下单仅写入本地模拟日志，**不会真实下单**；真实交易所私有接口接入后开放。
+> 本地 Paper 手动单只写入模拟日志，**不会真实下单**；合约真实限价单属于手动提交，需凭据交易开关、二次确认与风控同时通过。AI 决策不自动调用交易所私有下单接口。
 
 ### 风控配置（Rust 后端强制）
 
@@ -129,7 +127,7 @@ Gate / OKX 触发单字段需联网核对，trait 显式返回 `Unsupported`，W
 - `SET_DATA_DIR`：运行期数据目录（持仓/委托/成交/经验卡/设置/风控/幂等记录/AI 配置与历史）。
 - `SET_LLM_BASE` / `SET_LLM_MODEL` / `AI_API_KEY`（或 `CC_KEY`）：OpenAI 兼容 LLM。
 - 各交易所 `*_API_KEY` / `*_API_SECRET` / `*_API_BASE`：可选环境变量；真实私有查询或下单仍需在界面
-  保存凭据并显式开启交易开关，建议使用最小权限、禁止提币的 Key。
+  保存凭据并显式开启交易开关，建议使用最小权限、禁止提币的 Key。当前合约私有链路覆盖 Binance、Gate、OKX。
 
 ### 专业图表终端 `/terminal`
 
@@ -144,7 +142,7 @@ TradingView lightweight-charts，提供 K 线/成交量、MA/EMA/BOLL 与 MACD/R
 [`docs/SIGNAL_SEMANTICS.md`](docs/SIGNAL_SEMANTICS.md)；
 托盘后台/重连/告警与可靠性边界见 [`docs/BACKGROUND_TRAY.md`](docs/BACKGROUND_TRAY.md)；
 Windows 打包（cargo/Tauri，非 PyInstaller）见 [`docs/PACKAGING_WINDOWS.md`](docs/PACKAGING_WINDOWS.md)。
-当前为模拟/只读演示，真实余额、私有下单、密钥加密与精确 tickSize/lotSize、滑点模型仍在完善中。
+公共行情与本地模拟为默认演示；合约账户查询、手动限价下单/撤单依赖已配置凭据、交易开关与风控放行。真实成交回填、私有实时成交流、AI 自动下单和 MT5 桥接仍未实现。
 
 本地门禁：`cargo fmt --check`、`cargo test --workspace`、`node --test crates/set-web/tests/*.test.js`、
 `cargo clippy --workspace --all-targets`；Tauri 桌面壳另用 `cargo check --features desktop -p set-desktop`
@@ -193,6 +191,6 @@ cargo build --release -p set-desktop --features desktop
 
 ## Rust-only 原则
 
-- 当前发布链路只维护上述 Rust workspace；旧 Python 目录仅保留在仓库历史资料中，不参与构建、测试、依赖安装或打包。
-- 行为校验以 Rust 单测、Node 前端纯函数测试、`cargo check --features desktop` 和 CI 产物为准；不再要求与 Python 输出逐字段对齐。
+- 当前发布链路只维护上述 Rust workspace；旧 Python 架构目录与依赖清单已从工作区移除，不参与构建、测试、依赖安装或打包。
+- 行为校验以 Rust 单测、Node 前端纯函数测试、`cargo check --features desktop` 和 CI 产物为准。
 - 实盘/下单能力默认关闭；密钥本地加密、禁提币、IP 白名单、限额与熔断为实盘前必须核对的安全项。

@@ -1,9 +1,8 @@
 # Windows 打包与发布说明
 
 当前发布实现是 **Rust workspace**，前端（含图表终端）通过 `rust-embed` 编译进二进制，
-因此**不需要** PyInstaller/Nuitka 这类 Python 打包工具。仓库根目录保留的旧 Python 版
-（`sim/`、`web/`、`microstructure/`、`tools/`、`viz/` 等）只是历史资料；Tauri/CLI 打包清单
-不复制这些脚本、旧依赖或旧策略文件，运行时也不调用 Python。
+因此**不需要** PyInstaller/Nuitka 这类 Python 打包工具。旧 Python 架构目录、旧静态页面与 Python
+依赖清单已从当前工作区移除；Tauri/CLI 打包清单不复制旧脚本、旧依赖或旧策略文件，运行时也不调用 Python。
 
 ## 前置依赖（Windows 本地构建 / 运行）
 
@@ -98,12 +97,11 @@ GitHub Actions（`.github/workflows/`）：
 - Tauri 自动更新需要签名密钥（`cargo tauri signer generate`）与更新清单，
   参考 `tauri.conf.updater.example.json`；**私钥不得提交到仓库**。
 
-## 4. 旧 Python 文件的打包排除
+## 4. 运行时打包边界
 
-根目录旧 Python 文件仅作为历史资料保留，不属于当前 Rust/Tauri 发布链路：
+当前发布链路只包含 Rust/Tauri 产物，不重建旧 Python 架构：
 
 - 不执行 `pip install`、`PyInstaller` 或 Nuitka 打包；
-- 不把 `sim/`、`web/`、`microstructure/`、`tools/`、`viz/`、旧 `tests/` 目录复制进 Tauri bundle、CLI zip 或 Release 资产；
 - Tauri 配置未声明 `bundle.resources` 或 `externalBin`，只嵌入 `crates/set-web/static/` 前端资源和桌面图标；CLI 只发布 Rust 二进制、内嵌资源、README 与可选环境模板；
 - `set-rs/scripts/smoke.py` 是可选的本地开发冒烟脚本，不属于 CI 门禁，也不进入 Tauri bundle、CLI zip 或 Release 资产。
 
@@ -121,7 +119,7 @@ GitHub Actions（`.github/workflows/`）：
 ### 合并 `main` 前置条件
 
 - `cargo fmt --all -- --check`、`cargo test --workspace`、Node 前端测试、Clippy 和 Tauri `cargo check --features desktop` 均通过；GitHub Actions Rust CI 与 Tauri Desktop 全绿。
-- 与目标基线合并后无文本冲突；冲突解决只保留 Rust/Tauri 行为，不恢复旧 Python 兼容层。
+- 与目标基线合并后无文本冲突；冲突解决只保留 Rust/Tauri 行为，不恢复已移除的旧架构兼容层。
 - 变更清单、生产源码文件、测试文件、文档和打包边界已复核；未提交凭据、`.env`、本地数据目录或签名私钥。
 
 ### 新版本打包前置条件

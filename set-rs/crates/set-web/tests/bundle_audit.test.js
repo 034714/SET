@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '..', '..', '..');
+const repoRoot = path.resolve(root, '..');
 const configPath = path.resolve(root, 'crates/set-desktop/tauri.conf.json');
 const staticDir = path.resolve(root, 'crates/set-web/static');
 const readmePath = path.resolve(root, 'README.md');
@@ -50,10 +51,22 @@ test('rust-embed 目录中的入口页面、图表库与 UI 纯函数模块均�
   }
 });
 
-test('打包文档明确排除旧 Python 目录、依赖与可选冒烟脚本', () => {
+test('旧 Python/旧架构目录已从工作区移除，打包文档不把它们列为运行依赖', () => {
+  const legacyDirs = [
+    'web',
+    'sim',
+    'tests',
+    'viz',
+    'microstructure',
+    'tools',
+    'episodes',
+    'knowledge',
+  ];
+  for (const dir of legacyDirs) {
+    assert.equal(fs.existsSync(path.join(repoRoot, dir)), false, `旧目录仍存在: ${dir}`);
+  }
   for (const text of [readme, packaging]) {
     assert.match(text, /PyInstaller|Nuitka/);
-    assert.match(text, /sim\/|web\/|microstructure\/|tools\/|viz\//);
   }
   assert.match(packaging, /set-rs\/scripts\/smoke\.py/);
   assert.match(packaging, /bundle\.resources|externalBin/);

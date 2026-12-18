@@ -110,14 +110,6 @@ pub struct OrderRequest {
     pub client_order_id: Option<String>,
 }
 
-/// 账户余额（现货）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Balance {
-    pub asset: String,
-    pub free: f64,
-    pub used: f64,
-}
-
 /// 交易所统一错误。
 #[derive(Debug, thiserror::Error)]
 pub enum ExchangeError {

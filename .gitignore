@@ -1,75 +1,16 @@
-# Python
+# Python cache (legacy dev smoke script only; runtime is Rust)
 __pycache__/
 *.pyc
 .venv/
 venv/
 .env
 
-# 运行产物
-data/market_snapshots.sqlite3*
-episodes/*.json
-episodes.csv
-knowledge/cards/*.jsonl
-*.log
-
-# 保留目录占位
-!episodes/.gitkeep
-!knowledge/cards/.gitkeep
-
-# 回放器里临时复制的局数据（运行产物）
-viz/ep_*.json
-
-# ʵ�����в���
-episodes_live/
-knowledge/cards_live/
-knowledge/cards/compressed_out/
-viz/index.json
-
-# 用户在设置页填的模型 base/model/key（含密钥，绝不提交）
-web/.model_cfg.json
-
-# 实战页的设置存盘和挂单热力图存盘（本机运行数据，不提交）
-web/.live_settings.json
-web/.heat_cache.jsonl
-web/.heat_spot_cache.jsonl
-web/*.tmp
-
-# 本地启动脚本（含本机路径，不开源）；公开的通用启动器除外
-*.bat
-!start_trader.bat
-
-# 回放验证工具（不开源，仅本地）
-web/replay_live.py
-web/static/replay_live.html
-
-# 回测统计/报告脚本与数据（胜率、盈亏比等，不开源）
-sim/report.py
-sim/labels_report.py
-sim/cards_stat.py
-sim/backtest_exit.py
-
-# 打包产物（PyInstaller / setuptools）
-build/
-dist/
-*.egg-info/
-
-# 测试/类型检查/覆盖率缓存
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-htmlcov/
-
-# IDE / 编辑器
-.idea/
-.vscode/
-
-# Rust（set-rs）
+# Rust build artifacts
 set-rs/target/
 **/*.rs.bk
 set-rs/crates/set-desktop/gen/
 
-# Rust 运行期数据（凭据 / 密钥 / 配置 / 日志与审计记录，无论在哪个工作目录运行）
+# Local runtime data (credentials, keys, logs, JSONL records)
 set_data/
 credentials.json
 master.key
@@ -83,3 +24,18 @@ reconcile_audit.jsonl
 reconcile_reports.json
 *.jsonl
 *.key
+
+# Build outputs
+build/
+dist/
+*.log
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# IDE / editor
+.idea/
+.vscode/

@@ -299,7 +299,7 @@
     <div class="panel">
       <h2>手动下单 / 改价记录</h2>
       <p class="hint">这里用于记录你手动设定的入场、止损与两档止盈。人工单默认不被 AI 规则自动修正；
-      当前仅写入本地模拟交易日志，<b>不会向交易所发送真实订单</b>（私有交易接口接入后开放）。</p>
+      当前仅写入本地模拟交易日志，<b>不会向交易所发送真实订单</b>。合约真实限价单 / 撤单在图表终端提交，需凭据、交易开关、二次确认与风控放行。</p>
       <div class="grid2">
         <div>
           <label>交易对</label><input id="mSymbol" value="BTCUSDT">
@@ -333,7 +333,7 @@
       <select id="setMode">
         <option value="backtest">回测 Backtest（不接行情/不下单）</option>
         <option value="paper">模拟盘 Paper（本地撮合，默认）</option>
-        <option value="live">实盘 Live（需交易所私有接口，当前未开放下单）</option>
+        <option value="live">实盘 Live（手动合约限价单已接通；AI / 自动实盘未开放）</option>
       </select>
       <label>切换到实盘的确认强度</label>
       <select id="setConfirm">
@@ -343,21 +343,21 @@
       </select>
       <p class="hint">
         确认级别只控制弹窗次数；<b>熔断、日亏停机、密钥仅读取+交易权限、禁止提币、IP 白名单</b>等安全底线不会被关闭。
-        实盘下单能力将在交易所私有接口与风控联调后开放。
+        合约手动下单仍需在终端逐笔确认；AI 信号只用于分析与模拟盘决策，不会自动调用交易所私有下单接口。
       </p>
       <div style="margin-top:14px"><button class="primary" onclick="saveMode()">保存模式设置</button></div>
     </div>
 
     <div class="panel" style="max-width:860px">
       <h2>交易所接入状态</h2>
-      <p class="hint">行情（公共 K 线/最新价）开箱即用；私有能力指账户余额查询与限价下单/撤单的<b>签名实现</b>。
-        前端密钥管理与真实下单路由尚未开放，需先完成密钥本地加密存储、二次确认与风控联调；默认 <code>allow_trading=false</code>，不会自动下单。</p>
+      <p class="hint">行情（公共 K 线/最新价）开箱即用；私有能力指合约账户查询、限价下单与撤单的<b>签名实现</b>。
+        凭据在终端账户面板加密保存；合约手动下单需交易开关、二次确认与风控同时放行。默认 <code>allow_trading=false</code>，AI 不会自动下单。</p>
       <div style="overflow-x:auto">
         <table>
           <thead><tr><th>交易所</th><th>公共行情</th><th>私有签名</th><th>合约权益/下单/撤单</th><th>说明</th></tr></thead>
           <tbody>
             <tr><td>Binance 币安</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA256</td><td>合约库层已实现</td><td>USD-M 永续合约；旧公共行情适配不进入合约下单链路</td></tr>
-            <tr><td>Gate.io</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA512</td><td>合约库层已实现</td><td>合约私有接口；旧公共行情适配仅保留历史兼容</td></tr>
+            <tr><td>Gate.io</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA512</td><td>合约库层已实现</td><td>合约私有接口；公共行情客户端仅用于只读 K 线</td></tr>
             <tr><td>OKX</td><td class="pos">✓</td><td class="pos">✓ HMAC</td><td>合约库层已实现</td><td>合约私有接口；条件单/改单按现有降级口径处理</td></tr>
             <tr><td>Bybit</td><td class="pos">✓</td><td class="neg">✗ 待补</td><td>—</td><td>公共行情可用；合约私有接口待补</td></tr>
             <tr><td>MT5</td><td class="neg">需本地终端</td><td class="neg">无公开 REST</td><td>经本地桥接</td><td>需 MT5 终端 + Python MetaTrader5 桥，见 <a href="https://github.com/034714/SET/blob/feat/rust-full-rewrite/set-rs/docs/MT5_BRIDGE.md" target="_blank" rel="noopener">MT5_BRIDGE.md</a></td></tr>
@@ -426,8 +426,7 @@ const SYM_HINT={
   binance:'币安格式 BTC/USDT（斜杠会自动处理）',
   bybit:'Bybit 格式 BTC/USDT',
   okx:'OKX 格式 BTC/USDT',
-  gate:'Gate 原生格式 BTC_USDT（下划线，也可填 BTC/USDT）',
-  huobi:'火币/HTX 原生格式 btcusdt（小写无分隔，也可填 BTC/USDT）'
+  gate:'Gate 原生格式 BTC_USDT（下划线，也可填 BTC/USDT）'
 };
 function updateSymHint(){
   const ex=$('lvExchange').value;
@@ -708,6 +707,7 @@ async function aiDecide(){
       <div class="hint">${dec.reason||''}</div>
       ${isEntry?`<button class="primary" style="margin-top:6px" onclick="applyAiToManual()">填入手动下单表单</button>`
         :`<div class="hint">该动作不开仓（skip/modify/cancel），不会填入下单表单。</div>`}
+      <div class="hint" style="margin-top:6px">AI 结果仅为分析与价位建议，不会自动下单；填入表单后仍需人工核对并提交本地模拟记录。</div>
       <details><summary>原始返回</summary><pre style="white-space:pre-wrap">${d.raw||''}</pre></details>`;
   }catch(e){ $('aiResult').textContent=''; toast(e.message,true); }
 }

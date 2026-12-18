@@ -190,15 +190,6 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
 
   <!-- 左：自选 -->
   <aside class="left">
-    <div class="hd">导航</div>
-    <div class="search">
-      <button class="small navBtn active" data-nav="order" style="width:100%;margin-bottom:6px">下单 / 图表</button>
-      <button class="small navBtn" data-nav="pos" style="width:100%;margin-bottom:6px">持仓</button>
-      <button class="small navBtn" data-nav="orders" style="width:100%;margin-bottom:6px">委托</button>
-      <button class="small navBtn" data-nav="fills" style="width:100%;margin-bottom:6px">成交</button>
-      <button class="small navBtn" data-nav="account" style="width:100%;margin-bottom:6px">账户 / 行情源</button>
-      <button class="small navBtn" data-nav="ai" style="width:100%">AI</button>
-    </div>
     <div class="hd">自选 / 搜索</div>
     <div class="search"><input id="watchSearch" placeholder="搜索交易对…"></div>
     <div class="wlist" id="watchList"></div>
@@ -313,7 +304,7 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
       </div>
       <!-- 委托 -->
       <div class="rpane" id="rp-orders">
-        <div class="empty">本地模拟订单支持：点行或「改单」载入后，拖动图上止损/止盈线改单；「平仓」按出场价结算。<br>真实交易所委托/撤单仍需接入 API Key 加密存储与私有下单路由（Gate/火币签名库已就绪）。</div>
+        <div class="empty">本地模拟订单支持：点行或「改单」载入后，拖动图上止损/止盈线改单；「平仓」按出场价结算。<br>合约真实限价单 / 撤单仅支持 Binance、Gate、OKX，需已保存凭据、交易开关、二次确认与风控放行；AI 信号不会自动调用交易所下单接口。</div>
         <div id="openOrders"></div>
       </div>
       <!-- 成交 -->
@@ -334,7 +325,6 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
           <option value="binance">Binance 币安</option>
           <option value="okx">OKX 欧易</option>
           <option value="gate">Gate 芝麻开门</option>
-          <option value="huobi">HTX 火币</option>
         </select>
         <label>API Key（留空保存则不修改）</label>
         <input id="acctKey" type="text" autocomplete="off" placeholder="例如 abc123…">
@@ -345,7 +335,7 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
           <input id="acctPassphrase" type="password" autocomplete="off" placeholder="••••••••">
         </div>
         <label class="row" style="display:flex;align-items:center;gap:8px;margin:8px 0;color:var(--txt)">
-          <input type="checkbox" id="acctAllowTrade" style="width:auto"> 允许真实下单/撤单（默认关闭；当前 web 尚未开放实盘下单路由）
+          <input type="checkbox" id="acctAllowTrade" style="width:auto"> 允许合约真实下单/撤单（默认关闭；需二次确认；AI 自动实盘未接通）
         </label>
         <button class="primary" id="acctSaveBtn" style="width:100%;padding:9px">加密保存凭据</button>
         <div class="mini" id="acctMsg"></div>
@@ -477,7 +467,7 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
 
       <!-- AI 模型与决策记录 -->
       <div class="rpane" id="rp-ai">
-        <div class="sim-banner" style="margin-top:0">模型配置与每次 AI 决策保存在本机数据目录（<code>ai_config.json</code> / <code>ai_decisions.jsonl</code>），重启后自动复用；密钥仅存本地、不会随仓库提交。</div>
+        <div class="sim-banner" style="margin-top:0">模型配置与每次 AI 决策保存在本机数据目录（<code>ai_config.json</code> / <code>ai_decisions.jsonl</code>），重启后自动复用；AI 仅输出分析与价位建议，不自动调用交易所下单接口。</div>
         <label>接口地址 Base URL</label>
         <input id="aiBase" type="text" placeholder="https://api.openai.com/v1">
         <label>模型名 Model</label>
@@ -526,7 +516,7 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
 /* ============================================================
  * SET 图表终端（vanilla JS + lightweight-charts，无构建链）
  * 行情：优先 /api/market/klines 真实公共数据；失败回退明确标注的模拟数据。
- * 交易：当前仅写入本地模拟日志（/api/orders/manual），不发送真实订单。
+ * 本地模拟单写入 /api/orders/manual；合约真实限价单 / 撤单走独立账户私有路由，AI 不会自动下单。
  * ============================================================ */
 const $=id=>document.getElementById(id);
 const S={
@@ -1967,10 +1957,8 @@ function activateRightPane(rt){
   document.querySelectorAll('.rtabs button').forEach(x=>x.classList.toggle('active',x.dataset.rt===rt));
   document.querySelectorAll('.rpane').forEach(p=>p.classList.remove('active'));
   $('rp-'+rt).classList.add('active');
-  document.querySelectorAll('.navBtn').forEach(x=>x.classList.toggle('active',x.dataset.nav===rt));
 }
 document.querySelectorAll('.rtabs button').forEach(b=>b.onclick=()=>activateRightPane(b.dataset.rt));
-document.querySelectorAll('.navBtn').forEach(b=>b.onclick=()=>activateRightPane(b.dataset.nav));
 async function loadMt5Status(){
   try{
     const d=await api('/api/sources/mt5/status');
@@ -2245,7 +2233,7 @@ async function ping(){ try{ const h=await api('/api/health'); $('healthDot').cla
 
 /* ---------- 模式横幅 ---------- */
 function renderModeBanner(){
-  $('modeBanner').innerHTML='当前为 <b>模拟盘/本地撮合</b>。真实交易所下单需：密钥本地加密存储、私有下单路由、二次确认与风控联调；默认禁止提币。';
+  $('modeBanner').innerHTML='当前为 <b>模拟盘/本地撮合</b>。合约真实限价单 / 撤单需已保存凭据、交易开关、二次确认与风控放行；AI 信号只做分析与模拟盘决策，不会自动下单。';
 }
 
 /* ---------- AI 配置与决策记录 ---------- */

@@ -1703,7 +1703,7 @@ struct CredSaveReq {
 }
 
 fn supported_exchange(ex: &str) -> bool {
-    matches!(ex, "binance" | "gate" | "huobi" | "okx")
+    matches!(ex, "binance" | "gate" | "okx")
 }
 
 /// 列出已配置交易所（仅掩码）。
@@ -1720,7 +1720,7 @@ async fn account_credentials_save(
 ) -> ApiResult {
     let ex = req.exchange.trim().to_ascii_lowercase();
     if !supported_exchange(&ex) {
-        return Err(bad("仅支持 binance / gate / huobi"));
+        return Err(bad("仅支持 binance / gate / okx"));
     }
     let api_key = req.api_key.unwrap_or_default().trim().to_string();
     let api_secret = req.api_secret.unwrap_or_default();

@@ -7,6 +7,7 @@
 - 合约账户只读：余额、持仓、挂单、成交记录查询。
 - 限价下单与撤单；条件单（止损 / 止盈触发）与改单 saga；对账恢复与本地修正审计。
 - 本地模拟撮合：手续费、滑点、点差与资金费配置；风控限额（单笔 / 单日 / 持仓敞口）。
+- AI 决策仅输出分析、价位建议与历史记录，不自动下单；自动实盘链路未接通。
 - Web 控制台（axum + rust-embed 静态前端）；Tauri 2 原生桌面壳（Windows WebView2）。
 - 回测 CLI：CSV K 线逐根回测与行情抓取。
 
@@ -73,7 +74,7 @@ node --test crates/set-web/tests/*.test.js
 | Binance USD-M 永续 | 已接入 | 账户 / 持仓 / 挂单 / 成交 / 限价下单 / 撤单 / 条件单 | 主适配对象 |
 | Gate 合约 | 部分 | 账户与下单等部分接口；条件单字段待联网核对 | 以 `set-exchange` 实现为准 |
 | OKX 合约 | 部分 | 部分交易接口；原生改单已适配；条件单字段待联网核对 | 以 `set-exchange` 实现为准 |
-| Bybit / 其他现货 | 公开行情只读 | 未接入合约交易 | 扩展以代码与路由为准 |
+| Bybit / 其他公共行情 | 公开行情只读 | 未接入合约交易 | 扩展以代码与路由为准 |
 
 未联网核对的接口一律视为部分支持；本地离线测试不覆盖真实交易所签名、限速与业务报错口径。
 
@@ -83,7 +84,7 @@ node --test crates/set-web/tests/*.test.js
 - `.github/workflows/ci.yml`：测试、Clippy（告警不阻断）与 Windows / Linux CLI 构建 artifact。
 - `.github/workflows/tauri.yml`：Tauri Windows NSIS `.exe` 与 MSI `.msi`，作为 Actions artifact 上传。
 - `.github/workflows/release.yml`：仅 `v*` tag 推送时创建 GitHub Release 并附带 CLI 与桌面安装包；手动 `workflow_dispatch` 只产出 artifact，不创建 Release。
-- **Python 历史文件边界**：根目录 `sim/`、`web/`、`microstructure/`、`tools/`、`viz/`、旧 `tests/`、`pyproject.toml` 与 `requirements*.txt` 仅供追溯；Tauri/CLI bundle 不复制这些脚本、旧依赖或旧策略文件，运行时也不调用 Python。
+- **旧 Python 架构代码已移除**：旧 `web/`、`sim/`、`tests/`、`viz/`、`microstructure/`、`tools/`、`episodes/`、`knowledge/` 及 Python 依赖清单不再存在于当前工作区；运行时只依赖 Rust workspace，Node 仅用于前端测试。
 - **Artifact 与 Release 的区别**：artifact 是工作流临时产物，供下载调试；Release 是 tag 对应的正式版本页面。
 
 ## 下载与安装
@@ -99,7 +100,3 @@ node --test crates/set-web/tests/*.test.js
 ## 免责声明
 
 本项目仅用于编程学习、策略研究与模拟交易，不提供任何收益承诺，不构成投资建议、经纪服务或交易指令。加密货币及衍生品交易风险极高，可能导致本金全部损失；真实交易的盈亏与后果由使用者自行承担。默认 `allow_trading = false`（只读），开启真实交易前请确认合规性与自身风险承受能力。许可证见 [LICENSE](LICENSE)。
-
-## 历史版本
-
-旧 Python 模拟器（`sim/`、`microstructure/`、`web/`、`viz/`、`knowledge/`、`episodes/` 等）的说明归档于 [docs/legacy-python/README.md](docs/legacy-python/README.md)，仅供追溯，不再代表当前实现。

@@ -174,7 +174,7 @@ python tools/parquet_to_csv.py D:/path/M15.parquet M15.csv
   可能略高估不利成交；tick 判先后待数据层补齐后对齐。
 - 交易所私有接口、合约/杠杆/资金费、不同交易所精度与错误码尚未实现。
 - 国内网络访问币安等可能受限，可用 `BINANCE_API_BASE` 指向可用端点；
-  合规风险见 `docs/ARCHITECTURE.md` 与 README。
+  合规风险见根目录 README 的免责声明。
 - GitHub Actions 产物目前是 **CLI 自检程序**，不是最终 GUI；GUI 接入后才会产出
   完整 Windows 应用 exe/安装包。
 
