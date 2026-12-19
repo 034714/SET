@@ -17,8 +17,10 @@ use set_core::model::Bar;
 use set_decision::{CardDecision, CardResult, ExperienceCard};
 
 mod live;
+mod signal;
 mod strategy;
 pub use live::{LiveEngine, LiveSnapshot, LiveStep};
+pub use signal::{Signal, SignalOutcome, SignalReject, SOURCE_AI, SOURCE_EMA, SOURCE_RULE};
 pub use strategy::{DecisionMapStrategy, EmaStrategy, ScriptedStrategy, Strategy, StrategySignal};
 
 /// 回测引擎参数。

@@ -287,7 +287,9 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
         </label>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;padding:8px 10px;border:1px solid var(--line,#24343d);border-radius:8px;background:#0e1a22">
           <span id="riskStatus" style="font-size:12px;color:var(--muted)">风控加载中…</span>
-          <button id="killBtn" onclick="toggleKill()" style="padding:4px 10px;border-radius:6px;border:1px solid #5a2b2b;background:#2a1414;color:#ff8a8a;cursor:pointer;font-size:12px">一键熔断</button>
+          <button id="killBtn" onclick="toggleKill()" title="熔断只拦截本应用新开仓；不会自动撤销交易所已有挂单，也不会自动平仓。" style="padding:4px 10px;border-radius:6px;border:1px solid #5a2b2b;background:#2a1414;color:#ff8a8a;cursor:pointer;font-size:12px">一键熔断</button>
+        </div>
+        <div class="mini" style="margin-top:6px">熔断仅拦截本应用新开仓；不会自动撤销交易所已有挂单，也不会自动平仓，存量持仓与挂单需人工核对处理。</div>
         </div>
         <div id="activeOrderBar" style="display:none;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;padding:8px 10px;border:1px solid #2f5d43;border-radius:8px;background:#12291d;font-size:12px">
           <span id="activeOrderText" style="color:#7fe0a8"></span>
@@ -299,16 +301,18 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
       </div>
       <!-- 持仓 -->
       <div class="rpane" id="rp-pos">
+        <div class="sim-banner" style="margin-bottom:8px">持仓面板混合展示本地 PaperBroker（<code>/api/paper/state</code>）与 LiveEngine 内部 broker（<code>/api/live/status</code>）；两套持仓相互独立，不会自动合并或同步。</div>
         <div id="liveRiskLine"></div>
         <div id="posList"></div>
       </div>
       <!-- 委托 -->
       <div class="rpane" id="rp-orders">
-        <div class="empty">本地模拟订单支持：点行或「改单」载入后，拖动图上止损/止盈线改单；「平仓」按出场价结算。<br>合约真实限价单 / 撤单仅支持 Binance、Gate、OKX，需已保存凭据、交易开关、二次确认与风控放行；AI 信号不会自动调用交易所下单接口。</div>
+        <div class="sim-banner" style="margin-bottom:8px">委托面板对应 <code>/api/paper/state</code> 的 Web 手动 PaperBroker；与 <code>/api/live/status</code> 的 LiveEngine 内部 broker 相互独立，成交、持仓与挂单不会自动合并同步。本地模拟订单：点行或「改单」载入后，拖动图上止损/止盈线改单；「平仓」按出场价结算。合约真实限价单 / 撤单仅在凭据、交易开关、二次确认与风控放行后提交；AI 信号不会自动调用交易所下单接口。</div>
         <div id="openOrders"></div>
       </div>
       <!-- 成交 -->
       <div class="rpane" id="rp-fills">
+        <div class="sim-banner" style="margin-bottom:8px">成交面板对应 <code>/api/paper/state</code> 的 Web 手动 PaperBroker；与 <code>/api/live/status</code> 的 LiveEngine 内部 broker 相互独立，两套成交记录不会自动合并同步。</div>
         <div style="overflow-x:auto"><table>
           <thead><tr><th>#</th><th>交易对</th><th>方向</th><th>入场</th><th>数量</th><th>状态</th><th>净R</th></tr></thead>
           <tbody id="fillsBody"></tbody>
@@ -335,7 +339,7 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
           <input id="acctPassphrase" type="password" autocomplete="off" placeholder="••••••••">
         </div>
         <label class="row" style="display:flex;align-items:center;gap:8px;margin:8px 0;color:var(--txt)">
-          <input type="checkbox" id="acctAllowTrade" style="width:auto"> 允许合约真实下单/撤单（默认关闭；需二次确认；AI 自动实盘未接通）
+          <input type="checkbox" id="acctAllowTrade" style="width:auto"> 允许合约真实下单/撤单（默认关闭；需二次确认；AI 信号不会自动调用交易所私有接口）
         </label>
         <button class="primary" id="acctSaveBtn" style="width:100%;padding:9px">加密保存凭据</button>
         <div class="mini" id="acctMsg"></div>
@@ -348,10 +352,11 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
         <!-- 合约：账户权益 / 持仓 / 当前挂单（只读；撤单需交易开关 + 二次确认） -->
         <div id="futPanel">
           <div style="margin:6px 0;display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <strong style="font-size:13px">USD-M 永续合约（只读）</strong>
+            <strong style="font-size:13px">USD-M 永续合约（账户权益 / 持仓 / 挂单 / 历史委托与成交为只读查询；限价单、撤单、改单、触发单仅在凭据存在、交易开关开启、二次确认勾选且风控放行后才可提交）</strong>
             <button class="small" id="futQueryBtn">查询合约</button>
             <button class="small" id="reconBtn">对账</button>
           </div>
+          <div class="sim-banner" style="margin:6px 0 10px">两套模拟状态相互独立：<code>/api/paper/state</code> 对应 Web 手动 PaperBroker；<code>/api/live/status</code> 对应 LiveEngine 内部 broker；二者成交、持仓与挂单不会自动合并或同步。</div>
           <div id="futStatus" class="mini"></div>
           <div id="futAccount" style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px;margin:8px 0"></div>
           <div style="margin:8px 0 4px;font-size:12px;font-weight:600">持仓</div>
@@ -530,8 +535,8 @@ const S={
   submitting:false, pendingCid:null,
   // 当前选中、正在拖拽改止损/止盈的未平仓订单；null 表示表单是"新单草稿"。
   activeOrderId:null,
-  // 合约账户缓存最近一次只读查询结果；下单防重复提交标志。
-  futures:null, futOrderBusy:false, futPendingCid:null,
+  // 合约账户缓存最近一次只读查询结果；私有能力归一化缓存；下单防重复提交标志。
+  futures:null, futuresCaps:null, futOrderBusy:false, futPendingCid:null,
   // 本地条件单记录（状态机 + 对账）；busy 防重复查询。
   triggers:{rows:[], busy:false, statusFilter:'', supports:true},
   // 通知开关（后端 settings.json 持久化）；busy 防重复保存。
@@ -1034,14 +1039,19 @@ document.querySelectorAll('#sideSeg button').forEach(b=>b.addEventListener('clic
 /* ---------- 账户凭据 / 只读余额 ---------- */
 function renderCreds(list){
   S.creds=list||[];
-  $('credList').innerHTML=S.creds.length?S.creds.map(c=>`
+  $('credList').innerHTML=S.creds.length?S.creds.map(c=>{
+    const tag=c.allow_trading
+      ? '<span class="tag" style="color:#ff8a8a;border-color:#5a2b2b">可交易</span>'
+      : '<span class="tag">只读</span>';
+    return `
     <div class="kv" style="align-items:center">
-      <span class="k">${esc(c.exchange)} ${c.allow_trading?'<span class="tag" style="color:#ff8a8a;border-color:#5a2b2b">可交易</span>':'<span class="tag">只读</span>'} ${c.has_passphrase?'<span class="tag">Passphrase</span>':''}</span>
+      <span class="k">${esc(c.exchange)} ${tag} ${c.has_passphrase?'<span class="tag">Passphrase</span>':''}</span>
       <span class="v" style="display:flex;gap:8px;align-items:center">
         <span style="font-family:ui-monospace,monospace;font-size:12px">${esc(c.api_key_masked)}</span>
         <button class="small" onclick="deleteCred('${c.exchange}')">删除</button>
       </span>
-    </div>`).join(''):'<div class="empty">尚未配置任何交易所密钥。</div>';
+    </div>`;
+  }).join(''):'<div class="empty">尚未配置任何交易所密钥。</div>';
   syncAcctTradeFlag();
   if(S.futures) renderFutures(S.futures);
 }
@@ -1104,6 +1114,8 @@ function posTag(p){
 }
 function renderFutures(d){
   const acc=d.account||{};
+  const caps=TradeFeedbackUI.normalizeCapabilities(d.capabilities||{});
+  S.futuresCaps=caps;
   const accRows=[
     ['钱包余额', acc.total_wallet_balance],
     ['未实现盈亏', acc.total_unrealized_profit],
@@ -1122,7 +1134,8 @@ function renderFutures(d){
 
   const pos=(d.positions||[]).filter(p=>Math.abs(Number(p.position_amt)||0)>1e-12);
   const canTrade=credAllowsTrading();
-  const supportsTrigger=d.supports_trigger!==false;
+  const supportsTrigger=caps.trigger !== false;
+  const amendMeta=TradeFeedbackUI.amendCapabilityMeta(caps.amend);
   const roeSpan=(p)=>{
     const im=Number(p.isolated_margin)||0, up=Number(p.un_realized_profit)||0;
     if(!(im>0)||isNaN(up))return '—';
@@ -1155,7 +1168,7 @@ function renderFutures(d){
       <td>${esc(p.margin_type)}</td>
       <td>${fmtPrice(p.liquidation_price)}</td>
       <td style="white-space:nowrap">
-        <button class="small" ${canTrade&&supportsTrigger?'':'disabled'} title="${supportsTrigger?'设置止损 / 止盈条件单（触发后市价平仓）':'该交易所条件单暂未适配；可手动限价 / 市价平仓'}"
+        <button class="small" ${canTrade&&supportsTrigger?'':'disabled'} title="${supportsTrigger?'设置止损 / 止盈条件单（触发后市价平仓）':'该交易所触发单未适配；可手动限价 / 市价平仓'}"
           onclick="openTriggerOrder('${esc(p.symbol)}','${closeSide}',${qty},${mark},'${esc(p.position_side||'BOTH')}')">止损/止盈</button>
       </td>
     </tr>`;}).join('')
@@ -1180,17 +1193,24 @@ function renderFutures(d){
       <td>${o.reduce_only?'<span class="tag short">是</span>':'<span class="tag">否</span>'}</td>
       <td>${esc(o.status)}</td>
       <td style="white-space:nowrap">
-        <button class="small" ${canTrade?'':'disabled'} title="${canTrade?'撤单':'只读：需开启交易开关'}"
+        <button class="small" ${canTrade&&caps.cancel?'':'disabled'} title="${caps.cancel?(canTrade?'撤单':'只读：需开启交易开关'):'该交易所未接通私有撤单接口'}"
           onclick="cancelFuturesOrder('${esc(o.symbol)}','${esc(o.order_id)}')">撤单</button>
-        <button class="small" ${canTrade&&amendable?'':'disabled'} title="${amendable?'修改限价挂单价格 / 数量':'部分成交或非限价单不支持在线改单'}"
+        <button class="small" ${canTrade&&amendable&&amendMeta.supported?'':'disabled'} title="${amendable?amendMeta.title:'部分成交或非限价单不支持在线改单'}"
           onclick="openAmendOrder('${esc(o.symbol)}','${esc(o.order_id)}',${Number(o.price)||0},${Number(o.orig_qty)||0},'${esc(o.side)}')">改价</button>
       </td>
     </tr>`;}).join('')
     : '<tr><td colspan="12" class="empty">当前无挂单。</td></tr>';
   const futNote=$('futHint');
+  const capParts=[
+    `下单：${caps.place_order?'已接通私有下单':'该交易所未接通私有下单'}`,
+    `撤单：${caps.cancel?'已接通私有撤单':'未接通私有撤单'}`,
+    `改单：${amendMeta.label}`,
+    `触发单：${caps.trigger?'已适配':'未适配'}`,
+    `单号反查：${caps.client_id_lookup?'支持':'不支持'}`,
+  ].join('；');
   futNote.textContent=canTrade
-    ? '合约账户、持仓与挂单为只读查询；撤单 / 改价需点击按钮并在弹窗中二次确认。条件单保存在本地状态机，可在「条件单」表格查看状态与对账；止损 / 止盈条件单仅 Binance 本轮完成请求构造；Gate / OKX 触发单字段未适配，前端将明确提示，不会发送下单请求。'
-    : '当前为只读：需在凭据中勾选允许真实下单/撤单后，撤单 / 改价按钮才可用。';
+    ? `合约账户、持仓与挂单为只读查询；撤单 / 改价需点击按钮并在弹窗中二次确认。能力：${capParts}。条件单保存在本地状态机，可在「条件单」表格查看状态与对账；未适配能力的按钮保持禁用，不会发送下单请求。`
+    : `当前为只读：需在凭据中勾选允许真实下单/撤单后，写操作按钮才可用。能力：${capParts}。`;
   refreshFutOrderForm();
 }
 async function queryFutures(){
@@ -1210,6 +1230,10 @@ async function queryFutures(){
   }
 }
 async function cancelFuturesOrder(symbol, orderId){
+  if(!(S.futuresCaps&&S.futuresCaps.cancel)){
+    notify('撤单未接通','该交易所未接通私有撤单接口，前端不提交请求。','err');
+    return;
+  }
   if(!confirm(`确认撤销合约挂单？\n交易对：${symbol}\n订单号：${orderId}\n撤单不可撤销。`)) return;
   const ex=$('acctExchange').value;
   try{
@@ -1445,7 +1469,8 @@ async function queryTriggers(reconcile){
   try{
     const d=await api(`/api/account/futures/triggers?${params}`);
     S.triggers.rows=d.records||[];
-    S.triggers.supports=d.supports_trigger!==false;
+    const caps=TradeFeedbackUI.normalizeCapabilities(d.capabilities||(S.futures&&S.futures.capabilities)||{});
+    S.triggers.supports=caps.trigger !== false && d.supports_trigger!==false;
     $('trigStatus').innerHTML=d.degraded
       ? '<span style="color:var(--amber)">部分记录对账失败，已保持原状态，未臆造成交</span>'
       : `<span style="color:var(--green)">条件单 ${d.total||0} 条${d.reconciled?'（已对账）':''}</span>`;
@@ -1461,7 +1486,10 @@ async function cancelTrigger(symbol, orderId){
 }
 
 function openAmendOrder(symbol, orderId, price, qty, side){
+  const caps=S.futuresCaps||TradeFeedbackUI.normalizeCapabilities({});
+  const amendMeta=TradeFeedbackUI.amendCapabilityMeta(caps.amend);
   if(!credAllowsTrading()){ notify('只读', '需在凭据中勾选允许真实下单/撤单后才能改单', 'err'); return; }
+  if(!amendMeta.supported){ notify('改单不支持', amendMeta.title, 'err'); return; }
   const body=`
     <div class="kv"><span class="k">订单号</span><span class="v">${esc(orderId)}</span></div>
     <div class="kv"><span class="k">方向 / 数量</span><span class="v">${esc(side)} · ${fmtNum(qty,4)}</span></div>
@@ -1470,7 +1498,7 @@ function openAmendOrder(symbol, orderId, price, qty, side){
     <div style="margin:8px 0"><label>新数量（可选；留空沿用旧量）</label><input id="amendQty" type="number" step="any" value="${qty}"></div>
     <div id="amendPreview" class="mini" style="margin-top:6px"></div>
     <label style="display:flex;gap:6px;align-items:center;margin-top:8px"><input type="checkbox" id="amendConfirm" style="width:auto"> 二次确认：确认按上述价格 / 数量修改挂单</label>
-    <div class="mini" style="margin-top:6px">Binance / Gate 无原生改单，将撤旧单并重新下单，撤旧与下新之间存在成交空档；部分成交订单不支持在线改量。</div>
+    <div class="mini" style="margin-top:6px">${esc(amendMeta.title)}部分成交订单不支持在线改量。</div>
   `;
   modal({title:'修改合约挂单', body, okText:'确认改单', onOk:()=>{
     const np=Number($('amendPrice').value);
@@ -1493,6 +1521,11 @@ function openAmendOrder(symbol, orderId, price, qty, side){
 }
 
 async function submitAmend(symbol, orderId, newPrice, newQty){
+  const caps=S.futuresCaps||TradeFeedbackUI.normalizeCapabilities({});
+  if(!TradeFeedbackUI.amendCapabilityMeta(caps.amend).supported){
+    notify('改单不支持', '该交易所未适配在线改单；请撤旧单后重新下单。', 'err');
+    return;
+  }
   const ex=$('acctExchange').value;
   if(!S.futPendingCid) S.futPendingCid=genCid();
   S.futOrderBusy=true;
@@ -1520,6 +1553,11 @@ async function submitAmend(symbol, orderId, newPrice, newQty){
 }
 
 function openTriggerOrder(symbol, closeSide, qty, markPrice, positionSide){
+  const caps=S.futuresCaps||TradeFeedbackUI.normalizeCapabilities({});
+  if(!caps.trigger){
+    notify('触发单未适配', '该交易所止损 / 止盈条件单未接通；可使用手动限价 / 市价平仓。', 'err');
+    return;
+  }
   if(!credAllowsTrading()){ notify('只读', '需在凭据中勾选允许真实下单后才能提交条件单', 'err'); return; }
   const body=`
     <div class="kv"><span class="k">交易对 / 平仓方向</span><span class="v">${esc(symbol)} · ${esc(closeSide)}</span></div>
@@ -1701,6 +1739,8 @@ function refreshFutOrderForm(){
   const ex=futEx();
   const gate=ex==='gate';
   const okx=ex==='okx';
+  const caps=S.futuresCaps||TradeFeedbackUI.normalizeCapabilities({});
+  const placeSupported=caps.place_order;
   const reduce=$('foReduce').checked;
   const posSide=gate?'BOTH':$('foPosSide').value;
   const conflict=reduce&&posSide!=='BOTH';
@@ -1717,26 +1757,34 @@ function refreshFutOrderForm(){
   $('foReduceWarn').style.display=conflict?'':'none';
 
   const note=$('foDisabledNote');
-  if(!enabled){
+  if(!placeSupported){
+    note.style.display='';
+    note.textContent='该交易所未接通私有下单接口；下单框与提交按钮不可提交。';
+  }else if(!enabled){
     note.style.display='';
     note.textContent='当前未开启真实交易：请在凭据区勾选允许真实下单/撤单后再使用下单表单。';
   }else{
     note.style.display='none';
   }
 
-  const usable=enabled&&!busy&&!conflict;
+  const usable=enabled&&placeSupported&&!busy&&!conflict;
   const ids=gate
     ? ['foSymbol','foSide','foQty','foPrice','foReduce','foConfirm']
     : ['foSymbol','foSide','foQty','foPrice','foPosSide','foReduce','foConfirm'];
   ids.forEach(id=>{ $(id).disabled=!usable; });
   $('foSubmit').disabled=!(usable&&confirmOk&&qtyOk&&priceOk);
   $('foSubmit').textContent=busy?'提交中…':'提交限价单';
+  $('foSubmit').title=placeSupported?'限价 GTC；需凭据、交易开关、二次确认与风控放行':'该交易所未接通私有下单，不可提交。';
 }
 async function submitFuturesOrder(){
   if(S.futOrderBusy) return;
   const ex=$('acctExchange').value;
   const gate=ex==='gate';
   const okx=ex==='okx';
+  if(!(S.futuresCaps&&S.futuresCaps.place_order)){
+    notify('下单未接通','该交易所未接通私有下单接口，前端不提交请求。','err');
+    return;
+  }
   // 同一表单重试复用客户端单号（防双击 / 网络重试重复下单）；成功或幂等命中后清空。
   if(!S.futPendingCid){
     const raw=genCid();
@@ -2074,9 +2122,19 @@ function renderLiveRisk(){
   const el=$('liveRiskLine'); if(!el) return;
   const st=S.live||{};
   const n=Number(st.risk_rejections||0);
+  const rejectText=st.last_signal_reject
+    ? TradeFeedbackUI.signalRejectText(st.last_signal_reject)
+    : '';
+  const parts=[];
+  if(rejectText){
+    parts.push(`最近信号被拒绝：${esc(rejectText)}`);
+  }
   if(n>0 && st.last_risk_block){
+    parts.push(`自动开仓已被风控拦截 <b>${n}</b> 次：${esc(riskReasonText(st.last_risk_block))}`);
+  }
+  if(parts.length){
     el.innerHTML=`<div class="sim-banner" style="border-color:#5a2b2b;color:#ffb3b3;margin-bottom:8px">
-      自动开仓已被风控拦截 <b>${n}</b> 次：${esc(riskReasonText(st.last_risk_block))}
+      ${parts.join('<div class="mini" style="margin-top:4px"></div>')}
       <div class="mini" style="margin-top:4px">风控与手动下单共用同一套限额/熔断；可在「下单」页风控条调整或解除熔断。</div>
     </div>`;
   }else{

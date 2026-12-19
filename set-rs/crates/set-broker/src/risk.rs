@@ -96,6 +96,31 @@ pub enum RiskReason {
     MarginExceedsEquity,
     /// 账户 / 持仓快照因网络、鉴权或读取失败不可用；保守阻止下单，不得按零敞口放行。
     SnapshotUnavailable,
+    /// 信号已过有效期（`expires_at` 早于当前时间）。
+    SignalExpired,
+    /// 同一信号重复注入（相同方向 / 价位 / 来源 / 理由已处理过）。
+    SignalDuplicate,
+}
+
+impl RiskReason {
+    /// 可读的拒绝原因（供本地日志与 Web API 响应展示）。
+    pub fn message(&self) -> &'static str {
+        match self {
+            RiskReason::KillSwitchActive => "一键熔断已开启，禁止新开仓。",
+            RiskReason::OrderNotionalTooLarge => "单笔名义价值超过风控上限。",
+            RiskReason::PositionNotionalTooLarge => "累计持仓名义价值超过风控上限。",
+            RiskReason::DailyLossExceeded => "当日已实现亏损达到上限，禁止新开仓。",
+            RiskReason::InvalidInput(_) => "订单数量或价位不合法。",
+            RiskReason::DuplicateClientOrder => "重复的客户端订单号。",
+            RiskReason::LeverageTooHigh => "杠杆超过风控上限。",
+            RiskReason::PriceDeviationTooLarge => "委托价相对参考价偏离过大。",
+            RiskReason::SlippageTooHigh => "请求滑点超过风控上限。",
+            RiskReason::MarginExceedsEquity => "所需保证金超过账户权益。",
+            RiskReason::SnapshotUnavailable => "账户 / 持仓快照不可用，保守拒绝下单。",
+            RiskReason::SignalExpired => "信号已过有效期，拒绝提交。",
+            RiskReason::SignalDuplicate => "重复信号，拒绝再次提交。",
+        }
+    }
 }
 
 /// 下单前风控请求。`reference_price` 用于市价单名义估算与价格偏离校验。

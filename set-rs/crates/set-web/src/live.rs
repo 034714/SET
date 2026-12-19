@@ -9,11 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use set_broker::TradeRecord;
+use set_broker::{RiskGate, RiskRequest, TradeRecord};
 use set_core::indicators::atr;
 use set_core::model::Bar;
 use set_decision::{parse_ai_decision, system_prompt, user_prompt, ChatMessage};
-use set_engine::{DecisionMapStrategy, EmaStrategy, EngineConfig, LiveEngine, LiveSnapshot};
+use set_engine::{
+    DecisionMapStrategy, EmaStrategy, EngineConfig, LiveEngine, LiveSnapshot, Signal, SOURCE_AI,
+};
 use set_exchange::{ExchangeError, ExchangeId, MarketData, MarketSource, Symbol};
 use tokio::task::JoinHandle;
 
@@ -86,8 +88,10 @@ pub struct LiveStatus {
     pub recent_records: Vec<TradeRecord>,
     /// 自动交易被风控拦截的累计开仓次数。
     pub risk_rejections: u64,
-    /// 最近一次风控拦截原因（Debug）。
+    /// 最近一次风控拦截原因（可读消息 + Debug 变体）。
     pub last_risk_block: Option<String>,
+    /// 最近一次信号拒绝的结构化类别（`kill_switch` / `signal_expired` / `duplicate_signal` 等）。
+    pub last_signal_reject: Option<String>,
 }
 
 struct Running {
@@ -300,16 +304,26 @@ async fn run_loop(
     let mut fail_streak: u32 = 0;
 
     // 自动开仓也走共享风控：熔断/单笔/持仓/当日亏损与手动下单同一套口径。
+    // 复用 broker 的 `RiskManager::check` / `RiskGate` / `RiskReason`，不另起限额逻辑；
     // 账户快照取共享交易日志（含手动单与已同步的自动单）；同一轮批量内刚成交、
     // 尚未同步的持仓至多滞后一根 K 线（轮询 10s、周期通常 ≥1m，影响可忽略）。
     let risk_handle = state.risk.clone();
     let journal_handle = state.journal.clone();
-    engine.set_risk_gate(Box::new(move |order_notional: f64| {
+    let default_qty = engine.configured_qty();
+    engine.set_signal_risk_gate(Box::new(move |sig: &Signal| {
         let account = journal_handle.lock().unwrap().account_snapshot(now_secs());
-        risk_handle
-            .lock()
-            .unwrap()
-            .approve(order_notional, &account)
+        let req = RiskRequest {
+            symbol: sig.symbol.clone(),
+            side: sig.side,
+            qty: sig.quantity.unwrap_or(default_qty),
+            entry: sig.entry,
+            reference_price: sig.entry,
+            leverage: 0.0,
+            requested_slippage_bps: None,
+            min_notional: 0.0,
+            duplicate_client_order_id: false,
+        };
+        risk_handle.lock().unwrap().check(&req, &account)
     }));
 
     while !stop.load(Ordering::Relaxed) {
@@ -399,7 +413,9 @@ async fn run_loop(
                 } else {
                     ai_calls += 1;
                     ai_last_at = Some(now);
-                    match ai_live_decide(&state, &symbol, &interval, &mut engine).await {
+                    match ai_live_decide(&state, source.label(), &symbol, &interval, &mut engine)
+                        .await
+                    {
                         Ok(Some(note)) => {
                             status.lock().unwrap().ai_note = Some(note);
                         }
@@ -460,6 +476,7 @@ async fn run_loop(
         st.ai_last_at = ai_last_at;
         st.risk_rejections = engine.risk_rejections();
         st.last_risk_block = engine.last_risk_block().map(str::to_string);
+        st.last_signal_reject = engine.last_signal_reject().map(|r| r.kind().to_string());
         st.error = None;
         st.updated_at = now;
     }
@@ -541,6 +558,7 @@ fn save_snapshot(path: &Path, engine: &LiveEngine, mode: &str) {
 /// `Ok(None)` 表示当前不满足开仓条件；`Err` 表示调用/解析失败，由调用方回退 EMA。
 async fn ai_live_decide(
     state: &AppState,
+    exchange: &str,
     symbol: &Symbol,
     interval: &str,
     engine: &mut LiveEngine,
@@ -555,7 +573,6 @@ async fn ai_live_decide(
 
     let prompt = user_prompt(&symbol.ccxt(), interval, &format_bars(&recent), &cards);
     let client = state.ai_client();
-    let model = client.config().model.clone();
     let completion = client
         .chat(
             vec![
@@ -570,12 +587,16 @@ async fn ai_live_decide(
     let decision =
         parse_ai_decision(&completion.content).map_err(|e| format!("AI 返回无法解析: {e}"))?;
 
+    let now = now_secs();
+    let expires_at = interval_seconds(interval).map(|secs| now + secs * 2);
+    let model = client.config().model.clone();
+
     state.append_ai_decision(crate::AiDecisionRecord {
-        ts: now_secs(),
+        ts: now,
         source: "live".to_string(),
         symbol: symbol.ccxt(),
         interval: interval.to_string(),
-        model,
+        model: model.clone(),
         action: decision.action.clone(),
         side: decision.side.clone(),
         entry: decision.entry,
@@ -583,6 +604,7 @@ async fn ai_live_decide(
         tp1: decision.tp1,
         tp2: decision.tp2,
         reason: decision.reason.clone(),
+        confidence: decision.confidence,
         raw_excerpt: completion.content.chars().take(500).collect(),
     });
 
@@ -599,11 +621,23 @@ async fn ai_live_decide(
         .copied()
         .unwrap_or(0.0);
 
-    let sig = DecisionMapStrategy::signal_from_decision(&decision, atr_last)
-        .ok_or_else(|| "AI 决策方向无法识别".to_string())?;
-    let reason = sig.reason.clone();
+    let legacy =
+        DecisionMapStrategy::signal_from_decision_with_model(&decision, atr_last, Some(model))
+            .ok_or_else(|| "AI 决策方向无法识别".to_string())?;
+    let reason = legacy.reason.clone();
 
-    if engine.inject_signal(sig) {
+    // 统一信号：携带 source=ai、模型、置信度、生成时间、有效期与理由。
+    let mut sig = legacy.to_signal(exchange, &symbol.compact(), now);
+    sig.confidence = decision.confidence;
+    sig.expires_at = expires_at;
+    if sig.source != SOURCE_AI {
+        sig.source = SOURCE_AI.to_string();
+    }
+
+    // 边界：AI 信号只注入本地引擎 PaperBroker；本函数不持有、也不调用任何真实交易客户端，
+    // 真实合约订单只能由 Web 手动 handler 在凭据开关、二次确认、风控与幂等校验后提交。
+    let outcome = engine.inject_unified(sig, now);
+    if outcome.accepted {
         Ok(Some(format!("AI 信号：{reason}")))
     } else {
         Ok(None)

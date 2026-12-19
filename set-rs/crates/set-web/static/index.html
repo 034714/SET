@@ -298,7 +298,7 @@
   <section id="tab-manual" class="tab">
     <div class="panel">
       <h2>手动下单 / 改价记录</h2>
-      <p class="hint">这里用于记录你手动设定的入场、止损与两档止盈。人工单默认不被 AI 规则自动修正；
+      <p class="hint">这里用于记录你手动设定的入场、止损与两档止盈。人工单默认不被信号校验规则自动修正；
       当前仅写入本地模拟交易日志，<b>不会向交易所发送真实订单</b>。合约真实限价单 / 撤单在图表终端提交，需凭据、交易开关、二次确认与风控放行。</p>
       <div class="grid2">
         <div>
@@ -333,7 +333,7 @@
       <select id="setMode">
         <option value="backtest">回测 Backtest（不接行情/不下单）</option>
         <option value="paper">模拟盘 Paper（本地撮合，默认）</option>
-        <option value="live">实盘 Live（手动合约限价单已接通；AI / 自动实盘未开放）</option>
+        <option value="live">Live 模式标记（不代表 AI / 自动实盘开放；真实手动合约单仍需凭据、交易开关、二次确认、风控与幂等放行）</option>
       </select>
       <label>切换到实盘的确认强度</label>
       <select id="setConfirm">
@@ -350,28 +350,30 @@
 
     <div class="panel" style="max-width:860px">
       <h2>交易所接入状态</h2>
-      <p class="hint">行情（公共 K 线/最新价）开箱即用；私有能力指合约账户查询、限价下单与撤单的<b>签名实现</b>。
-        凭据在终端账户面板加密保存；合约手动下单需交易开关、二次确认与风控同时放行。默认 <code>allow_trading=false</code>，AI 不会自动下单。</p>
+      <p class="hint">行情（公共 K 线/最新价）开箱即用；下表私有能力仅指代码层构造的签名请求与离线单测，<b>未完成真实账户端点联调</b>。
+        凭据在终端账户面板加密保存；合约手动下单需交易开关、二次确认与风控同时放行。默认 <code>allow_trading=false</code>，AI 信号不会自动调用交易所私有接口。</p>
       <div style="overflow-x:auto">
         <table>
-          <thead><tr><th>交易所</th><th>公共行情</th><th>私有签名</th><th>合约权益/下单/撤单</th><th>说明</th></tr></thead>
+          <thead><tr><th>交易所</th><th>公共行情</th><th>私有签名</th><th>下单</th><th>撤单</th><th>改单</th><th>触发单</th><th>单号反查</th><th>说明</th></tr></thead>
           <tbody>
-            <tr><td>Binance 币安</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA256</td><td>合约库层已实现</td><td>USD-M 永续合约；旧公共行情适配不进入合约下单链路</td></tr>
-            <tr><td>Gate.io</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA512</td><td>合约库层已实现</td><td>合约私有接口；公共行情客户端仅用于只读 K 线</td></tr>
-            <tr><td>OKX</td><td class="pos">✓</td><td class="pos">✓ HMAC</td><td>合约库层已实现</td><td>合约私有接口；条件单/改单按现有降级口径处理</td></tr>
-            <tr><td>Bybit</td><td class="pos">✓</td><td class="neg">✗ 待补</td><td>—</td><td>公共行情可用；合约私有接口待补</td></tr>
-            <tr><td>MT5</td><td class="neg">需本地终端</td><td class="neg">无公开 REST</td><td>经本地桥接</td><td>需 MT5 终端 + Python MetaTrader5 桥，见 <a href="https://github.com/034714/SET/blob/feat/rust-full-rewrite/set-rs/docs/MT5_BRIDGE.md" target="_blank" rel="noopener">MT5_BRIDGE.md</a></td></tr>
+            <tr><td>Binance 币安</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA256</td><td class="pos">✓</td><td class="pos">✓</td><td class="amber">降级：撤旧 + 下新</td><td class="pos">✓</td><td class="pos">✓</td><td>USD-M 永续合约；改单无原生接口，由本地编排撤旧单 + 下新单，存在成交空档；旧公共行情适配不进入合约下单链路</td></tr>
+            <tr><td>Gate.io</td><td class="pos">✓</td><td class="pos">✓ HMAC-SHA512</td><td class="pos">✓</td><td class="pos">✓</td><td class="amber">降级：撤旧 + 下新</td><td class="neg">✗</td><td class="neg">✗</td><td>合约私有接口；触发单与客户端单号反查未适配；公共行情客户端仅用于只读 K 线</td></tr>
+            <tr><td>OKX</td><td class="pos">✓</td><td class="pos">✓ HMAC</td><td class="pos">✓</td><td class="pos">✓</td><td class="pos">原生改单</td><td class="neg">✗</td><td class="pos">✓</td><td>合约私有接口；触发单字段未适配；改单走交易所原生 amend</td></tr>
+            <tr><td>Bybit</td><td class="pos">✓</td><td class="neg">✗ 待补</td><td class="neg">✗</td><td class="neg">✗</td><td class="neg">不支持</td><td class="neg">✗</td><td class="neg">✗</td><td>公共行情可用；合约私有接口待补，前端不得提交私有下单请求</td></tr>
+            <tr><td>MT5</td><td class="neg">需本地终端</td><td class="neg">无公开 REST</td><td class="neg">—</td><td class="neg">—</td><td class="neg">—</td><td class="neg">—</td><td class="neg">—</td><td>需 MT5 终端 + Python MetaTrader5 桥，见 <a href="https://github.com/034714/SET/blob/feat/rust-full-rewrite/set-rs/docs/MT5_BRIDGE.md" target="_blank" rel="noopener">MT5_BRIDGE.md</a></td></tr>
           </tbody>
         </table>
       </div>
+      <p class="hint" style="margin-top:10px">上表私有 REST 路径目前仅为代码构造与离线单测，尚未对接真实交易所账户完成端点联调；任何真实限价单 / 撤单仍须在图表终端凭据、交易开关、二次确认、风控与幂等校验全部通过后，由人工逐笔提交。</p>
       <p class="hint" style="margin-top:10px">合规提示：中国大陆对加密货币交易与代币发行融资有严格监管，本系统仅用于行情分析、回测与纸面模拟；
         实盘需自行确认当地法规、配置只读+交易权限（禁止提币）、IP 白名单、限额与熔断。</p>
     </div>
 
     <div class="panel" style="max-width:640px">
-      <h2>AI 下单规则（可逐项关闭 / 调参）</h2>
+      <h2>信号校验规则（可逐项关闭 / 调参）</h2>
       <p class="hint">
-        这些规则作用于 <b>AI 生成的订单</b>；手动下单/改价默认不被自动修正。
+        这些规则作用于 <b>AI 信号价位建议</b>；手动下单/改价默认不被自动修正。
+        AI 结果只进入本地 Paper 闭环或手动填单预览，<b>不会自动调用交易所私有接口</b>。
         关闭后对应约束不再报错或自动改价，仅保留价格为正、数量为正等基础合法性。
       </p>
       <label class="row" style="margin:8px 0;color:var(--txt)">
@@ -407,6 +409,7 @@
 
 <div id="toast" class="toast"></div>
 
+<script src="/static/trade_feedback_ui.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 function toast(msg, isErr){ const t=$('toast'); t.textContent=msg; t.className='toast show'+(isErr?' err':'');
@@ -422,15 +425,8 @@ function fmtPrice(v){
 }
 function esc(s){ return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 
-const SYM_HINT={
-  binance:'币安格式 BTC/USDT（斜杠会自动处理）',
-  bybit:'Bybit 格式 BTC/USDT',
-  okx:'OKX 格式 BTC/USDT',
-  gate:'Gate 原生格式 BTC_USDT（下划线，也可填 BTC/USDT）'
-};
 function updateSymHint(){
-  const ex=$('lvExchange').value;
-  $('lvSymHint').textContent=SYM_HINT[ex]||'';
+  $('lvSymHint').textContent='离线模拟交易对，格式如 BTC/USDT、ETH/USDT；不连接真实交易所行情。';
 }
 
 function switchTab(name){
@@ -450,7 +446,7 @@ async function api(path, opts){
 
 async function loadMode(){
   const d = await api('/api/mode');
-  const map={backtest:['回测','b-backtest'],paper:['模拟盘','b-paper'],live:['实盘','b-live']};
+  const map={backtest:['回测','b-backtest'],paper:['模拟盘','b-paper'],live:['Live 标记','b-live']};
   const [txt,cls]=map[d.mode]||['—',''];
   const b=$('modeBadge'); b.textContent=txt; b.className='badge '+cls;
   const cmap={none:'无确认',single:'单次确认',double:'两次确认'};
@@ -760,6 +756,15 @@ function renderLive(s){
   else { note.textContent='未运行。启动后将用最近约 200 根 K 线预热指标，再逐根推进。'; }
   if(s.last_signal_reason){
     note.innerHTML += ` <span class="muted">｜最近信号：${esc(s.last_signal_reason)}</span>`;
+  }
+  if(s.last_signal_reject){
+    const rejectText=window.TradeFeedbackUI
+      ? TradeFeedbackUI.signalRejectText(s.last_signal_reject)
+      : String(s.last_signal_reject);
+    note.innerHTML += ` <span style="color:var(--amber)">｜信号被拒绝：${esc(rejectText)}</span>`;
+  }
+  if(s.last_risk_block){
+    note.innerHTML += ` <span style="color:var(--red)">｜风控拦截：${esc(String(s.last_risk_block))}</span>`;
   }
   $('lvSummary').innerHTML=stats.map(([k,v])=>
     `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');

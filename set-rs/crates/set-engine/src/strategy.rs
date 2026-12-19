@@ -13,7 +13,12 @@ use set_core::indicators::{atr, ema};
 use set_core::model::Bar;
 use set_decision::AiDecision;
 
-/// 一根 K 线收盘时产生的开仓信号。
+use crate::signal::{Signal, SOURCE_AI, SOURCE_EMA};
+
+/// 一根 K 线收盘时产生的开仓信号（历史兼容结构）。
+///
+/// 新代码应优先使用 [`Signal`]；本结构保留原有构造函数与字段，供策略 trait 与旧测试
+/// 使用，并提供双向转换（[`StrategySignal::to_signal`] / [`StrategySignal::from_signal`]）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StrategySignal {
     pub side: Side,
@@ -29,6 +34,28 @@ pub struct StrategySignal {
     pub tp2: Option<f64>,
     /// 信号来源说明（如 "EMA金叉" / "LLM: ..."），可写入经验卡。
     pub reason: String,
+    /// 信号来源短码：`ema` / `rule` / `ai`（旧调用未设置时按 `ema` 处理）。
+    #[serde(default = "default_source")]
+    pub source: String,
+    /// 模型名称（仅 AI 来源）。
+    #[serde(default)]
+    pub model: Option<String>,
+    /// 数量 / 仓位建议；`None` 使用引擎默认数量。
+    #[serde(default)]
+    pub quantity: Option<f64>,
+    /// 置信度（0~1，可选）。
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    /// 信号生成时间（秒）；0 表示旧信号未携带时间。
+    #[serde(default)]
+    pub created_at: i64,
+    /// 有效期截止时间（秒）；`None` 不设过期约束。
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+fn default_source() -> String {
+    SOURCE_EMA.to_string()
 }
 
 impl StrategySignal {
@@ -42,6 +69,12 @@ impl StrategySignal {
             tp1: None,
             tp2: None,
             reason: reason.into(),
+            source: SOURCE_EMA.to_string(),
+            model: None,
+            quantity: None,
+            confidence: None,
+            created_at: 0,
+            expires_at: None,
         }
     }
 
@@ -63,12 +96,62 @@ impl StrategySignal {
             tp1: Some(tp1),
             tp2: Some(tp2),
             reason: reason.into(),
+            source: SOURCE_AI.to_string(),
+            model: None,
+            quantity: None,
+            confidence: None,
+            created_at: 0,
+            expires_at: None,
         }
     }
 
     /// 是否给出了完整的显式价位（入场/止损/TP1/TP2）。
     pub fn has_full_levels(&self) -> bool {
         self.entry.is_some() && self.sl.is_some() && self.tp1.is_some() && self.tp2.is_some()
+    }
+
+    /// 转换为统一 [`Signal`]；`exchange` / `symbol` / `now` 由调用方按会话上下文补充。
+    pub fn to_signal(&self, exchange: &str, symbol: &str, now: i64) -> Signal {
+        Signal::new(
+            exchange,
+            symbol,
+            self.side,
+            self.entry,
+            self.sl,
+            self.tp1,
+            self.tp2,
+            self.quantity,
+            self.confidence,
+            if self.created_at > 0 {
+                self.created_at
+            } else {
+                now
+            },
+            self.expires_at,
+            self.source.clone(),
+            self.model.clone(),
+            self.reason.clone(),
+            self.atr,
+        )
+    }
+
+    /// 从统一 [`Signal`] 还原历史兼容结构。
+    pub fn from_signal(sig: Signal) -> Self {
+        Self {
+            side: sig.side,
+            atr: sig.atr,
+            entry: sig.entry,
+            sl: sig.stop_loss,
+            tp1: sig.take_profit_1,
+            tp2: sig.take_profit_2,
+            reason: sig.reason,
+            source: sig.source,
+            model: sig.model,
+            quantity: sig.quantity,
+            confidence: sig.confidence,
+            created_at: sig.created_at,
+            expires_at: sig.expires_at,
+        }
     }
 }
 
@@ -242,6 +325,15 @@ impl DecisionMapStrategy {
 
     /// 把一条 AI 决策转换为引擎信号；非开仓动作或方向非法时返回 None。
     pub fn signal_from_decision(d: &AiDecision, atr: f64) -> Option<StrategySignal> {
+        Self::signal_from_decision_with_model(d, atr, None)
+    }
+
+    /// 同上，并附带模型名称（实时 AI 会话传入；离线回放可传 None）。
+    pub fn signal_from_decision_with_model(
+        d: &AiDecision,
+        atr: f64,
+        model: Option<String>,
+    ) -> Option<StrategySignal> {
         if !d.is_entry_action() {
             return None;
         }
@@ -253,6 +345,9 @@ impl DecisionMapStrategy {
             return None;
         };
         let mut sig = StrategySignal::market(side, atr, d.reason.clone());
+        sig.source = SOURCE_AI.to_string();
+        sig.model = model;
+        sig.confidence = d.confidence;
         if let (Some(e), Some(sl), Some(t1), Some(t2)) = (d.entry, d.sl, d.tp1, d.tp2) {
             sig.entry = Some(e);
             sig.sl = Some(sl);

@@ -11,6 +11,7 @@
 pub mod binance;
 pub mod bybit;
 pub mod crypto;
+pub mod draft;
 pub mod futures;
 pub mod gate;
 pub mod gate_futures;
@@ -26,6 +27,9 @@ pub mod types;
 
 pub use binance::BinanceSpot;
 pub use bybit::BybitSpot;
+pub use draft::{
+    capabilities, make_draft, AmendCapability, ExchangeCapabilities, OrderDraft, SignalMetaDraft,
+};
 pub use futures::{
     decode_cursor, encode_cursor, in_time_window, parse_history_time_ms, validate_client_order_id,
     validate_order_precision, BinanceFutures, FuturesAccount, FuturesLeverageResult, FuturesOrder,

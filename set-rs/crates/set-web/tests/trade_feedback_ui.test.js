@@ -155,3 +155,83 @@ test('响应映射：缺失单号、不支持降级与 HTTP 错误兜底文案�
   assert.equal(httpError.confirmed, false);
   assert.equal(httpError.detail, 'HTTP 500');
 });
+
+test('signalRejectText：收录类别映射中文；空值返回空串；未知类别原样回退不抛错', () => {
+  assert.equal(UI.signalRejectText('kill_switch'), '熔断已开启：禁止新开仓');
+  assert.equal(UI.signalRejectText('order_notional_too_large'), '单笔名义价值超过风控上限');
+  assert.equal(UI.signalRejectText('position_notional_too_large'), '累计持仓名义价值超过风控上限');
+  assert.equal(UI.signalRejectText('daily_loss_exceeded'), '当日已实现亏损达到风控上限');
+  assert.equal(UI.signalRejectText('invalid_input'), '信号字段非法或缺失');
+  assert.equal(UI.signalRejectText('duplicate_client_order'), '客户端单号重复（幂等拦截）');
+  assert.equal(UI.signalRejectText('leverage_too_high'), '杠杆倍数超过风控上限');
+  assert.equal(UI.signalRejectText('price_deviation_too_large'), '价格偏离参考价过大');
+  assert.equal(UI.signalRejectText('slippage_too_high'), '预估滑点超过风控上限');
+  assert.equal(UI.signalRejectText('margin_exceeds_equity'), '所需保证金超过账户权益');
+  assert.equal(UI.signalRejectText('snapshot_unavailable'), '账户 / 持仓快照不可用，无法校验风控');
+  assert.equal(UI.signalRejectText('signal_expired'), '信号已超过有效期');
+  assert.equal(UI.signalRejectText('signal_duplicate'), '与近期信号重复，已去重');
+  assert.equal(UI.signalRejectText('not_idle'), '当前已有未平仓持仓或挂单，信号未提交');
+  assert.equal(UI.signalRejectText('duplicate_signal'), '重复信号已被去重拦截');
+
+  assert.equal(UI.signalRejectText(''), '');
+  assert.equal(UI.signalRejectText(null), '');
+  assert.equal(UI.signalRejectText(undefined), '');
+  assert.equal(UI.signalRejectText('future_unknown_kind'), 'future_unknown_kind');
+});
+
+test('amendCapabilityMeta：native / degraded_cancel_replace / unsupported 与缺失值', () => {
+  const native = UI.amendCapabilityMeta('native');
+  assert.equal(native.supported, true);
+  assert.match(native.label, /原生改单/);
+  assert.match(native.title, /原生/);
+
+  const degraded = UI.amendCapabilityMeta('degraded_cancel_replace');
+  assert.equal(degraded.supported, true);
+  assert.match(degraded.label, /降级/);
+  assert.match(degraded.title, /成交空档/);
+
+  const unsupported = UI.amendCapabilityMeta('unsupported');
+  assert.equal(unsupported.supported, false);
+  assert.match(unsupported.label, /不支持/);
+  assert.match(unsupported.title, /撤旧单/);
+
+  const missing = UI.amendCapabilityMeta(null);
+  assert.equal(missing.supported, false);
+  assert.equal(missing.label, '不支持改单');
+
+  const garbage = UI.amendCapabilityMeta('whatever');
+  assert.equal(garbage.supported, false);
+});
+
+test('normalizeCapabilities：缺失 / 非法字段回退为不支持；amend 缺失回退 unsupported；不改写入参', () => {
+  const full = UI.normalizeCapabilities({
+    place_order: true, cancel: true, amend: 'native', trigger: true, client_id_lookup: true,
+  });
+  assert.deepEqual(full, {
+    place_order: true, cancel: true, amend: 'native', trigger: true, client_id_lookup: true,
+  });
+
+  const empty = UI.normalizeCapabilities({});
+  assert.deepEqual(empty, {
+    place_order: false, cancel: false, amend: 'unsupported', trigger: false, client_id_lookup: false,
+  });
+
+  const nullInput = UI.normalizeCapabilities(null);
+  assert.deepEqual(nullInput, {
+    place_order: false, cancel: false, amend: 'unsupported', trigger: false, client_id_lookup: false,
+  });
+
+  const coerced = UI.normalizeCapabilities({
+    place_order: 'yes', cancel: 1, amend: 'degraded_cancel_replace', trigger: 0, client_id_lookup: null,
+  });
+  assert.deepEqual(coerced, {
+    place_order: false, cancel: false, amend: 'degraded_cancel_replace', trigger: false, client_id_lookup: false,
+  });
+
+  const badAmend = UI.normalizeCapabilities({ amend: 'weird' });
+  assert.equal(badAmend.amend, 'unsupported');
+
+  const src = { place_order: true, amend: 'native' };
+  UI.normalizeCapabilities(src);
+  assert.deepEqual(src, { place_order: true, amend: 'native' });
+});

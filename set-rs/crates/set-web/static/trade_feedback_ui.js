@@ -89,6 +89,88 @@
   }
 
   /**
+   * 信号拒绝类别 → 中文可读原因。
+   * 后端 `/api/live/status.status.last_signal_reject` 返回机器可读类别字符串；
+   * 未收录的类别原样返回，不伪造成功，也不抛错。
+   */
+  const SIGNAL_REJECT_TEXT = {
+    kill_switch: '熔断已开启：禁止新开仓',
+    order_notional_too_large: '单笔名义价值超过风控上限',
+    position_notional_too_large: '累计持仓名义价值超过风控上限',
+    daily_loss_exceeded: '当日已实现亏损达到风控上限',
+    invalid_input: '信号字段非法或缺失',
+    duplicate_client_order: '客户端单号重复（幂等拦截）',
+    leverage_too_high: '杠杆倍数超过风控上限',
+    price_deviation_too_large: '价格偏离参考价过大',
+    slippage_too_high: '预估滑点超过风控上限',
+    margin_exceeds_equity: '所需保证金超过账户权益',
+    snapshot_unavailable: '账户 / 持仓快照不可用，无法校验风控',
+    signal_expired: '信号已超过有效期',
+    signal_duplicate: '与近期信号重复，已去重',
+    not_idle: '当前已有未平仓持仓或挂单，信号未提交',
+    duplicate_signal: '重复信号已被去重拦截',
+  };
+
+  function signalRejectText(kind) {
+    const k = String(kind == null ? '' : kind).trim();
+    if (!k) return '';
+    return SIGNAL_REJECT_TEXT[k] || k;
+  }
+
+  /**
+   * 改单能力元信息。
+   * 返回 `{ supported, label, title }`：
+   * - `native`：交易所原生改单；
+   * - `degraded_cancel_replace`：撤旧单 + 下新单，存在成交空档，需人工核对；
+   * - `unsupported`（缺失 / 非法值）：不支持在线改单。
+   */
+  function amendCapabilityMeta(cap) {
+    const v = String(cap == null ? '' : cap).trim().toLowerCase();
+    if (v === 'native') {
+      return {
+        supported: true,
+        label: '原生改单',
+        title: '交易所原生支持修改挂单价格 / 数量。',
+      };
+    }
+    if (v === 'degraded_cancel_replace') {
+      return {
+        supported: true,
+        label: '降级撤旧下新',
+        title: '无原生改单：将撤销旧单并重新下单；撤旧与下新之间存在成交空档，需人工核对委托。',
+      };
+    }
+    return {
+      supported: false,
+      label: '不支持改单',
+      title: '该交易所未适配在线改单；如需调整价格 / 数量，请撤旧单后重新下单。',
+    };
+  }
+
+  /** 布尔字段安全归一化：仅 `true` 视为支持，其余（缺失 / null / 非法）一律 false。 */
+  function boolCap(v) {
+    return v === true;
+  }
+
+  /**
+   * 能力对象归一化。缺失 / 非法字段安全回退为不支持布尔值；
+   * `amend` 缺失或非法回退 `unsupported`。不修改入参对象。
+   */
+  function normalizeCapabilities(input) {
+    const src = input && typeof input === 'object' ? input : {};
+    const amend = amendCapabilityMeta(src.amend);
+    return {
+      place_order: boolCap(src.place_order),
+      cancel: boolCap(src.cancel),
+      amend: amend.supported
+        ? String(src.amend).trim().toLowerCase()
+        : 'unsupported',
+      trigger: boolCap(src.trigger),
+      client_id_lookup: boolCap(src.client_id_lookup),
+    };
+  }
+
+  /**
    * 后端响应 → 前端反馈映射。
    * 返回 { kind, level, confirmed, supported, title, detail }：
    * - confirmed=false 表示委托状态未确认成功，界面不得展示绿色成功；
@@ -188,5 +270,8 @@
     valuesUnchanged: valuesUnchanged,
     sideLabel: sideLabel,
     classifyResponse: classifyResponse,
+    signalRejectText: signalRejectText,
+    amendCapabilityMeta: amendCapabilityMeta,
+    normalizeCapabilities: normalizeCapabilities,
   };
 });

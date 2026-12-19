@@ -23,11 +23,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use set_exchange::{
-    parse_history_time_ms, validate_client_order_id, validate_order_precision,
-    validate_trigger_req, BinanceFutures, ExchangeError, ExchangeId, FuturesAccount, FuturesOrder,
-    FuturesOrderReceipt, FuturesTrade, FuturesTrading, GateFutures, HistoryPage, HistoryQuery,
-    MarketData, MarketSource, OkxFutures, OrderFilters, PositionRisk, PrivateConfig, Symbol,
-    TriggerKind, TriggerOrderReq,
+    capabilities, make_draft, parse_history_time_ms, validate_client_order_id,
+    validate_order_precision, validate_trigger_req, BinanceFutures, ExchangeError, ExchangeId,
+    FuturesAccount, FuturesOrder, FuturesOrderReceipt, FuturesTrade, FuturesTrading, GateFutures,
+    HistoryPage, HistoryQuery, MarketData, MarketSource, OkxFutures, OrderDraft, OrderFilters,
+    PositionRisk, PrivateConfig, SignalMetaDraft, Symbol, TriggerKind, TriggerOrderReq,
 };
 
 use set_broker::{
@@ -41,7 +41,7 @@ use set_decision::{
     parse_ai_decision, system_prompt, user_prompt, CardStore, ChatMessage, ExperienceCard,
     LlmClient, LlmConfig,
 };
-use set_engine::{BacktestRunner, EngineConfig};
+use set_engine::{BacktestRunner, EngineConfig, Signal};
 
 mod credentials;
 mod idem_store;
@@ -162,6 +162,9 @@ pub struct AiDecisionRecord {
     pub tp1: Option<f64>,
     pub tp2: Option<f64>,
     pub reason: String,
+    /// AI 决策置信度（0~1，可选；旧记录缺失时为 None）。
+    #[serde(default)]
+    pub confidence: Option<f64>,
     pub raw_excerpt: String,
 }
 
@@ -1251,6 +1254,7 @@ async fn run_ai_analysis(
         tp1: decision.tp1,
         tp2: decision.tp2,
         reason: decision.reason.clone(),
+        confidence: decision.confidence,
         raw_excerpt: completion.content.chars().take(500).collect(),
     });
 
@@ -2198,6 +2202,8 @@ async fn account_futures(State(st): State<AppState>, Query(q): Query<FuturesQ>) 
         .await
         .map_err(|e| map_futures_err(e, &ex))?;
     st.logger.account_status(&ex, "ready");
+    // 私有合约能力枚举：未适配交易所全部为 false，后端不得宣称可交易。
+    let caps = capabilities(&ex);
     // 当日已实现盈亏：best-effort 只读查询；失败返回 null 并打降级标记，不阻断账户概览。
     let now_ms = now_secs() as u64 * 1000;
     let (realized_pnl_today, pnl_degraded) = match client.realized_pnl_today(now_ms).await {
@@ -2208,14 +2214,59 @@ async fn account_futures(State(st): State<AppState>, Query(q): Query<FuturesQ>) 
         "exchange": ex,
         "read_only": true,
         "trading_enabled": trading_enabled,
-        // 条件单（止损 / 止盈）是否支持；仅 Binance 本轮完成请求构造，Gate / OKX 显式未适配。
-        "supports_trigger": ex == "binance",
+        // 向后兼容字段：条件单（止损 / 止盈）是否支持；仅 Binance 本轮完成请求构造。
+        "supports_trigger": caps.trigger,
+        "capabilities": {
+            "place_order": caps.place_order,
+            "cancel": caps.cancel,
+            "amend": caps.amend,
+            "trigger": caps.trigger,
+            "client_id_lookup": caps.client_id_lookup,
+        },
         "account": account,
         "positions": positions,
         "open_orders": open_orders,
         "realized_pnl_today": realized_pnl_today,
         "realized_pnl_degraded": pnl_degraded,
     }))
+}
+
+/// 把引擎统一信号映射为合约订单草稿。
+///
+/// 草稿只承载方向 / 数量 / 价格 / 减仓标记 / 客户端单号与信号元数据，**不发送网络请求、
+/// 不持有签名凭据**。真实合约下单必须经过凭据交易开关、人工二次确认、风控闸门与幂等
+/// 校验后，由既有手动 handler 提交；信号层不得绕过这些路径。
+#[allow(dead_code)] // 草稿映射辅助：供后续手动下单预览 / 复盘接口复用，离线单测已覆盖。
+fn draft_from_signal(
+    exchange: &str,
+    sig: &Signal,
+    qty: f64,
+    price: Option<f64>,
+    reduce_only: bool,
+    client_order_id: Option<String>,
+) -> Result<OrderDraft, ExchangeError> {
+    let side = match sig.side {
+        Side::Long => "BUY",
+        Side::Short => "SELL",
+    };
+    let meta = SignalMetaDraft {
+        source: sig.source.clone(),
+        model: sig.model.clone(),
+        confidence: sig.confidence,
+        reason: sig.reason.clone(),
+        created_at: sig.created_at,
+        expires_at: sig.expires_at,
+    };
+    make_draft(
+        exchange,
+        &sig.symbol,
+        side,
+        qty,
+        price,
+        reduce_only,
+        client_order_id,
+        meta,
+    )
 }
 
 /// 只读查询历史委托（`allOrders`）或历史成交（`userTrades`）：时间区间 + 游标分页。
@@ -4674,6 +4725,7 @@ mod ai_persist_tests {
             tp1: Some(61000.0),
             tp2: None,
             reason: "test".into(),
+            confidence: Some(0.6),
             raw_excerpt: "raw".into(),
         };
         assert_eq!(st.append_ai_decision(rec.clone()), 1);
@@ -4695,6 +4747,68 @@ mod ai_persist_tests {
 }
 
 #[cfg(test)]
+mod signal_draft_tests {
+    use super::*;
+
+    fn ai_signal() -> Signal {
+        Signal::new(
+            "binance",
+            "BTCUSDT",
+            Side::Long,
+            Some(100.0),
+            Some(98.0),
+            Some(102.0),
+            Some(104.0),
+            Some(0.1),
+            Some(0.8),
+            1_700_000_000,
+            Some(1_700_000_900),
+            "ai",
+            Some("model-x".to_string()),
+            "AI做多",
+            1.0,
+        )
+    }
+
+    #[test]
+    fn draft_maps_long_signal_to_buy_and_keeps_meta() {
+        let draft = draft_from_signal(
+            "binance",
+            &ai_signal(),
+            0.1,
+            Some(100.0),
+            false,
+            Some("set-1".to_string()),
+        )
+        .unwrap();
+        assert_eq!(draft.side, "BUY");
+        assert_eq!(draft.qty, 0.1);
+        assert_eq!(draft.price, Some(100.0));
+        assert!(!draft.reduce_only);
+        assert_eq!(draft.signal.source, "ai");
+        assert_eq!(draft.signal.model, Some("model-x".to_string()));
+        assert_eq!(draft.signal.confidence, Some(0.8));
+        assert!(draft.signal.expires_at.is_some());
+    }
+
+    #[test]
+    fn draft_maps_short_signal_to_sell() {
+        let mut sig = ai_signal();
+        sig.side = Side::Short;
+        let draft = draft_from_signal("okx", &sig, 0.2, None, true, None).unwrap();
+        assert_eq!(draft.side, "SELL");
+        assert!(draft.reduce_only);
+        assert_eq!(draft.exchange, "okx");
+    }
+
+    #[test]
+    fn unsupported_exchange_reports_no_private_trading() {
+        let caps = capabilities("bybit");
+        assert!(!caps.supports_private_trading());
+        assert!(!caps.place_order && !caps.cancel && !caps.trigger);
+    }
+}
+
 mod futures_order_req_tests {
     use super::*;
 
