@@ -1024,6 +1024,60 @@ mod tests {
     }
 
     #[test]
+    fn invalid_quantity_signal_is_rejected_without_order() {
+        let bars = synth();
+        let mut live = LiveEngine::new(
+            EngineConfig::default(),
+            Box::new(EmaStrategy::new(9, 21, 14)),
+        );
+        live.warmup_history(&bars);
+
+        let now = bars.last().unwrap().time;
+        let mut sig = ai_signal(now, None);
+        sig.quantity = Some(f64::NAN);
+        let outcome = live.inject_unified(sig, now);
+
+        assert!(!outcome.accepted);
+        assert!(matches!(
+            outcome.reject,
+            Some(SignalReject::InvalidInput(
+                set_broker::OrderInputError::NonFiniteQty
+            ))
+        ));
+        assert!(live.pending_signal().is_none());
+        assert!(live.broker().fills.is_empty());
+        assert!(live.broker().position.is_none());
+        assert_eq!(live.signals_count(), 0);
+    }
+
+    #[test]
+    fn invalid_price_signal_is_rejected_without_order() {
+        let bars = synth();
+        let mut live = LiveEngine::new(
+            EngineConfig::default(),
+            Box::new(EmaStrategy::new(9, 21, 14)),
+        );
+        live.warmup_history(&bars);
+
+        let now = bars.last().unwrap().time;
+        let mut sig = ai_signal(now, None);
+        sig.entry = Some(-1.0);
+        let outcome = live.inject_unified(sig, now);
+
+        assert!(!outcome.accepted);
+        assert!(matches!(
+            outcome.reject,
+            Some(SignalReject::InvalidInput(
+                set_broker::OrderInputError::NonPositivePrice
+            ))
+        ));
+        assert!(live.pending_signal().is_none());
+        assert!(live.broker().fills.is_empty());
+        assert!(live.broker().position.is_none());
+        assert_eq!(live.signals_count(), 0);
+    }
+
+    #[test]
     fn duplicate_signal_is_rejected() {
         let bars = synth();
         let mut live = LiveEngine::new(
