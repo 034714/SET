@@ -45,6 +45,7 @@ test('rust-embed 目录中的入口页面、图表库与 UI 纯函数模块均�
     'submit_state_ui.js',
     'paper_state_ui.js',
     'trade_feedback_ui.js',
+    'review_ui.js',
   ];
   for (const file of expected) {
     assert.ok(fs.existsSync(path.join(staticDir, file)), `缺少前端资源: ${file}`);

@@ -148,6 +148,7 @@ TradingView lightweight-charts，提供 K 线/成交量、MA/EMA/BOLL 与 MACD/R
 后端事件经通知出口推送 toast，授权后再发浏览器系统通知；手动下单带前端提交锁与 `client_order_id` 幂等去重。截图见 `docs/screenshots/terminal-*.png`。
 信号口径（仅收盘 K 线触发、下根开盘成交、同根双触保守按止损）见
 [`docs/SIGNAL_SEMANTICS.md`](docs/SIGNAL_SEMANTICS.md)；
+交易所私有能力与离线缺口见 [`docs/EXCHANGE_GAP.md`](docs/EXCHANGE_GAP.md)；
 托盘后台/重连/告警与可靠性边界见 [`docs/BACKGROUND_TRAY.md`](docs/BACKGROUND_TRAY.md)；
 Windows 打包（cargo/Tauri，非 PyInstaller）见 [`docs/PACKAGING_WINDOWS.md`](docs/PACKAGING_WINDOWS.md)。
 公共行情与本地模拟为默认演示；合约账户查询、手动限价下单/撤单依赖已配置凭据、交易开关与风控放行。真实成交回填、私有实时成交流、AI 自动下单和 MT5 桥接仍未实现。

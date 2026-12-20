@@ -47,6 +47,7 @@ mod credentials;
 mod idem_store;
 mod live;
 mod logging;
+pub mod mt5;
 pub mod notify;
 pub mod reconcile;
 mod sim;

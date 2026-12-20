@@ -13,7 +13,7 @@ use crate::types::{Account, Side};
 use crate::validation::validate_order_inputs;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RiskLimits {
     /// 单笔订单名义价值上限（按入场价 × 数量）。

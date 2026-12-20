@@ -13,6 +13,9 @@ pub mod intent;
 pub mod journal;
 pub mod mode;
 pub mod paper;
+pub mod recovery;
+pub mod replay;
+pub mod review;
 pub mod risk;
 pub mod rules;
 pub mod types;
@@ -27,6 +30,9 @@ pub use paper::{
     ExecutionCosts, ExitAdvance, ExitReason, ExitRecord, FundingConfig, MarginConfig, MarginMode,
     PaperBroker, Position, SlippageModel,
 };
+pub use recovery::{NetworkErrorClass, RecoveryReport, RetryPolicy, RiskSnapshot};
+pub use replay::{seeded_bars, ReplayCursor};
+pub use review::{NewSignal, ReviewJournal, ReviewStatus, ReviewSummary, SignalReviewRecord};
 pub use risk::{
     RiskDecision, RiskError, RiskGate, RiskLimits, RiskManager, RiskReason, RiskRejection,
     RiskRequest,
