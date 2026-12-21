@@ -186,6 +186,26 @@ impl ReviewJournal {
         true
     }
 
+    /// 提交后把交易所/模拟订单号绑定到已接受的复盘记录（挂单等待成交时）。
+    /// 已平仓或已拒绝的记录不再绑定。
+    pub fn bind_order(&mut self, id: u64, order_id: u64) -> bool {
+        let Some(record) = self.records.iter_mut().find(|record| record.id == id) else {
+            return false;
+        };
+        if matches!(record.status, ReviewStatus::Closed | ReviewStatus::Rejected) {
+            return false;
+        }
+        record.order_id = Some(order_id);
+        true
+    }
+
+    /// 按订单号查找复盘记录（成交 / 平仓回填用）。
+    pub fn find_by_order_id(&self, order_id: u64) -> Option<&SignalReviewRecord> {
+        self.records
+            .iter()
+            .find(|record| record.order_id == Some(order_id))
+    }
+
     /// 记录成交委托号与开仓时间。
     pub fn fill(&mut self, id: u64, order_id: u64, opened_time: i64) -> bool {
         let Some(record) = self.records.iter_mut().find(|record| record.id == id) else {
@@ -317,6 +337,20 @@ mod tests {
         assert_eq!(summary.closed, 1);
         assert_eq!(summary.wins, 1);
         assert_eq!(summary.losses, 0);
+    }
+
+    #[test]
+    fn bind_order_links_pending_record_and_find_by_order_id() {
+        let mut journal = ReviewJournal::new();
+        let id = journal.record(sample_signal());
+        assert!(journal.accept(id));
+        assert!(journal.bind_order(id, 42));
+        assert_eq!(journal.find_by_order_id(42).unwrap().id, id);
+        // 已平仓记录不再绑定。
+        assert!(journal.fill(id, 42, 1002));
+        assert!(journal.close(id, 107.0, 1090, "take_profit_1", 1.4));
+        assert!(!journal.bind_order(id, 99));
+        assert!(journal.find_by_order_id(99).is_none());
     }
 
     #[test]

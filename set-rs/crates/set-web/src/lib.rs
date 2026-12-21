@@ -32,8 +32,8 @@ use set_exchange::{
 
 use set_broker::{
     Account, AmendError, CloseError, ExecutionCosts, Fill, FundingConfig, LiveConfirm,
-    MarginConfig, MarginMode, Order, OrderKind, PaperBroker, RiskLimits, RiskManager, RulePolicy,
-    Side, SlippageModel, TradeJournal, TradeRecord, TradingMode,
+    MarginConfig, MarginMode, NewSignal, Order, OrderKind, PaperBroker, ReviewJournal, RiskLimits,
+    RiskManager, RulePolicy, Side, SlippageModel, TradeJournal, TradeRecord, TradingMode,
 };
 use set_core::model::Bar;
 use set_data::{BarSource, CsvBarSource};
@@ -102,6 +102,8 @@ pub struct AppState {
     pub reconcile: Arc<Mutex<ReconcileRuntime>>,
     /// MT5 本地桥接配置（mt5_config.json；仅保存终端路径/账号/加密凭据引用，不连接）。
     pub mt5_config: Arc<Mutex<mt5::Mt5Config>>,
+    /// 信号复盘账本（review.json；手动模拟单的信号→风控→成交→平仓生命周期）。
+    pub review: Arc<Mutex<ReviewJournal>>,
 }
 
 /// 对账后台运行状态：`interval_secs=0` 表示关闭；其余字段记录最近一次只读对账结果。
@@ -369,6 +371,20 @@ impl AppState {
             }
         }
 
+        // 信号复盘账本：重启后恢复手动模拟单的信号/成交/平仓记录；损坏时重建空表。
+        let mut review = ReviewJournal::new();
+        let review_path = data_dir.join("review.json");
+        if let Ok(text) = std::fs::read_to_string(&review_path) {
+            match serde_json::from_str::<ReviewJournal>(&text) {
+                Ok(j) => review = j,
+                Err(e) => {
+                    eprintln!("复盘账本损坏，备份后重建: {e}");
+                    let backup = data_dir.join("review.json.bak");
+                    let _ = std::fs::rename(&review_path, &backup);
+                }
+            }
+        }
+
         let state = Self {
             cards,
             journal: Arc::new(Mutex::new(journal)),
@@ -400,6 +416,7 @@ impl AppState {
                 applied_count: 0,
             })),
             mt5_config: Arc::new(Mutex::new(mt5_config)),
+            review: Arc::new(Mutex::new(review)),
         };
         let credential_count = state.credentials.lock().unwrap().list_masked().len();
         state.logger.config_loaded(
@@ -450,6 +467,21 @@ impl AppState {
             let _ = std::fs::remove_file(&target);
             let _ = std::fs::rename(&tmp, &target);
         }
+    }
+
+    /// 持久化信号复盘账本（整表原子写；写盘失败只记录日志，不阻断主流程）。
+    fn save_review(&self) {
+        let review = self.review.lock().unwrap();
+        let Ok(text) = serde_json::to_string_pretty(&*review) else {
+            eprintln!("复盘账本序列化失败（不阻断下单）");
+            return;
+        };
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let target = self.data_dir.join("review.json");
+        let tmp = self.data_dir.join("review.json.tmp");
+        let _ = std::fs::write(&tmp, text);
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::rename(&tmp, &target);
     }
 
     /// 追加一条 AI 决策记录（内存 + jsonl 持久化），返回当前总条数。
@@ -614,30 +646,72 @@ impl AppState {
         let _ = std::fs::rename(&tmp, &target);
     }
 
-    /// 把一根已收盘 K 线喂入手动 PaperBroker；新产生的平仓事件同步到交易日志。
+    /// 把一根已收盘 K 线喂入手动 PaperBroker；新产生的成交/平仓事件同步到交易日志与复盘账本。
     fn advance_paper_broker(&self, bar: &Bar) {
-        let new_exits = {
+        let (new_exits, new_fills) = {
             let mut broker = self.paper.lock().unwrap();
             let before = broker.exits.len();
-            broker.on_bar(bar);
-            broker.exits[before..].to_vec()
+            let fills = broker.on_bar(bar);
+            let exits = broker.exits[before..].to_vec();
+            (exits, fills)
         };
-        if new_exits.is_empty() {
+        if new_fills.is_empty() && new_exits.is_empty() {
             return;
         }
-        {
-            let mut journal = self.journal.lock().unwrap();
-            for exit in new_exits {
-                journal.close(
-                    exit.order_id,
-                    exit.price,
-                    exit.time,
-                    exit.reason.as_str().to_string(),
-                    exit.net_r,
-                );
+        if !new_fills.is_empty() {
+            let pending: Vec<(u64, u64, i64)> = {
+                let review = self.review.lock().unwrap();
+                new_fills
+                    .iter()
+                    .filter_map(|fill| {
+                        review
+                            .find_by_order_id(fill.order_id)
+                            .map(|record| (record.id, fill.order_id, fill.time))
+                    })
+                    .collect()
+            };
+            let mut review = self.review.lock().unwrap();
+            for (id, order_id, time) in pending {
+                review.fill(id, order_id, time);
             }
         }
-        self.save_journal();
+        if !new_exits.is_empty() {
+            {
+                let mut journal = self.journal.lock().unwrap();
+                for exit in &new_exits {
+                    journal.close(
+                        exit.order_id,
+                        exit.price,
+                        exit.time,
+                        exit.reason.as_str().to_string(),
+                        exit.net_r,
+                    );
+                }
+            }
+            let closed: Vec<(u64, f64, i64, String, f64)> = {
+                let review = self.review.lock().unwrap();
+                new_exits
+                    .iter()
+                    .filter_map(|exit| {
+                        review.find_by_order_id(exit.order_id).map(|record| {
+                            (
+                                record.id,
+                                exit.price,
+                                exit.time,
+                                exit.reason.as_str().to_string(),
+                                exit.net_r,
+                            )
+                        })
+                    })
+                    .collect()
+            };
+            let mut review = self.review.lock().unwrap();
+            for (id, price, time, reason, net_r) in closed {
+                review.close(id, price, time, reason, net_r);
+            }
+            self.save_journal();
+        }
+        self.save_review();
         self.save_paper();
     }
 }
@@ -790,6 +864,25 @@ async fn paper_state(State(st): State<AppState>) -> ApiResult {
         "pending_count": broker.pending_count(),
         "open_qty": broker.open_qty(),
     }))
+}
+
+/// 信号复盘账本：返回全部记录与按状态/盈亏分类的摘要。
+async fn review_state(State(st): State<AppState>) -> ApiResult {
+    let review = st.review.lock().unwrap();
+    ok(json!({
+        "records": review.records(),
+        "summary": review.summary(),
+    }))
+}
+
+/// 清空复盘账本并删除本地文件（仅离线复盘，不影响模拟持仓与交易日志）。
+async fn review_clear(State(st): State<AppState>) -> ApiResult {
+    {
+        let mut review = st.review.lock().unwrap();
+        *review = ReviewJournal::new();
+    }
+    st.save_review();
+    ok(json!({ "ok": true, "summary": ReviewJournal::new().summary() }))
 }
 
 #[derive(Deserialize, Default)]
@@ -1580,7 +1673,29 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
 
     // 风控前置校验：熔断始终生效；名义/持仓/当日亏损限额可在设置中开关。
     let now = now_secs();
+    let symbol = req.symbol.trim().to_string();
     let order_notional = req.qty * req.entry;
+
+    // 先登记复盘记录，风控拒绝时可在复盘账本看到拒绝原因。
+    let review_id = {
+        let mut review = st.review.lock().unwrap();
+        review.record(NewSignal {
+            source: "manual".to_string(),
+            model: None,
+            symbol: symbol.clone(),
+            side,
+            entry: Some(req.entry),
+            stop_loss: req.sl,
+            take_profit_1: req.tp1,
+            take_profit_2: req.tp2,
+            quantity: Some(req.qty),
+            confidence: None,
+            reason: "手动模拟下单".to_string(),
+            created_at: now,
+            expires_at: None,
+        })
+    };
+
     let account = {
         let journal = st.journal.lock().unwrap();
         let mut account = journal.account_snapshot(now);
@@ -1590,10 +1705,15 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
     };
     if let Err(e) = st.risk.lock().unwrap().approve(order_notional, &account) {
         let rejection = e.rejection();
+        {
+            let mut review = st.review.lock().unwrap();
+            review.reject(review_id, "risk", rejection.message.clone());
+        }
+        st.save_review();
         st.logger.rejected(
             "risk",
             &[
-                ("symbol", req.symbol.trim().to_string()),
+                ("symbol", symbol.clone()),
                 ("order_notional", order_notional.to_string()),
             ],
         );
@@ -1611,8 +1731,11 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
             })),
         ));
     }
-
-    let symbol = req.symbol.trim().to_string();
+    {
+        let mut review = st.review.lock().unwrap();
+        review.accept(review_id);
+    }
+    st.save_review();
     let order = Order::new(
         0,
         symbol.clone(),
@@ -1628,10 +1751,24 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
     let order_id = {
         let mut broker = st.paper.lock().unwrap();
         if broker.has_position() {
+            {
+                let mut review = st.review.lock().unwrap();
+                review.reject(
+                    review_id,
+                    "position",
+                    "本地模拟已有持仓，请先平仓后再开新仓",
+                );
+            }
+            st.save_review();
             return Err(bad("本地模拟已有持仓，请先平仓后再开新仓"));
         }
         broker.submit(order)
     };
+    {
+        let mut review = st.review.lock().unwrap();
+        review.bind_order(review_id, order_id);
+    }
+    st.save_review();
 
     let bar = Bar::new(
         now,
@@ -1651,6 +1788,13 @@ async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq
             .find(|fill| fill.order_id == order_id)
             .cloned()
     };
+    if let Some(fill) = &fill {
+        {
+            let mut review = st.review.lock().unwrap();
+            review.fill(review_id, order_id, fill.time);
+        }
+        st.save_review();
+    }
     // 提交/成交后立即落盘，重启后恢复挂单与持仓。
     st.save_paper();
 
@@ -1788,6 +1932,19 @@ async fn close_trade(
             journal.close(id, exit, now, outcome.clone(), net_r);
         }
         st.save_journal();
+        {
+            let rid = st
+                .review
+                .lock()
+                .unwrap()
+                .find_by_order_id(id)
+                .map(|record| record.id);
+            if let Some(rid) = rid {
+                let mut review = st.review.lock().unwrap();
+                review.close(rid, exit, now, outcome.clone(), net_r);
+            }
+        }
+        st.save_review();
         let record = st
             .journal
             .lock()
@@ -1806,11 +1963,25 @@ async fn close_trade(
     }
 
     let mut journal = st.journal.lock().unwrap();
-    match journal.close_manual(id, exit, now, outcome) {
+    match journal.close_manual(id, exit, now, outcome.clone()) {
         Ok(rec) => {
+            let net_r = rec.net_r.unwrap_or(0.0);
             let rec = rec.clone();
             drop(journal);
             st.save_journal();
+            {
+                let rid = st
+                    .review
+                    .lock()
+                    .unwrap()
+                    .find_by_order_id(id)
+                    .map(|record| record.id);
+                if let Some(rid) = rid {
+                    let mut review = st.review.lock().unwrap();
+                    review.close(rid, exit, now, outcome, net_r);
+                }
+            }
+            st.save_review();
             ok(json!({
                 "ok": true,
                 "record": rec,
@@ -4500,6 +4671,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/trades", get(list_trades))
         .route("/api/trades/summary", get(trades_summary))
         .route("/api/paper/state", get(paper_state))
+        .route("/api/review", get(review_state))
+        .route("/api/review/clear", post(review_clear))
         .route("/api/mode", get(get_mode).post(set_mode))
         .route("/api/rules", get(get_rules).post(set_rules))
         .route("/api/risk", get(get_risk).post(set_risk))
@@ -4690,6 +4863,108 @@ mod paper_broker_loop_tests {
         assert_eq!(state_value["pending_count"], 0);
         assert!(state_value["realized_net_r"].is_number());
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn manual_order_risk_reject_records_rejected_review() {
+        let dir = temp_dir("review-risk");
+        let st = AppState::load(dir.clone());
+        st.risk.lock().unwrap().kill();
+        let order_req = ManualOrderReq {
+            symbol: "BTC/USDT".to_string(),
+            side: "long".to_string(),
+            kind: Some("market".to_string()),
+            qty: 0.1,
+            entry: 100.0,
+            sl: Some(95.0),
+            tp1: Some(110.0),
+            tp2: None,
+            client_order_id: None,
+        };
+        let result = manual_order(State(st.clone()), Json(order_req)).await;
+        assert!(result.is_err(), "风控拦截应返回错误");
+
+        let Json(review) = review_state(State(st.clone())).await.expect("review ok");
+        assert_eq!(review["summary"]["rejected"], 1);
+        assert_eq!(review["records"][0]["status"], "rejected");
+        assert_eq!(review["records"][0]["reject_kind"], "risk");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn manual_order_filled_and_closed_review_lifecycle() {
+        let dir = temp_dir("review-lifecycle");
+        let st = AppState::load(dir.clone());
+        let order_req = ManualOrderReq {
+            symbol: "BTC/USDT".to_string(),
+            side: "long".to_string(),
+            kind: Some("market".to_string()),
+            qty: 0.1,
+            entry: 100.0,
+            sl: Some(95.0),
+            tp1: Some(110.0),
+            tp2: None,
+            client_order_id: None,
+        };
+        let Json(order_value) = manual_order(State(st.clone()), Json(order_req))
+            .await
+            .expect("manual order should succeed");
+        assert_eq!(order_value["status"], "filled");
+
+        let Json(review) = review_state(State(st.clone())).await.expect("review ok");
+        assert_eq!(review["summary"]["filled"], 1);
+        assert_eq!(review["records"][0]["status"], "filled");
+        assert_eq!(review["records"][0]["order_id"], 1);
+
+        let close_req = CloseTradeReq {
+            exit_price: Some(105.0),
+            outcome: Some("测试平仓".to_string()),
+        };
+        let _ = close_trade(State(st.clone()), Path(1u64), Json(close_req))
+            .await
+            .expect("close should succeed");
+
+        let Json(review) = review_state(State(st.clone())).await.expect("review ok");
+        assert_eq!(review["summary"]["closed"], 1);
+        assert_eq!(review["records"][0]["status"], "closed");
+        assert!(review["records"][0]["net_r"].is_number());
+
+        // 重启后复盘账本保留。
+        let st2 = AppState::load(dir.clone());
+        let Json(review2) = review_state(State(st2)).await.expect("review ok");
+        assert_eq!(review2["summary"]["closed"], 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn review_clear_resets_and_persists_empty() {
+        let dir = temp_dir("review-clear");
+        let st = AppState::load(dir.clone());
+        let order_req = ManualOrderReq {
+            symbol: "BTC/USDT".to_string(),
+            side: "long".to_string(),
+            kind: Some("market".to_string()),
+            qty: 0.1,
+            entry: 100.0,
+            sl: Some(95.0),
+            tp1: Some(110.0),
+            tp2: None,
+            client_order_id: None,
+        };
+        let _ = manual_order(State(st.clone()), Json(order_req))
+            .await
+            .expect("order ok");
+        let Json(before) = review_state(State(st.clone())).await.expect("review ok");
+        assert_eq!(before["summary"]["total"], 1);
+
+        let Json(_) = review_clear(State(st.clone())).await.expect("clear ok");
+        let Json(after) = review_state(State(st.clone())).await.expect("review ok");
+        assert_eq!(after["summary"]["total"], 0);
+
+        let st2 = AppState::load(dir.clone());
+        let Json(reloaded) = review_state(State(st2)).await.expect("review ok");
+        assert_eq!(reloaded["summary"]["total"], 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
