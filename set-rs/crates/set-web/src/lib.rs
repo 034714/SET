@@ -32,8 +32,9 @@ use set_exchange::{
 
 use set_broker::{
     Account, AmendError, CloseError, ExecutionCosts, Fill, FundingConfig, LiveConfirm,
-    MarginConfig, MarginMode, NewSignal, Order, OrderKind, PaperBroker, ReviewJournal, RiskLimits,
-    RiskManager, RulePolicy, Side, SlippageModel, TradeJournal, TradeRecord, TradingMode,
+    MarginConfig, MarginMode, NewSignal, Order, OrderKind, PaperBroker, RecoveryReport,
+    ReviewJournal, RiskLimits, RiskManager, RulePolicy, Side, SlippageModel, TradeJournal,
+    TradeRecord, TradingMode,
 };
 use set_core::model::Bar;
 use set_data::{BarSource, CsvBarSource};
@@ -104,6 +105,8 @@ pub struct AppState {
     pub mt5_config: Arc<Mutex<mt5::Mt5Config>>,
     /// 信号复盘账本（review.json；手动模拟单的信号→风控→成交→平仓生命周期）。
     pub review: Arc<Mutex<ReviewJournal>>,
+    /// 启动恢复报告（recovery_report.json）：未确认真实委托数与 fail-closed 状态。
+    pub recovery: Arc<Mutex<RecoveryReport>>,
 }
 
 /// 对账后台运行状态：`interval_secs=0` 表示关闭；其余字段记录最近一次只读对账结果。
@@ -385,6 +388,16 @@ impl AppState {
             }
         }
 
+        // 启动恢复报告：统计本地未确认的真实委托（InFlight）。离线无法比对交易所
+        // 持仓/成交，真实缺口由联网按需对账核对；存在 InFlight 时 fail-closed，
+        // 不允许仅凭本地缓存继续开新仓。
+        let in_flight = idem
+            .all_records()
+            .iter()
+            .filter(|r| r.status == IdemStatus::InFlight)
+            .count();
+        let recovery = build_recovery_report(in_flight);
+
         let state = Self {
             cards,
             journal: Arc::new(Mutex::new(journal)),
@@ -417,6 +430,7 @@ impl AppState {
             })),
             mt5_config: Arc::new(Mutex::new(mt5_config)),
             review: Arc::new(Mutex::new(review)),
+            recovery: Arc::new(Mutex::new(recovery)),
         };
         let credential_count = state.credentials.lock().unwrap().list_masked().len();
         state.logger.config_loaded(
@@ -424,6 +438,8 @@ impl AppState {
             state.risk.lock().unwrap().is_enabled(),
             credential_count,
         );
+        // 启动恢复报告落盘（best-effort，失败不阻断启动）。
+        state.save_recovery();
         state
     }
 
@@ -479,6 +495,21 @@ impl AppState {
         let _ = std::fs::create_dir_all(&self.data_dir);
         let target = self.data_dir.join("review.json");
         let tmp = self.data_dir.join("review.json.tmp");
+        let _ = std::fs::write(&tmp, text);
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::rename(&tmp, &target);
+    }
+
+    /// 持久化启动恢复报告（整表原子写；写盘失败只记录日志，不阻断主流程）。
+    fn save_recovery(&self) {
+        let report = self.recovery.lock().unwrap();
+        let Ok(text) = serde_json::to_string_pretty(&*report) else {
+            eprintln!("恢复报告序列化失败（不阻断启动）");
+            return;
+        };
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let target = self.data_dir.join("recovery_report.json");
+        let tmp = self.data_dir.join("recovery_report.json.tmp");
         let _ = std::fs::write(&tmp, text);
         let _ = std::fs::remove_file(&target);
         let _ = std::fs::rename(&tmp, &target);
@@ -741,6 +772,12 @@ fn paper_position_notional(broker: &PaperBroker) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// 由本地未确认委托数构造启动恢复报告。离线无法比对交易所持仓 / 成交，
+/// 因此 missing_position / missing_fills 恒为 0；真实缺口由联网按需对账补齐。
+fn build_recovery_report(in_flight: usize) -> RecoveryReport {
+    RecoveryReport::new(in_flight, false, 0)
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct Settings {
     mode: Option<String>,
@@ -883,6 +920,35 @@ async fn review_clear(State(st): State<AppState>) -> ApiResult {
     }
     st.save_review();
     ok(json!({ "ok": true, "summary": ReviewJournal::new().summary() }))
+}
+
+/// 启动恢复报告：本地未确认委托数与 fail-closed 状态，供前端展示。
+async fn recovery_status(State(st): State<AppState>) -> ApiResult {
+    let report = st.recovery.lock().unwrap().clone();
+    ok(json!({
+        "report": report,
+        "fail_closed": report.fail_closed,
+        "missing_active_orders": report.missing_active_orders,
+    }))
+}
+
+/// 按当前幂等记录重新计算恢复报告（对账 / 人工核对后调用），并持久化。
+async fn recovery_refresh(State(st): State<AppState>) -> ApiResult {
+    let in_flight = st
+        .idem
+        .lock()
+        .unwrap()
+        .all_records()
+        .iter()
+        .filter(|r| r.status == IdemStatus::InFlight)
+        .count();
+    let report = build_recovery_report(in_flight);
+    {
+        let mut rec = st.recovery.lock().unwrap();
+        *rec = report.clone();
+    }
+    st.save_recovery();
+    ok(json!({ "ok": true, "report": report, "fail_closed": report.fail_closed }))
 }
 
 #[derive(Deserialize, Default)]
@@ -2487,6 +2553,38 @@ fn require_confirm(confirm: Option<bool>) -> Result<(), (StatusCode, Json<Value>
     Ok(())
 }
 
+/// 实盘新开仓前的保守闸门：存在未确认 InFlight 委托时 fail-closed，
+/// 要求先对账或人工核对，不允许仅凭本地缓存继续开新仓。
+/// 每次提交都按当前幂等记录重新计算，对账清除 InFlight 后自动放行。
+fn require_recovery_open(st: &AppState) -> Result<(), (StatusCode, Json<Value>)> {
+    let in_flight = st
+        .idem
+        .lock()
+        .unwrap()
+        .all_records()
+        .iter()
+        .filter(|r| r.status == IdemStatus::InFlight)
+        .count();
+    let report = build_recovery_report(in_flight);
+    {
+        let mut rec = st.recovery.lock().unwrap();
+        *rec = report.clone();
+    }
+    st.save_recovery();
+    if report.fail_closed {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "存在未确认的真实委托（InFlight），需先对账或人工核对后再开新仓。",
+                "fail_closed": true,
+                "missing_active_orders": report.missing_active_orders,
+                "message": report.message,
+            })),
+        ));
+    }
+    Ok(())
+}
+
 /// 只读查询合约账户权益、持仓与当前挂单（Binance / Gate）。
 ///
 /// 即使凭据开启了交易开关，本接口也强制 `allow_trading = false`；
@@ -2938,6 +3036,7 @@ async fn account_futures_order(
         .to_ascii_lowercase();
     let cred = require_cred(&st, &ex)?;
     require_trading(&cred)?;
+    require_recovery_open(&st)?;
     let input = validate_futures_order_req(&req).map_err(bad)?;
 
     // 客户端幂等键：前端复用同一表单重试；为空时后端生成。字符与长度按交易所规则预校验。
@@ -3753,6 +3852,7 @@ async fn account_futures_trigger(
         .to_ascii_lowercase();
     let cred = require_cred(&st, &ex)?;
     require_trading(&cred)?;
+    require_recovery_open(&st)?;
     let input = validate_futures_trigger_req(&req).map_err(bad)?;
     if ex != "binance" {
         return Err(trigger_unsupported(&ex));
@@ -4673,6 +4773,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/paper/state", get(paper_state))
         .route("/api/review", get(review_state))
         .route("/api/review/clear", post(review_clear))
+        .route("/api/recovery/status", get(recovery_status))
+        .route("/api/recovery/refresh", post(recovery_refresh))
         .route("/api/mode", get(get_mode).post(set_mode))
         .route("/api/rules", get(get_rules).post(set_rules))
         .route("/api/risk", get(get_risk).post(set_risk))
@@ -6149,6 +6251,82 @@ mod offline_preview_mt5_tests {
         assert_eq!(reloaded["config"]["account"], "demo-123");
         assert_eq!(reloaded["market_available"], false);
         assert_eq!(reloaded["trading_available"], false);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("set_recovery_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn report_restored_without_in_flight_and_fail_closed_with_orders() {
+        let clean = build_recovery_report(0);
+        assert!(clean.restored);
+        assert!(!clean.fail_closed);
+        assert_eq!(clean.missing_active_orders, 0);
+
+        let gap = build_recovery_report(2);
+        assert!(!gap.restored);
+        assert!(gap.fail_closed);
+        assert_eq!(gap.missing_active_orders, 2);
+        assert!(gap.message.contains("保守拒绝"));
+    }
+
+    #[tokio::test]
+    async fn startup_gate_blocks_in_flight_and_refresh_clears() {
+        let dir = temp_dir("gate");
+        let st = AppState::load(dir.clone());
+
+        // 启动时无未确认委托：状态正常，报告落盘。
+        let Json(status) = recovery_status(State(st.clone())).await.expect("status");
+        assert_eq!(status["fail_closed"], false);
+        assert_eq!(status["missing_active_orders"], 0);
+        assert!(dir.join("recovery_report.json").exists());
+
+        // 插入一条未确认的真实委托（InFlight），新开仓被保守拦截。
+        {
+            let mut store = st.idem.lock().unwrap();
+            store.upsert(IdemRecord::new(
+                "binance",
+                "BTC/USDT",
+                "cid-flight-1",
+                "BUY",
+                0.1,
+                60000.0,
+                "BOTH",
+                false,
+                now_secs(),
+            ));
+        }
+        let err = require_recovery_open(&st).expect_err("in-flight must block new opens");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(err.1["fail_closed"].as_bool().unwrap());
+
+        let Json(blocked) = recovery_status(State(st.clone()))
+            .await
+            .expect("status after block");
+        assert_eq!(blocked["fail_closed"], true);
+        assert_eq!(blocked["missing_active_orders"], 1);
+
+        // 对账 / 人工核对后该委托已成功，刷新报告并放行。
+        {
+            let mut store = st.idem.lock().unwrap();
+            let mut rec = store.all_records().pop().unwrap();
+            rec.status = IdemStatus::Success;
+            store.upsert(rec);
+        }
+        let Json(refreshed) = recovery_refresh(State(st.clone())).await.expect("refresh");
+        assert_eq!(refreshed["fail_closed"], false);
+        require_recovery_open(&st).expect("gate opens after clear");
 
         let _ = std::fs::remove_dir_all(dir);
     }
