@@ -100,6 +100,8 @@ pub struct AppState {
     pub notify_enabled: Arc<Mutex<bool>>,
     /// 对账后台运行状态（间隔配置持久化在 settings.json；运行时间 / 状态为内存态）。
     pub reconcile: Arc<Mutex<ReconcileRuntime>>,
+    /// MT5 本地桥接配置（mt5_config.json；仅保存终端路径/账号/加密凭据引用，不连接）。
+    pub mt5_config: Arc<Mutex<mt5::Mt5Config>>,
 }
 
 /// 对账后台运行状态：`interval_secs=0` 表示关闭；其余字段记录最近一次只读对账结果。
@@ -224,6 +226,29 @@ struct ManualOrderReq {
     client_order_id: Option<String>,
 }
 
+/// 订单草稿预览请求：纯本地校验，不触网、不含凭据、不提交订单。
+#[derive(Deserialize, Default)]
+struct OrderPreviewReq {
+    exchange: String,
+    symbol: String,
+    side: String,
+    qty: f64,
+    price: Option<f64>,
+    reduce_only: Option<bool>,
+    client_order_id: Option<String>,
+    signal: Option<PreviewSignalReq>,
+}
+
+#[derive(Deserialize, Default)]
+struct PreviewSignalReq {
+    source: Option<String>,
+    model: Option<String>,
+    confidence: Option<f64>,
+    reason: Option<String>,
+    created_at: Option<i64>,
+    expires_at: Option<i64>,
+}
+
 /// 下单幂等表：client_order_id -> (order_id, 写入时间戳)，仅保留近期窗口。
 static ORDER_IDEM: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, (u64, i64)>>,
@@ -335,6 +360,15 @@ impl AppState {
         // 本地模拟券商快照：重启后恢复挂单/持仓/成交/平仓；损坏文件备份后重建空表。
         let paper = load_paper_broker(&data_dir);
 
+        // MT5 本地桥接配置：仅保存终端路径/账号/加密凭据引用；缺失时用保守默认值。
+        let mut mt5_config = mt5::Mt5Config::default();
+        let mt5_cfg_path = data_dir.join("mt5_config.json");
+        if let Ok(text) = std::fs::read_to_string(&mt5_cfg_path) {
+            if let Ok(c) = serde_json::from_str::<mt5::Mt5Config>(&text) {
+                mt5_config = c;
+            }
+        }
+
         let state = Self {
             cards,
             journal: Arc::new(Mutex::new(journal)),
@@ -365,6 +399,7 @@ impl AppState {
                 last_error: None,
                 applied_count: 0,
             })),
+            mt5_config: Arc::new(Mutex::new(mt5_config)),
         };
         let credential_count = state.credentials.lock().unwrap().list_masked().len();
         state.logger.config_loaded(
@@ -398,6 +433,18 @@ impl AppState {
         let _ = std::fs::create_dir_all(&self.data_dir);
         let target = self.data_dir.join("ai_config.json");
         let tmp = self.data_dir.join("ai_config.json.tmp");
+        if let Ok(text) = serde_json::to_string_pretty(cfg) {
+            let _ = std::fs::write(&tmp, text);
+            let _ = std::fs::remove_file(&target);
+            let _ = std::fs::rename(&tmp, &target);
+        }
+    }
+
+    /// 保存 MT5 本地桥接配置（仅终端路径/账号/加密凭据引用，不含明文密码）。
+    fn save_mt5_config(&self, cfg: &mt5::Mt5Config) {
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let target = self.data_dir.join("mt5_config.json");
+        let tmp = self.data_dir.join("mt5_config.json.tmp");
         if let Ok(text) = serde_json::to_string_pretty(cfg) {
             let _ = std::fs::write(&tmp, text);
             let _ = std::fs::remove_file(&target);
@@ -661,16 +708,67 @@ async fn health() -> ApiResult {
     ok(json!({ "status": "ok", "service": "set-web" }))
 }
 
-/// MT5 桥接占位状态：未接通前始终返回 disconnected，不暴露可下单能力。
-async fn mt5_source_status() -> ApiResult {
+/// MT5 桥接状态：未接通前始终返回 disconnected，不暴露可下单能力。
+/// 配置来自本地 mt5_config.json；即使保存了启用配置，行情与交易能力仍恒为 false。
+async fn mt5_source_status(State(st): State<AppState>) -> ApiResult {
+    let config = st.mt5_config.lock().unwrap().clone();
+    let status = mt5::Mt5BridgeStatus::disconnected(
+        config,
+        "MT5 本地终端未接通；当前不展示行情，也不提供下单能力。".to_string(),
+    );
     ok(json!({
         "connected": false,
-        "status": "disconnected",
-        "reason": "missing_local_terminal_or_bridge",
+        "status": status.state,
+        "reason": status.reason,
         "bridge": "本机 Windows MT5 终端 + Python/MQL5 本地桥接；Rust 不能直连经纪商服务器。",
         "security": "账号、服务器与密码仅由本地桥接加密保存；不写入 Web 日志，未连接前不显示已连接或可下单。",
         "license_note": "MetaTrader5 Python 包与 MQL5 桥接依赖单独评估；当前 workspace 未新增第三方 SDK。",
-        "trading_enabled": false
+        "trading_enabled": false,
+        "market_available": status.market_available,
+        "trading_available": status.trading_available,
+        "config": status.config,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct Mt5ConfigReq {
+    enabled: Option<bool>,
+    terminal_path: Option<String>,
+    account: Option<String>,
+    /// 仅保存加密存储引用；本接口不接受明文密码或密钥。
+    encrypted_credential_ref: Option<String>,
+}
+
+/// 保存 MT5 本地桥接配置（仅本地记录，不连接终端、不发起网络请求）。
+/// 未接通前行情与交易能力恒为 false，前端不得据此显示可交易。
+async fn mt5_config_save(State(st): State<AppState>, Json(req): Json<Mt5ConfigReq>) -> ApiResult {
+    let mut cfg = st.mt5_config.lock().unwrap().clone();
+    if let Some(enabled) = req.enabled {
+        cfg.enabled = enabled;
+    }
+    if let Some(path) = req.terminal_path {
+        cfg.terminal_path = Some(path.trim().to_string()).filter(|s| !s.is_empty());
+    }
+    if let Some(account) = req.account {
+        cfg.account = Some(account.trim().to_string()).filter(|s| !s.is_empty());
+    }
+    if let Some(cred_ref) = req.encrypted_credential_ref {
+        cfg.encrypted_credential_ref = Some(cred_ref.trim().to_string()).filter(|s| !s.is_empty());
+    }
+    cfg.updated_at = now_secs();
+    st.save_mt5_config(&cfg);
+    let status = mt5::Mt5BridgeStatus::disconnected(
+        cfg.clone(),
+        "MT5 本地终端未接通；当前不展示行情，也不提供下单能力。".to_string(),
+    );
+    ok(json!({
+        "connected": false,
+        "status": status.state,
+        "reason": status.reason,
+        "trading_enabled": false,
+        "market_available": status.market_available,
+        "trading_available": status.trading_available,
+        "config": status.config,
     }))
 }
 
@@ -1362,6 +1460,47 @@ async fn ai_history_clear(State(st): State<AppState>) -> ApiResult {
 }
 
 // ---------- 手动下单（仅记录模拟交易） ----------
+
+/// 订单草稿预览：纯本地校验，不触网、不含凭据、不提交订单。
+/// 返回草稿、估算名义价值与交易所能力；真实下单仍需凭据、人工确认、风控与幂等。
+async fn order_preview(Json(req): Json<OrderPreviewReq>) -> ApiResult {
+    let side = match req.side.to_ascii_lowercase().as_str() {
+        "buy" | "long" => "BUY",
+        "sell" | "short" => "SELL",
+        other => return Err(bad(format!("非法方向: {other}（仅支持 BUY/SELL）"))),
+    };
+    let signal_req = req.signal.unwrap_or_default();
+    let meta = SignalMetaDraft {
+        source: signal_req.source.unwrap_or_else(|| "manual".to_string()),
+        model: signal_req.model,
+        confidence: signal_req.confidence,
+        reason: signal_req.reason.unwrap_or_default(),
+        created_at: signal_req.created_at.unwrap_or_else(now_secs),
+        expires_at: signal_req.expires_at,
+    };
+    let draft = make_draft(
+        req.exchange.trim(),
+        req.symbol.trim(),
+        side,
+        req.qty,
+        req.price,
+        req.reduce_only.unwrap_or(false),
+        req.client_order_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        meta,
+    )
+    .map_err(|e| bad(e.to_string()))?;
+    let estimated_notional = draft.price.map(|p| p * draft.qty);
+    let caps = capabilities(&draft.exchange);
+    ok(json!({
+        "draft": draft,
+        "estimated_notional": estimated_notional,
+        "place_order_supported": caps.place_order,
+        "capabilities": caps,
+        "note": "草稿仅用于本地预览，不发送网络请求；真实下单需凭据、人工确认、风控与幂等校验。",
+    }))
+}
 
 async fn manual_order(State(st): State<AppState>, Json(req): Json<ManualOrderReq>) -> ApiResult {
     if req.symbol.trim().is_empty() {
@@ -4351,6 +4490,7 @@ pub fn router(state: AppState) -> Router {
         .route("/static/{*path}", get(static_asset))
         .route("/api/health", get(health))
         .route("/api/sources/mt5/status", get(mt5_source_status))
+        .route("/api/mt5/config", post(mt5_config_save))
         .route("/api/market/klines", get(market_klines))
         .route("/api/cards", get(list_cards).post(add_card))
         .route("/api/cards/clear", post(cards_clear))
@@ -4377,6 +4517,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ai/history", get(ai_history))
         .route("/api/ai/history/clear", post(ai_history_clear))
         .route("/api/orders/manual", post(manual_order))
+        .route("/api/orders/preview", post(order_preview))
         .route("/api/trades/{id}/amend", post(amend_trade))
         .route("/api/trades/{id}/close", post(close_trade))
         .route(
@@ -5632,5 +5773,108 @@ mod reconcile_service_tests {
         assert_eq!(limited.len(), 2);
         assert_eq!(limited[0].client_order_id, Some("cid-3".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod offline_preview_mt5_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("set_preview_mt5_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[tokio::test]
+    async fn order_preview_returns_draft_and_notional_without_network() {
+        let req = OrderPreviewReq {
+            exchange: "binance".to_string(),
+            symbol: "BTCUSDT".to_string(),
+            side: "buy".to_string(),
+            qty: 0.1,
+            price: Some(100.0),
+            reduce_only: Some(false),
+            client_order_id: Some("cid-1".to_string()),
+            signal: Some(PreviewSignalReq {
+                source: Some("ai".to_string()),
+                model: Some("model-x".to_string()),
+                confidence: Some(0.8),
+                reason: Some("测试信号".to_string()),
+                created_at: None,
+                expires_at: Some(9999),
+            }),
+        };
+        let Json(v) = order_preview(Json(req)).await.expect("preview ok");
+        assert_eq!(v["draft"]["side"], "BUY");
+        assert_eq!(v["draft"]["qty"], 0.1);
+        assert_eq!(v["draft"]["price"], 100.0);
+        assert_eq!(v["estimated_notional"], 10.0);
+        assert_eq!(v["place_order_supported"], true);
+        assert_eq!(v["draft"]["signal"]["source"], "ai");
+        assert_eq!(v["draft"]["signal"]["model"], "model-x");
+    }
+
+    #[tokio::test]
+    async fn order_preview_rejects_bad_qty_and_side() {
+        let bad_qty = OrderPreviewReq {
+            exchange: "binance".to_string(),
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            qty: 0.0,
+            price: None,
+            reduce_only: None,
+            client_order_id: None,
+            signal: None,
+        };
+        assert!(order_preview(Json(bad_qty)).await.is_err());
+
+        let bad_side = OrderPreviewReq {
+            exchange: "binance".to_string(),
+            symbol: "BTCUSDT".to_string(),
+            side: "HOLD".to_string(),
+            qty: 0.1,
+            price: None,
+            reduce_only: None,
+            client_order_id: None,
+            signal: None,
+        };
+        assert!(order_preview(Json(bad_side)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn mt5_status_defaults_disconnected_and_config_save_persists() {
+        let dir = temp_dir("mt5");
+        let st = AppState::load(dir.clone());
+
+        let Json(initial) = mt5_source_status(State(st.clone())).await.expect("status");
+        assert_eq!(initial["connected"], false);
+        assert_eq!(initial["market_available"], false);
+        assert_eq!(initial["trading_available"], false);
+
+        let save_req = Mt5ConfigReq {
+            enabled: Some(true),
+            terminal_path: Some("C:\\MT5\\terminal64.exe".to_string()),
+            account: Some("demo-123".to_string()),
+            encrypted_credential_ref: Some("local-keyring-ref".to_string()),
+        };
+        let Json(saved) = mt5_config_save(State(st.clone()), Json(save_req))
+            .await
+            .expect("save");
+        assert_eq!(saved["connected"], false);
+        assert_eq!(saved["market_available"], false);
+        assert_eq!(saved["trading_available"], false);
+        assert_eq!(saved["config"]["enabled"], true);
+        assert_eq!(saved["config"]["terminal_path"], "C:\\MT5\\terminal64.exe");
+
+        // 重启后配置仍在，但行情与交易能力依旧关闭。
+        let st2 = AppState::load(dir.clone());
+        let Json(reloaded) = mt5_source_status(State(st2)).await.expect("reload status");
+        assert_eq!(reloaded["config"]["account"], "demo-123");
+        assert_eq!(reloaded["market_available"], false);
+        assert_eq!(reloaded["trading_available"], false);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
