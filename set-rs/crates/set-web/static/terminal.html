@@ -1956,7 +1956,7 @@ $('acctExchange').addEventListener('change',queryFutures);
 async function loadBars(){
   S.loading=true; $('loading').classList.add('show'); $('loadingText').textContent='正在加载 K 线…';
   try{
-    const q=new URLSearchParams({exchange:S.exchange,symbol:S.symbol,interval:S.interval,limit:S.limit});
+    const q=new URLSearchParams({exchange:S.exchange,symbol:S.symbol,interval:S.interval,limit:S.limit,market:'futures'});
     const ctrl=new AbortController(); const to=setTimeout(()=>ctrl.abort(),8000);
     const r=await fetch('/api/market/klines?'+q,{signal:ctrl.signal}); clearTimeout(to);
     const d=await r.json().catch(()=>({}));

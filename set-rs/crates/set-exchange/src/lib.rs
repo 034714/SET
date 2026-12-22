@@ -13,6 +13,7 @@ pub mod bybit;
 pub mod crypto;
 pub mod draft;
 pub mod futures;
+pub mod futures_market;
 pub mod gate;
 pub mod gate_futures;
 pub mod http;
@@ -36,6 +37,7 @@ pub use futures::{
     FuturesOrderReceipt, FuturesTrade, FuturesTrading, HistoryPage, HistoryQuery, OrderFilters,
     PositionRisk,
 };
+pub use futures_market::FuturesMarketSource;
 pub use gate::GateSpot;
 pub use gate_futures::{GateContractSpec, GateFutures};
 pub use huobi::HuobiSpot;

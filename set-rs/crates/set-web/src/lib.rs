@@ -25,9 +25,10 @@ use serde_json::{json, Value};
 use set_exchange::{
     capabilities, make_draft, parse_history_time_ms, validate_client_order_id,
     validate_order_precision, validate_trigger_req, BinanceFutures, ExchangeError, ExchangeId,
-    FuturesAccount, FuturesOrder, FuturesOrderReceipt, FuturesTrade, FuturesTrading, GateFutures,
-    HistoryPage, HistoryQuery, MarketData, MarketSource, OkxFutures, OrderDraft, OrderFilters,
-    PositionRisk, PrivateConfig, SignalMetaDraft, Symbol, TriggerKind, TriggerOrderReq,
+    FuturesAccount, FuturesMarketSource, FuturesOrder, FuturesOrderReceipt, FuturesTrade,
+    FuturesTrading, GateFutures, HistoryPage, HistoryQuery, MarketData, MarketSource, OkxFutures,
+    OrderDraft, OrderFilters, PositionRisk, PrivateConfig, SignalMetaDraft, Symbol, TriggerKind,
+    TriggerOrderReq,
 };
 
 use set_broker::{
@@ -957,6 +958,8 @@ struct KlinesQ {
     symbol: Option<String>,
     interval: Option<String>,
     limit: Option<u32>,
+    /// `futures`（默认，合约）或 `spot`（现货兜底）。
+    market: Option<String>,
 }
 
 /// 公共 K 线（无需密钥）。上游不可达时返回 502，前端可回退到明确标注的模拟数据。
@@ -965,6 +968,17 @@ async fn market_klines(State(st): State<AppState>, Query(q): Query<KlinesQ>) -> 
     let sym_s = q.symbol.as_deref().unwrap_or("BTC/USDT");
     let interval = q.interval.as_deref().unwrap_or("15m");
     let limit = q.limit.unwrap_or(300).clamp(10, 1000);
+    // 本应用只做合约，默认拉合约公共 K 线；显式 market=spot 才走现货。
+    let market_kind = match q
+        .market
+        .as_deref()
+        .unwrap_or("futures")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "spot" | "spot_market" => "spot",
+        _ => "futures",
+    };
 
     let symbol = Symbol::parse(sym_s).map_err(|e| bad(e.to_string()))?;
     let exchange_key = ex_s.to_ascii_lowercase();
@@ -973,14 +987,23 @@ async fn market_klines(State(st): State<AppState>, Query(q): Query<KlinesQ>) -> 
         _ => {
             let exchange = ExchangeId::from_str(&exchange_key)
                 .ok_or_else(|| bad(format!("不支持的交易所: {ex_s}")))?;
-            let source = MarketSource::from_id(exchange).map_err(|e| bad(e.to_string()))?;
-            match source.klines(&symbol, interval, limit).await {
+            let result = if market_kind == "spot" {
+                let source = MarketSource::from_id(exchange).map_err(|e| bad(e.to_string()))?;
+                source.klines(&symbol, interval, limit).await
+            } else {
+                let source =
+                    FuturesMarketSource::from_id(exchange).map_err(|e| bad(e.to_string()))?;
+                source.klines(&symbol, interval, limit).await
+            };
+            match result {
                 Ok(bars) => bars,
                 Err(e) => {
                     st.logger.error("market_klines", &e.to_string());
                     return Err((
                         StatusCode::BAD_GATEWAY,
-                        Json(json!({ "error": e.to_string(), "source": "live" })),
+                        Json(
+                            json!({ "error": e.to_string(), "source": "live", "market": market_kind }),
+                        ),
                     ));
                 }
             }
@@ -1002,6 +1025,7 @@ async fn market_klines(State(st): State<AppState>, Query(q): Query<KlinesQ>) -> 
         "symbol": symbol.ccxt(),
         "interval": interval,
         "source": source_label,
+        "market": market_kind,
         "bars": bars,
     }))
 }
