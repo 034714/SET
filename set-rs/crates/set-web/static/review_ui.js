@@ -139,6 +139,47 @@
     };
   }
 
+  /** 复盘摘要转成可渲染的计数卡片；缺失或非法计数按 0，不臆造。 */
+  function reviewSummaryChips(summary) {
+    const s = summary && typeof summary === 'object' ? summary : {};
+    const count = v => {
+      const n = finiteNumber(v);
+      return n == null ? 0 : Math.max(0, Math.round(n));
+    };
+    return [
+      { label: '总记录', value: count(s.total), tone: 'muted' },
+      { label: '已平仓', value: count(s.closed), tone: 'muted' },
+      { label: '盈利', value: count(s.wins), tone: 'win' },
+      { label: '亏损', value: count(s.losses), tone: 'loss' },
+      { label: '待处理', value: count(s.pending), tone: 'muted' },
+      { label: '已拒绝', value: count(s.rejected), tone: 'loss' },
+    ];
+  }
+
+  /** 启动恢复报告转成保守状态视图；缺字段时按缺口处理，不伪造完整。 */
+  function recoveryView(report) {
+    const r = report && typeof report === 'object' ? report : {};
+    // 缺报告（如读取失败）按保守拦截处理；只有明确 fail_closed=false 且 restored=true 才放行。
+    const failClosed = r.fail_closed === true || (r.fail_closed == null && r.restored !== true);
+    const restored = r.restored === true && !failClosed;
+    const missingActiveOrders = finiteNumber(r.missing_active_orders) || 0;
+    const missingPosition = r.missing_position === true;
+    const missingFills = finiteNumber(r.missing_fills) || 0;
+    const message = typeof r.message === 'string' && r.message.trim() !== ''
+      ? r.message
+      : (failClosed ? '本地状态存在缺口，保守拒绝自动新开仓。' : '本地订单、持仓与成交状态完整。');
+    return {
+      failClosed: failClosed,
+      restored: restored,
+      missingActiveOrders: missingActiveOrders,
+      missingPosition: missingPosition,
+      missingFills: missingFills,
+      message: message,
+      tone: failClosed ? 'err' : 'ok',
+      label: failClosed ? '保守拦截中' : '状态完整',
+    };
+  }
+
   return {
     finiteNumber: finiteNumber,
     reviewStatusLabel: reviewStatusLabel,
@@ -150,5 +191,7 @@
     signalExpired: signalExpired,
     errorNotice: errorNotice,
     reviewRow: reviewRow,
+    reviewSummaryChips: reviewSummaryChips,
+    recoveryView: recoveryView,
   };
 });

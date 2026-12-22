@@ -94,3 +94,40 @@ test('复盘行安全提取状态、标的、方向与盈亏，不补造缺失�
   assert.equal(empty.symbol, '—');
   assert.equal(empty.netR, '—');
 });
+
+test('复盘摘要计数卡片：缺失或非法计数按 0，盈利亏损分色', () => {
+  const chips = UI.reviewSummaryChips({ total: 12, closed: 5, wins: 3, losses: 2, pending: 1, rejected: 4 });
+  const byLabel = Object.fromEntries(chips.map(c => [c.label, c]));
+  assert.equal(byLabel['总记录'].value, 12);
+  assert.equal(byLabel['盈利'].value, 3);
+  assert.equal(byLabel['亏损'].value, 2);
+  assert.equal(byLabel['盈利'].tone, 'win');
+  assert.equal(byLabel['亏损'].tone, 'loss');
+
+  const empty = UI.reviewSummaryChips(null);
+  assert.ok(empty.every(c => c.value === 0));
+  const bad = UI.reviewSummaryChips({ total: 'x', wins: -3 });
+  assert.equal(bad[0].value, 0);
+  assert.equal(bad.find(c => c.label === '盈利').value, 0);
+});
+
+test('恢复报告：完整时显示状态完整，缺口时保守拦截并列出缺口', () => {
+  const ok = UI.recoveryView({ restored: true, fail_closed: false, missing_active_orders: 0, missing_position: false, missing_fills: 0, message: '完整' });
+  assert.equal(ok.failClosed, false);
+  assert.equal(ok.restored, true);
+  assert.equal(ok.tone, 'ok');
+  assert.equal(ok.label, '状态完整');
+
+  const blocked = UI.recoveryView({ restored: false, fail_closed: true, missing_active_orders: 2, missing_position: true, missing_fills: 1, message: '有缺口' });
+  assert.equal(blocked.failClosed, true);
+  assert.equal(blocked.tone, 'err');
+  assert.equal(blocked.label, '保守拦截中');
+  assert.equal(blocked.missingActiveOrders, 2);
+  assert.equal(blocked.missingPosition, true);
+  assert.equal(blocked.missingFills, 1);
+
+  const missing = UI.recoveryView(null);
+  assert.equal(missing.failClosed, true);
+  assert.equal(missing.missingActiveOrders, 0);
+  assert.match(missing.message, /缺口/);
+});

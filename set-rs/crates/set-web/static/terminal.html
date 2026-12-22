@@ -247,6 +247,7 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
       <button data-rt="pos">持仓</button>
       <button data-rt="orders">委托</button>
       <button data-rt="fills">成交</button>
+      <button data-rt="review">复盘</button>
       <button data-rt="account">账户</button>
       <button data-rt="ai">AI</button>
     </div>
@@ -318,6 +319,23 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
           <thead><tr><th>#</th><th>交易对</th><th>方向</th><th>入场</th><th>数量</th><th>状态</th><th>净R</th></tr></thead>
           <tbody id="fillsBody"></tbody>
         </table></div>
+      </div>
+      <!-- 复盘账本 + 启动恢复 -->
+      <div class="rpane" id="rp-review">
+        <div id="recoveryBox" class="sim-banner" style="margin-bottom:8px">恢复状态加载中…</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:6px 0">
+          <div style="font-size:12px;font-weight:600">信号复盘账本（本地离线，不代表策略盈利）</div>
+          <div style="display:flex;gap:8px">
+            <button class="small" id="reviewRefreshBtn">刷新</button>
+            <button class="small" id="reviewClearBtn" style="color:#ff8a8a;border-color:#5a2b2b">清空复盘</button>
+          </div>
+        </div>
+        <div id="reviewChips" class="mini" style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:8px"></div>
+        <div style="overflow-x:auto"><table>
+          <thead><tr><th>#</th><th>交易对</th><th>方向</th><th>状态</th><th>净R</th><th>原因</th><th>时间</th></tr></thead>
+          <tbody id="reviewBody"></tbody>
+        </table></div>
+        <div class="mini" style="margin-top:8px">复盘只记录本地模拟 / 信号决策，不回填真实成交，也不构成收益承诺。</div>
       </div>
       <!-- 账户：凭据管理 + 只读余额 -->
       <div class="rpane" id="rp-account">
@@ -2006,6 +2024,7 @@ function activateRightPane(rt){
   document.querySelectorAll('.rtabs button').forEach(x=>x.classList.toggle('active',x.dataset.rt===rt));
   document.querySelectorAll('.rpane').forEach(p=>p.classList.remove('active'));
   $('rp-'+rt).classList.add('active');
+  if(rt==='review') loadReview();
 }
 document.querySelectorAll('.rtabs button').forEach(b=>b.onclick=()=>activateRightPane(b.dataset.rt));
 async function loadMt5Status(){
@@ -2013,6 +2032,64 @@ async function loadMt5Status(){
     const d=await api('/api/sources/mt5/status');
     $('mt5Status').textContent=d.connected?'已连接':'未连接：'+(d.bridge||'本机 MT5 桥接不可用');
   }catch(e){ $('mt5Status').textContent='未连接：MT5 桥接状态读取失败（'+e.message+'）'; }
+}
+
+/* ---------- 复盘账本 + 启动恢复（只读展示；清空需二次确认） ---------- */
+async function loadReview(){
+  try{
+    const d=await api('/api/review');
+    S.review={records:Array.isArray(d.records)?d.records:[],summary:d.summary||{}};
+    renderReview();
+  }catch(e){
+    S.review=null;
+    $('reviewBody').innerHTML=`<tr><td colspan="7" class="empty">${esc(e.message)}</td></tr>`;
+  }
+}
+function renderReview(){
+  const r=S.review; if(!r) return;
+  const chips=ReviewUI.reviewSummaryChips(r.summary);
+  $('reviewChips').innerHTML=chips.map(c=>{
+    const color=c.tone==='win'?'var(--teal)':c.tone==='loss'?'var(--red)':'var(--muted)';
+    return `<span class="tag" style="color:${color}">${esc(c.label)} <b>${c.value}</b></span>`;
+  }).join('');
+  const rows=(r.records||[]).slice().reverse().map(rec=>{
+    const row=ReviewUI.reviewRow(rec);
+    const t=rec.created_at?new Date(rec.created_at*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'—';
+    const pnlCls=row.pnl.kind==='win'?'pos':row.pnl.kind==='loss'?'neg':'';
+    return `<tr><td>${row.id==null?'—':row.id}</td><td>${esc(row.symbol)}</td><td>${esc(row.side)}</td><td>${esc(row.status)}</td><td class="${pnlCls}">${esc(row.netR)}</td><td>${esc(row.reason)}</td><td>${esc(t)}</td></tr>`;
+  }).join('');
+  $('reviewBody').innerHTML=rows||'<tr><td colspan="7" class="empty">暂无复盘记录。</td></tr>';
+}
+function clearReview(){
+  modal({title:'清空复盘账本',body:'确定清空全部本地信号复盘记录？不影响模拟持仓与交易日志。',onOk:async()=>{
+    try{
+      await api('/api/review/clear',{method:'POST'});
+      notify('复盘已清空','本地复盘账本已重置','ok');
+      await loadReview();
+    }catch(e){ notify('清空失败',e.message,'err'); }
+  }});
+}
+async function loadRecovery(){
+  try{
+    const d=await api('/api/recovery/status');
+    const v=ReviewUI.recoveryView(d.report||d);
+    const color=v.failClosed?'var(--red)':'var(--teal)';
+    $('recoveryBox').innerHTML=`<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <span style="font-weight:600;color:${color}">${esc(v.label)}</span>
+      <span class="mini">未确认委托 ${v.missingActiveOrders} · 缺持仓 ${v.missingPosition?'是':'否'} · 缺成交 ${v.missingFills}</span>
+      <button class="small" id="recoveryRefreshBtn">重新核对</button>
+    </div><div class="mini" style="margin-top:4px">${esc(v.message)}</div>`;
+    $('recoveryRefreshBtn').onclick=refreshRecovery;
+  }catch(e){
+    $('recoveryBox').innerHTML=`<div class="mini" style="color:var(--red)">恢复状态读取失败：${esc(e.message)}</div>`;
+  }
+}
+async function refreshRecovery(){
+  try{
+    const d=await api('/api/recovery/refresh',{method:'POST'});
+    notify('恢复报告已更新',d.fail_closed?'仍有缺口，保守拦截':'状态完整','ok');
+    await loadRecovery();
+  }catch(e){ notify('重新核对失败',e.message,'err'); }
 }
 async function api(path,opts){ const r=await fetch(path,Object.assign({headers:{'Content-Type':'application/json'}},opts));
   const d=await r.json().catch(()=>({})); if(!r.ok)throw new Error(d.error||('HTTP '+r.status)); return d; }
@@ -2388,12 +2465,14 @@ $('aiClear').addEventListener('click',async()=>{
 function init(){
   initChart(); renderWatch(); loadDrawings(); renderModeBanner();
   document.querySelectorAll('[data-ind]').forEach(b=>b.classList.toggle('active',S.ind[b.dataset.ind]));
-  loadBars(); loadLive(); loadTrades().then(loadPaper); ping(); loadAiConfig(); loadAiHistory(); loadRisk(); loadCredentials(); loadMt5Status();
+  loadBars(); loadLive(); loadTrades().then(loadPaper); ping(); loadAiConfig(); loadAiHistory(); loadRisk(); loadCredentials(); loadMt5Status(); loadReview(); loadRecovery();
   loadNotifyPref(); setupTauriBridge();
   setInterval(ping,30000); setInterval(loadLive,5000); setInterval(loadTrades,8000); setInterval(()=>loadTrades().then(loadPaper),8000);
   $('refreshBtn').onclick=()=>{loadBars();log('手动刷新行情');};
   $('notifyBtn').onclick=requestNotifyPermission;
   $('notifyToggle').onchange=e=>saveNotifyPref(e.target.checked);
+  $('reviewRefreshBtn').onclick=loadReview;
+  $('reviewClearBtn').onclick=clearReview;
   log('终端已启动（图表数据优先取真实公共行情，失败自动回退模拟数据）');
 }
 init();
