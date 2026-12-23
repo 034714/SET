@@ -273,6 +273,27 @@ fn build_live_market(exchange: &str) -> Result<LiveMarket, String> {
     }
 }
 
+/// 把行情拉取错误归类成用户能看懂的类别，避免只显示一句笼统的“请求失败”。
+///
+/// 类别只按错误类型与常见 HTTP/交易所码做保守判断；真实交易所错误码需联网回归，
+/// 未命中时统一归为“交易所返回错误”，不臆造具体原因。
+fn classify_market_error(e: &ExchangeError) -> &'static str {
+    match e {
+        ExchangeError::Http(_) => "网络连接失败",
+        ExchangeError::Json(_) => "响应解析失败",
+        ExchangeError::Invalid(_) => "交易对或参数错误",
+        ExchangeError::Unsupported(_) => "该交易所/接口尚未适配",
+        ExchangeError::Auth(_) => "权限或凭据错误",
+        ExchangeError::RateLimited => "触发限流",
+        ExchangeError::Api { code, .. } => match *code {
+            401 | 403 => "权限或凭据错误",
+            429 => "触发限流",
+            400 | 404 | 1003 | 1004 | 1121 | 1122 => "交易对或参数错误",
+            _ => "交易所返回错误",
+        },
+    }
+}
+
 /// 周期对应的秒数。
 fn interval_seconds(interval: &str) -> Option<i64> {
     Some(match interval {
@@ -368,11 +389,12 @@ async fn run_loop(
             }
             Err(e) => {
                 fail_streak = fail_streak.saturating_add(1);
+                let category = classify_market_error(&e);
                 let mut st = status.lock().unwrap();
                 st.connected = false;
                 st.consecutive_errors = fail_streak;
                 st.error = Some(format!(
-                    "行情拉取失败（第 {fail_streak} 次，{delay_secs}s 后重试）: {e}"
+                    "行情拉取失败（第 {fail_streak} 次，{delay_secs}s 后重试）：[{category}] {e}"
                 ));
                 st.updated_at = now;
                 continue;
@@ -691,5 +713,58 @@ mod tests {
     #[test]
     fn unknown_exchange_errors() {
         assert!(build_live_market("nope").is_err());
+    }
+
+    #[test]
+    fn classify_market_error_categories() {
+        assert_eq!(
+            classify_market_error(&ExchangeError::Invalid("bad symbol".into())),
+            "交易对或参数错误"
+        );
+        assert_eq!(
+            classify_market_error(&ExchangeError::Unsupported("no futures".into())),
+            "该交易所/接口尚未适配"
+        );
+        assert_eq!(
+            classify_market_error(&ExchangeError::Auth("bad key".into())),
+            "权限或凭据错误"
+        );
+        assert_eq!(
+            classify_market_error(&ExchangeError::RateLimited),
+            "触发限流"
+        );
+        assert_eq!(
+            classify_market_error(&ExchangeError::Api {
+                code: 401,
+                msg: "unauthorized".into()
+            }),
+            "权限或凭据错误"
+        );
+        assert_eq!(
+            classify_market_error(&ExchangeError::Api {
+                code: 429,
+                msg: "rate limit".into()
+            }),
+            "触发限流"
+        );
+        assert_eq!(
+            classify_market_error(&ExchangeError::Api {
+                code: 1121,
+                msg: "invalid symbol".into()
+            }),
+            "交易对或参数错误"
+        );
+        assert_eq!(
+            classify_market_error(&ExchangeError::Api {
+                code: -1001,
+                msg: "unknown".into()
+            }),
+            "交易所返回错误"
+        );
+        let json_err = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        assert_eq!(
+            classify_market_error(&ExchangeError::Json(json_err)),
+            "响应解析失败"
+        );
     }
 }
