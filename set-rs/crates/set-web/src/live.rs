@@ -16,7 +16,7 @@ use set_decision::{parse_ai_decision, system_prompt, user_prompt, ChatMessage};
 use set_engine::{
     DecisionMapStrategy, EmaStrategy, EngineConfig, LiveEngine, LiveSnapshot, Signal, SOURCE_AI,
 };
-use set_exchange::{ExchangeError, ExchangeId, MarketData, MarketSource, Symbol};
+use set_exchange::{ExchangeError, ExchangeId, FuturesMarketSource, MarketData, Symbol};
 use tokio::task::JoinHandle;
 
 use crate::{format_bars, now_secs, sim, AppState};
@@ -24,7 +24,7 @@ use crate::{format_bars, now_secs, sim, AppState};
 /// 启动实时模拟所需参数。
 #[derive(Debug, Clone, Deserialize)]
 pub struct LiveStartReq {
-    /// binance / bybit / okx。
+    /// binance / gate / okx 合约公共行情；`local` 为离线模拟。
     pub exchange: String,
     /// `BTC/USDT`。
     pub symbol: String,
@@ -100,9 +100,10 @@ struct Running {
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// 实时会话行情来源：联网公共行情或离线确定性模拟 K 线。
+/// 实时会话行情来源：合约公共行情（无需密钥）或离线确定性模拟 K 线。
+#[derive(Debug)]
 enum LiveMarket {
-    Remote(MarketSource),
+    Remote(FuturesMarketSource),
     Sim,
 }
 
@@ -164,16 +165,7 @@ impl LiveManager {
             return Err("实时模拟已在运行".into());
         }
 
-        let market = match req.exchange.to_ascii_lowercase().as_str() {
-            "local" | "sim" | "offline" | "demo" => LiveMarket::Sim,
-            _ => {
-                let exchange = ExchangeId::from_str(&req.exchange)
-                    .ok_or_else(|| format!("不支持的交易所: {}", req.exchange))?;
-                let source = MarketSource::from_id(exchange)
-                    .map_err(|e| format!("行情源初始化失败: {e}"))?;
-                LiveMarket::Remote(source)
-            }
-        };
+        let market = build_live_market(&req.exchange)?;
         let exchange_label = market.label();
         let symbol = Symbol::parse(&req.symbol).map_err(|e| format!("交易对格式错误: {e}"))?;
         let interval_secs = interval_seconds(&req.interval)
@@ -261,6 +253,23 @@ impl LiveManager {
             st.updated_at = now_secs();
         }
         self.status()
+    }
+}
+
+/// 按交易所构造实时会话行情源：本地模拟走 Sim；其余走合约公共行情（无需密钥）。
+///
+/// 本应用只做合约，实时会话不再使用现货 K 线；未适配合约公共行情的交易所
+/// （如 bybit/huobi）直接报错，不静默回退到现货。
+fn build_live_market(exchange: &str) -> Result<LiveMarket, String> {
+    match exchange.to_ascii_lowercase().as_str() {
+        "local" | "sim" | "offline" | "demo" => Ok(LiveMarket::Sim),
+        _ => {
+            let id = ExchangeId::from_str(exchange)
+                .ok_or_else(|| format!("不支持的交易所: {exchange}"))?;
+            let source = FuturesMarketSource::from_id(id)
+                .map_err(|e| format!("合约行情源初始化失败: {e}"))?;
+            Ok(LiveMarket::Remote(source))
+        }
     }
 }
 
@@ -641,5 +650,46 @@ async fn ai_live_decide(
         Ok(Some(format!("AI 信号：{reason}")))
     } else {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_market_is_sim() {
+        for ex in ["local", "SIM", "offline", "demo"] {
+            assert!(
+                matches!(build_live_market(ex), Ok(LiveMarket::Sim)),
+                "{ex} 应走离线模拟"
+            );
+        }
+    }
+
+    #[test]
+    fn futures_exchanges_build_remote() {
+        for ex in ["binance", "gate", "okx"] {
+            let market = build_live_market(ex).unwrap();
+            match market {
+                LiveMarket::Remote(source) => assert_eq!(source.id().as_str(), ex),
+                LiveMarket::Sim => panic!("{ex} 应构造合约行情源"),
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_futures_exchange_errors() {
+        // bybit 暂无合约公共行情适配器，应明确报错而不是回退现货。
+        let err = build_live_market("bybit").unwrap_err();
+        assert!(
+            err.contains("合约公共行情尚未适配") || err.contains("合约行情源初始化失败"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn unknown_exchange_errors() {
+        assert!(build_live_market("nope").is_err());
     }
 }
