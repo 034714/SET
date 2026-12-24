@@ -211,14 +211,15 @@
   <!-- 实时模拟 -->
   <section id="tab-live" class="tab">
     <div class="panel">
-      <h2>离线合约模拟盘（本地 K 线 · 仅纸面成交，不下单）</h2>
-      <p class="hint">默认使用后端确定性离线 K 线回放，PaperBroker 逐根推进挂单、持仓、成交、平仓与净 R；信号在收盘确认、下一根开盘成交。联网公共行情受网络/区域限制时，状态区会显示失败原因，不会静默空表。</p>
+      <h2>合约模拟盘（本地 K 线 / 公共行情 · 仅纸面成交，不下单）</h2>
+      <p class="hint">默认使用后端确定性离线 K 线回放，也可选择 Binance/Gate/OKX 只读公共合约行情；PaperBroker 逐根推进挂单、持仓、成交、平仓与净 R，信号在收盘确认、下一根开盘成交。联网公共行情受网络/区域限制时，状态区会显示失败原因，不会静默空表。</p>
       <div class="row" style="align-items:flex-end;flex-wrap:wrap">
-        <div style="width:130px">
+        <div style="width:170px">
           <label>行情源</label>
           <select id="lvExchange">
             <option value="local">离线模拟</option>
           </select>
+          <div class="sym-hint" id="lvSourceHint"></div>
         </div>
         <div style="width:150px">
           <label>交易对</label>
@@ -410,6 +411,7 @@
 <div id="toast" class="toast"></div>
 
 <script src="/static/trade_feedback_ui.js"></script>
+<script src="/static/live_sources_ui.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 function toast(msg, isErr){ const t=$('toast'); t.textContent=msg; t.className='toast show'+(isErr?' err':'');
@@ -426,7 +428,17 @@ function fmtPrice(v){
 function esc(s){ return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 
 function updateSymHint(){
-  $('lvSymHint').textContent='离线模拟交易对，格式如 BTC/USDT、ETH/USDT；不连接真实交易所行情。';
+  const remote=$('lvExchange').value!=='local';
+  $('lvSymHint').textContent=remote
+    ? '公共合约行情交易对，格式如 BTC/USDT；只读，无需 Key。'
+    : '离线模拟交易对，格式如 BTC/USDT、ETH/USDT；不连接真实交易所行情。';
+}
+let lvSourceOptions=[];
+function updateLvSourceHint(){
+  const sel=$('lvExchange');
+  const opt=lvSourceOptions.find(o=>o.value===sel.value);
+  const kind=opt?opt.kind:(sel.value==='local'?'sim':'futures_public');
+  $('lvSourceHint').textContent=LiveSourcesUI.sourceHint(kind);
 }
 
 function switchTab(name){
@@ -825,8 +837,12 @@ async function pingHealth(){
   }catch(e){ dot.className='dot bad'; txt.textContent='服务未连接'; }
 }
 
-$('lvExchange').addEventListener('change',updateSymHint);
+$('lvExchange').addEventListener('change',()=>{updateSymHint();updateLvSourceHint();});
 updateSymHint();
+updateLvSourceHint();
+LiveSourcesUI.load($('lvExchange')).then(opts=>{
+  if(opts){ lvSourceOptions=opts; updateLvSourceHint(); }
+});
 async function loadAll(){ await pingHealth(); await loadMode(); await loadRules(); await loadTrades(); await loadCards(); await loadLiveStatus(); }
 loadAll();
 setInterval(pingHealth, 30000);

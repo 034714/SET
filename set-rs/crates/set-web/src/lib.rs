@@ -1406,6 +1406,58 @@ async fn live_status(State(st): State<AppState>) -> ApiResult {
     ok(json!({ "status": st.live.status() }))
 }
 
+/// 实时模拟会话可选行情源：本地离线模拟 + 已适配的合约公共行情（只读、无需 Key）。
+///
+/// 远程源是否可用以 `FuturesMarketSource::from_id` 为准，避免前端列出后端不支持的交易所；
+/// 未适配（bybit/huobi 等）不出现，用户选不到必然失败的选项。
+fn supported_live_sources() -> Vec<serde_json::Value> {
+    let mut sources = vec![json!({
+        "id": "local",
+        "label": "离线模拟（确定性 K 线，不联网）",
+        "kind": "sim",
+        "requires_key": false,
+    })];
+    for id in [ExchangeId::Binance, ExchangeId::Gate, ExchangeId::Okx] {
+        if FuturesMarketSource::from_id(id).is_ok() {
+            sources.push(json!({
+                "id": id.as_str(),
+                "label": format!("{} 永续公共行情（只读，无需 Key）", id.as_str().to_uppercase()),
+                "kind": "futures_public",
+                "requires_key": false,
+            }));
+        }
+    }
+    sources
+}
+
+async fn live_sources(State(_st): State<AppState>) -> ApiResult {
+    ok(json!({ "sources": supported_live_sources() }))
+}
+
+#[cfg(test)]
+mod live_sources_tests {
+    use super::supported_live_sources;
+
+    #[test]
+    fn lists_local_and_supported_futures_sources() {
+        let sources = supported_live_sources();
+        let ids: Vec<&str> = sources
+            .iter()
+            .map(|s| s["id"].as_str().unwrap_or(""))
+            .collect();
+        assert!(ids.contains(&"local"));
+        assert!(ids.contains(&"binance"));
+        assert!(ids.contains(&"gate"));
+        assert!(ids.contains(&"okx"));
+        // 未适配合约公共行情的交易所不得出现在可选列表。
+        assert!(!ids.contains(&"bybit"));
+        assert!(!ids.contains(&"huobi"));
+        for s in &sources {
+            assert_eq!(s["requires_key"].as_bool(), Some(false));
+        }
+    }
+}
+
 // ---------- AI 看盘决策（只读分析，不下单） ----------
 
 #[derive(Deserialize)]
@@ -4810,6 +4862,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/live/start", post(live_start))
         .route("/api/live/stop", post(live_stop))
         .route("/api/live/status", get(live_status))
+        .route("/api/live/sources", get(live_sources))
         .route("/api/ai/decide", post(ai_decide))
         .route("/api/ai/analyze", post(ai_analyze))
         .route("/api/ai/config", get(ai_config_get).post(ai_config_save))
