@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 use serde::{Deserialize, Serialize};
 use set_broker::{RiskGate, RiskRequest, TradeRecord};
@@ -96,6 +97,7 @@ pub struct LiveStatus {
 
 struct Running {
     stop: Arc<AtomicBool>,
+    wake: Arc<Notify>,
     status: Arc<Mutex<LiveStatus>>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -214,6 +216,7 @@ impl LiveManager {
             ..Default::default()
         }));
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Notify::new());
 
         let task = tokio::spawn(run_loop(
             state,
@@ -227,25 +230,41 @@ impl LiveManager {
             engine,
             status.clone(),
             stop.clone(),
+            wake.clone(),
             snapshot_path,
             mode.to_string(),
         ));
 
         *inner = Some(Running {
             stop,
+            wake,
             status,
             task: Mutex::new(Some(task)),
         });
         Ok(self.status())
     }
 
-    pub fn stop(&self) -> LiveStatus {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(r) = inner.take() {
+    /// 优雅停止：先通知循环立即退出并落盘快照，最多等待 3 秒，超时再 abort 兜底。
+    ///
+    /// 直接 abort 会在 sleep 中被杀死，导致最后一次快照来不及写入，重启后可能丢失
+    /// 持仓/挂单/最后 K 线时间；因此先唤醒，让循环走完收尾保存。
+    pub async fn stop(&self) -> LiveStatus {
+        // 先把 Running 取出并释放锁，避免 MutexGuard 跨 await 导致 future 非 Send。
+        let taken = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.take()
+        };
+        if let Some(r) = taken {
             r.stop.store(true, Ordering::Relaxed);
-            if let Ok(mut task) = r.task.lock() {
-                if let Some(t) = task.take() {
-                    t.abort();
+            r.wake.notify_one();
+            let handle = {
+                let mut task = r.task.lock().unwrap();
+                task.take()
+            };
+            if let Some(mut handle) = handle {
+                match tokio::time::timeout(Duration::from_secs(3), &mut handle).await {
+                    Ok(_) => {}
+                    Err(_) => handle.abort(),
                 }
             }
             let mut st = r.status.lock().unwrap();
@@ -321,6 +340,7 @@ async fn run_loop(
     mut engine: LiveEngine,
     status: Arc<Mutex<LiveStatus>>,
     stop: Arc<AtomicBool>,
+    wake: Arc<Notify>,
     snapshot_path: PathBuf,
     mode: String,
 ) {
@@ -365,7 +385,11 @@ async fn run_loop(
                 .saturating_mul(2u64.saturating_pow(fail_streak.saturating_sub(1).min(3)))
                 .min(60)
         };
-        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        // 停止时立即唤醒，不必等满退避间隔，保证收尾快照能及时写入。
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
+            _ = wake.notified() => { break; }
+        }
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -405,6 +429,7 @@ async fn run_loop(
             continue;
         }
 
+        let mut processed_this_round = 0usize;
         if last_time == 0 {
             // 首次：用历史做指标预热，不把历史 K 线当成新成交。
             engine.warmup_history(&bars);
@@ -416,6 +441,7 @@ async fn run_loop(
                 .cloned()
                 .collect();
             let processed = new_bars.len();
+            processed_this_round = processed;
             for bar in new_bars {
                 engine.process_bar(bar);
                 last_time = bar.time;
@@ -490,6 +516,12 @@ async fn run_loop(
                 let _ = state.cards.add(card);
             }
             persisted_cards = all_cards.len();
+        }
+
+        // 每处理一批新 K 线就落盘一次快照，崩溃/被强制结束时也能恢复最近状态，
+        // 不必只依赖循环正常退出时的最后一次写入。
+        if processed_this_round > 0 {
+            save_snapshot(&snapshot_path, &engine, &mode);
         }
 
         let summary = engine.summary();
@@ -766,5 +798,49 @@ mod tests {
             classify_market_error(&ExchangeError::Json(json_err)),
             "响应解析失败"
         );
+    }
+
+    #[test]
+    fn snapshot_save_load_roundtrip_and_mismatch_rejected() {
+        let dir = std::env::temp_dir().join(format!("set-live-snap-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("live_binance_BTCUSDT_15m_ema.json");
+        let symbol = Symbol::parse("BTC/USDT").unwrap();
+        let cfg = EngineConfig {
+            symbol: symbol.compact(),
+            qty: 0.1,
+            fast: 9,
+            slow: 21,
+            cycle: "15m".to_string(),
+            strategy_name: "EMA基线(实时)".to_string(),
+            ..EngineConfig::default()
+        };
+        let engine = LiveEngine::new(cfg, Box::new(EmaStrategy::new(9, 21, 14)));
+        save_snapshot(&path, &engine, "ema");
+
+        let req = LiveStartReq {
+            exchange: "binance".into(),
+            symbol: "BTC/USDT".into(),
+            interval: "15m".into(),
+            qty: 0.1,
+            fast: 9,
+            slow: 21,
+            strategy: "ema".into(),
+            ai_cooldown_secs: 0,
+            ai_max_calls: 0,
+        };
+        // 参数完全匹配时可恢复。
+        assert!(load_snapshot(&path, &req, "ema", &symbol).is_some());
+        // 数量不一致拒绝，避免错配仓位。
+        let mut bad = req.clone();
+        bad.qty = 0.2;
+        assert!(load_snapshot(&path, &bad, "ema", &symbol).is_none());
+        // 周期不一致拒绝。
+        let mut bad = req.clone();
+        bad.interval = "1h".into();
+        assert!(load_snapshot(&path, &bad, "ema", &symbol).is_none());
+        // 信号源模式不一致拒绝。
+        assert!(load_snapshot(&path, &req, "ai", &symbol).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

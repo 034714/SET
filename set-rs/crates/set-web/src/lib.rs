@@ -1398,7 +1398,7 @@ async fn live_start(State(st): State<AppState>, Json(req): Json<LiveStartReq>) -
 }
 
 async fn live_stop(State(st): State<AppState>) -> ApiResult {
-    let status = st.live.stop();
+    let status = st.live.stop().await;
     ok(json!({ "ok": true, "status": status }))
 }
 
