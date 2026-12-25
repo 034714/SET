@@ -93,6 +93,10 @@ pub struct LiveStatus {
     pub last_risk_block: Option<String>,
     /// 最近一次信号拒绝的结构化类别（`kill_switch` / `signal_expired` / `duplicate_signal` 等）。
     pub last_signal_reject: Option<String>,
+    /// 累计检测到的 K 线缺口数（断线/停摆跳过的缺失根数，仅提示，不补造）。
+    pub gap_count: u64,
+    /// 最近一次缺口的可读描述；无缺口为 None。
+    pub last_gap: Option<String>,
 }
 
 struct Running {
@@ -313,6 +317,40 @@ fn classify_market_error(e: &ExchangeError) -> &'static str {
     }
 }
 
+/// 相邻已处理 K 线之间是否存在缺口：第一根新 K 线比上一根晚超过一个周期，
+/// 则按跨度估算缺失根数（向下取整，保守不计半根）。只提示，不补造 K 线。
+fn detect_gap(last_time: i64, first_new_time: i64, interval_secs: i64) -> Option<GapInfo> {
+    if interval_secs <= 0 || last_time <= 0 || first_new_time <= last_time {
+        return None;
+    }
+    let span = first_new_time - last_time;
+    if span <= interval_secs {
+        return None;
+    }
+    let missing_i64 = (span / interval_secs).saturating_sub(1);
+    if missing_i64 <= 0 {
+        return None;
+    }
+    Some(GapInfo {
+        missing: missing_i64 as u64,
+        gap_secs: missing_i64.saturating_mul(interval_secs),
+    })
+}
+
+struct GapInfo {
+    missing: u64,
+    gap_secs: i64,
+}
+
+/// 把缺口时长转成用户可读的“约 X 分钟/小时”，不依赖时区。
+fn format_gap_duration(secs: i64) -> String {
+    if secs >= 3600 {
+        format!("约 {} 小时", secs / 3600)
+    } else {
+        format!("约 {} 分钟", secs / 60)
+    }
+}
+
 /// 周期对应的秒数。
 fn interval_seconds(interval: &str) -> Option<i64> {
     Some(match interval {
@@ -352,6 +390,9 @@ async fn run_loop(
     let mut ai_last_at: Option<i64> = None;
     // 连续失败计数：用于指数退避（10s→20s→40s→60s 封顶），成功后立即复位。
     let mut fail_streak: u32 = 0;
+    // 缺口累计与最近一次描述：只提示，不补造 K 线。
+    let mut gap_count: u64 = 0;
+    let mut last_gap: Option<String> = None;
 
     // 自动开仓也走共享风控：熔断/单笔/持仓/当日亏损与手动下单同一套口径。
     // 复用 broker 的 `RiskManager::check` / `RiskGate` / `RiskReason`，不另起限额逻辑；
@@ -442,6 +483,20 @@ async fn run_loop(
                 .collect();
             let processed = new_bars.len();
             processed_this_round = processed;
+            // 缺口检测：首根新 K 线与上一根之间跳过了若干周期，只提示不补造。
+            if let Some(first) = new_bars.first() {
+                if let Some(gap) = detect_gap(last_time, first.time, interval_secs) {
+                    gap_count = gap_count.saturating_add(gap.missing);
+                    last_gap = Some(format!(
+                        "跳过 {} 根缺失 K 线（{}），指标按现有 K 线继续，不补造",
+                        gap.missing,
+                        format_gap_duration(gap.gap_secs)
+                    ));
+                    let mut st = status.lock().unwrap();
+                    st.gap_count = gap_count;
+                    st.last_gap = last_gap.clone();
+                }
+            }
             for bar in new_bars {
                 engine.process_bar(bar);
                 last_time = bar.time;
@@ -540,6 +595,8 @@ async fn run_loop(
         st.risk_rejections = engine.risk_rejections();
         st.last_risk_block = engine.last_risk_block().map(str::to_string);
         st.last_signal_reject = engine.last_signal_reject().map(|r| r.kind().to_string());
+        st.gap_count = gap_count;
+        st.last_gap = last_gap.clone();
         st.error = None;
         st.updated_at = now;
     }
@@ -842,5 +899,37 @@ mod tests {
         // 信号源模式不一致拒绝。
         assert!(load_snapshot(&path, &req, "ai", &symbol).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_gap_contiguous_and_invalid() {
+        // 相邻一根：无缺口。
+        assert!(detect_gap(1000, 1060, 60).is_none());
+        // 刚好超过一个周期但不足两根：保守不计。
+        assert!(detect_gap(1000, 1061, 60).is_none());
+        // 非法参数：周期为 0、上一根时间为 0、新根不晚于上一根。
+        assert!(detect_gap(1000, 2000, 0).is_none());
+        assert!(detect_gap(0, 2000, 60).is_none());
+        assert!(detect_gap(2000, 1000, 60).is_none());
+    }
+
+    #[test]
+    fn detect_gap_counts_missing_candles() {
+        // 跨度 2 个周期：中间缺 1 根。
+        let g = detect_gap(1000, 1120, 60).unwrap();
+        assert_eq!(g.missing, 1);
+        assert_eq!(g.gap_secs, 60);
+        // 跨度 4 个周期：中间缺 3 根。
+        let g = detect_gap(1000, 1240, 60).unwrap();
+        assert_eq!(g.missing, 3);
+        assert_eq!(g.gap_secs, 180);
+    }
+
+    #[test]
+    fn format_gap_duration_readable() {
+        assert_eq!(format_gap_duration(60), "约 1 分钟");
+        assert_eq!(format_gap_duration(1800), "约 30 分钟");
+        assert_eq!(format_gap_duration(3600), "约 1 小时");
+        assert_eq!(format_gap_duration(7200), "约 2 小时");
     }
 }

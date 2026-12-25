@@ -13,6 +13,7 @@
 <script src="/static/submit_state_ui.js"></script>
 <script src="/static/paper_state_ui.js"></script>
 <script src="/static/reconcile_ui.js"></script>
+<script src="/static/live_gap_ui.js"></script>
 <style>
 :root{
   --bg:#0b0f14; --panel:#111821; --panel2:#16202b; --line:#23303c;
@@ -305,6 +306,7 @@ tbody tr:hover{background:rgba(45,212,191,.06);}
       <div class="rpane" id="rp-pos">
         <div class="sim-banner" style="margin-bottom:8px">持仓面板混合展示本地 PaperBroker（<code>/api/paper/state</code>）与 LiveEngine 内部 broker（<code>/api/live/status</code>）；两套持仓相互独立，不会自动合并或同步。</div>
         <div id="liveRiskLine"></div>
+        <div id="liveGapLine"></div>
         <div id="posList"></div>
       </div>
       <!-- 委托 -->
@@ -2141,6 +2143,8 @@ function detectLiveTransitions(prev,next){
   if((next.risk_rejections||0)>(prev.risk_rejections||0)){
     notify('自动开仓被风控拦截', riskReasonText(next.last_risk_block), 'err');
   }
+  const gap=LiveGapUI.gapNotice(prev,next);
+  if(gap){ notify(gap.title,gap.body,'warn'); }
 }
 function notify(title,body,kind){
   const wrap=$('toastWrap'); if(!wrap) return;
@@ -2227,8 +2231,18 @@ function riskReasonText(code){
     DailyLossExceeded:'当日已实现亏损达上限',
   })[code]||code;
 }
+function renderLiveGap(){
+  const el=$('liveGapLine'); if(!el) return;
+  const text=LiveGapUI.gapBanner(S.live||{});
+  if(text){
+    el.innerHTML=`<div class="sim-banner" style="border-color:#5a4a2b;color:#ffd9a3;margin-bottom:8px">${esc(text)}</div>`;
+  }else{
+    el.innerHTML='';
+  }
+}
 function renderPositions(){
   renderLiveRisk();
+  renderLiveGap();
   const box=$('posList');
   const paper=S.paper;
   const pos=paper&&paper.position;
